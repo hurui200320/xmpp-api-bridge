@@ -1,0 +1,10 @@
+# Ruff lint + format configuration
+line-length = 120
+target-version = "py315"
+# Keep the formatter in sync with .editorconfig ([*.py] indent_size = 2).
+indent-width = 2
+
+[lint]
+# Extend the default rule set (E4/E7/E9/F) with pyupgrade (UP) and
+# implicit string concatenation (ISC) checks.
+select = ["E4", "E501", "E7", "E9", "F", "UP", "ISC"]
