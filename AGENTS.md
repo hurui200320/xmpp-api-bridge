@@ -69,8 +69,8 @@ versions pinned by `uv.lock`); run them through `uv run ruff ...` / `uv run pyri
   - `ISC004`: parenthesize implicitly concatenated strings when they sit inside a collection literal, or split them
     across lines inside existing parentheses.
 - No unused imports/variables (F401/F841); no bare `except:` (E722).
-
-Max line width: 120 chars.
+- Max line width: 120 chars
+- 2-space indentation for py src
 
 ## Testing — must run before finishing a change
 
