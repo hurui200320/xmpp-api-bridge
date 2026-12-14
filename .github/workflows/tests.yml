@@ -1,0 +1,77 @@
+# Checks from AGENTS.md: lint (ruff check + format), typecheck (pyright strict),
+# unit + integration tests, and a packaging build.
+#
+# Triggers are limited to master: pushes to feature branches run nothing, and
+# PRs opened against master carry the check instead.
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+# A force-push or PR update supersedes the previous run instead of queueing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The workflow never uses the GITHUB_TOKEN; grant read-only explicitly instead
+# of inheriting the repository default.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Integration tests start a Prosody docker stack; cap the job so a hung
+    # container cannot burn runner minutes.
+    timeout-minutes: 15
+    steps:
+      # Third-party actions are pinned by commit SHA instead of a tag so a
+      # moved tag cannot change what CI executes; the trailing comment records
+      # which release each SHA resolves to.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing uses git credentials (see the permissions note above).
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # Keep in sync with the uv version used locally.
+          version: "0.13.13"
+          enable-cache: true
+
+      # uv reads .python-version (3.15) and provisions the interpreter itself;
+      # no actions/setup-python needed. --locked fails on a stale uv.lock
+      # instead of re-resolving it here.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Typecheck
+        # pyrightconfig.json selects strict mode and resolves imports from .venv.
+        run: uv run pyright
+
+      # The integration tests bring up the docker compose stack in
+      # tests/xmpp_server/ themselves (see tests/integration/xmpp_server.py)
+      # but skip silently when docker is unavailable (docker_compose_available
+      # there); these checks mirror its conditions so a runner image change
+      # fails loudly instead of quietly dropping integration coverage.
+      - name: Verify docker
+        run: |
+          docker info
+          docker compose version
+
+      - name: Run tests
+        run: uv run python -m unittest discover -s tests
+
+      - name: Build
+        run: uv build

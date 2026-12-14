@@ -42,7 +42,7 @@ following perspectives:
 
 ## Type checking — pyright, strict mode
 
-Configured in `pyrightconfig.json` (`typeCheckingMode: "strict"`). Run with the system `pyright` binary; imports
+Configured in `pyrightconfig.json` (`typeCheckingMode: "strict"`). Run through `uv run pyright`; imports
 resolve from `.venv`, so run `uv sync` once after cloning or after dependency changes.
 
 - Every function needs full parameter **and** return annotations. Use precise types
@@ -59,7 +59,8 @@ resolve from `.venv`, so run `uv sync` once after cloning or after dependency ch
 
 ## Lint & format — ruff
 
-Configured in `ruff.toml`. ruff is not installed locally; run it through `uvx ruff`.
+Configured in `ruff.toml`. ruff and pyright come from the `dev` dependency group in `pyproject.toml` (exact
+versions pinned by `uv.lock`); run them through `uv run ruff ...` / `uv run pyright`.
 
 - Code must be `ruff format`-clean.
 - Typical fixes the ruleset enforces:
@@ -76,9 +77,9 @@ From this directory:
 
 ```bash
 uv sync                              # keep .venv / uv.lock in sync
-pyright                              # 0 errors (strict)
-uvx ruff check .                     # all checks passed
-uvx ruff format --check .            # no diff
+uv run pyright                       # 0 errors (strict)
+uv run ruff check .                  # all checks passed
+uv run ruff format --check .         # no diff
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
 
