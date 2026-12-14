@@ -1,6 +1,7 @@
-# Checks from AGENTS.md: lint (ruff check + format), typecheck (pyright strict),
-# unit + integration tests, and a packaging build. A REUSE license compliance
-# check runs first (see REUSE.toml and the "License" section of README.md).
+# Checks from AGENTS.md: OpenAPI schema validation, lint (ruff check + format),
+# typecheck (pyright strict), unit + integration tests, and a packaging build.
+# A REUSE license compliance check runs first (see REUSE.toml and the "License"
+# section of README.md).
 #
 # Triggers are limited to master: pushes to feature branches run nothing, and
 # PRs opened against master carry the check instead.
@@ -58,6 +59,12 @@ jobs:
       # instead of re-resolving it here.
       - name: Install dependencies
         run: uv sync --locked
+
+      # docs/api/openapi.yaml is the design source of truth (see AGENTS.md), so
+      # reject an invalid contract before the code checks. The validator comes
+      # from the dev dependency group; uv.lock pins its exact version.
+      - name: Validate OpenAPI schema
+        run: uv run openapi-spec-validator docs/api/openapi.yaml
 
       - name: Lint
         run: uv run ruff check .

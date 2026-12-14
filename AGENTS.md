@@ -78,11 +78,16 @@ From this directory:
 
 ```bash
 uv sync                              # keep .venv / uv.lock in sync
+uv run openapi-spec-validator docs/api/openapi.yaml   # valid OpenAPI 3.1 schema
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
+
+The OpenAPI schema validation runs before the code checks in CI as well: `docs/api/openapi.yaml` is the design
+source of truth (see Reference), so an invalid schema must fail before lint, type checking or tests. The validator
+comes from the `dev` dependency group, so `uv.lock` pins its exact version.
 
 The discover command also runs the integration tests in `tests/integration/`,
 which drive the local Prosody stack in `tests/xmpp_server/` through docker
