@@ -1,0 +1,97 @@
+-- Prosody XMPP server configuration for the local integration test server.
+--
+-- JID domain is xmpp.test, the RFC 2606 reserved TLD, so stanzas can never
+-- reach any real server and the test credentials can never authenticate
+-- anywhere real.
+--
+-- This is a full standalone config (the docker image's env template is not
+-- used) so every setting is explicit and deterministic for tests.
+
+-- Server identity and administration
+
+admins = { "bridge@xmpp.test" }
+
+authentication = "internal_hashed"
+storage = "internal"
+
+-- Logging: docker collects stdout
+log = {
+  { levels = { min = "info" }, to = "console" };
+}
+
+-- Client connections: STARTTLS on 5222, direct TLS on 5223 (the standard ports)
+c2s_ports = { 5222 }
+c2s_direct_tls_ports = { 5223 }
+c2s_require_encryption = true
+
+-- Server-to-server: enabled for a future second local instance (federation
+-- tests). These ports are NOT published to the host by compose.yaml, and the
+-- .test domain cannot federate with the real internet.
+s2s_ports = { 5269 }
+s2s_direct_tls_ports = { 5270 }
+-- Allow server dialback (XEP-0220) so local instances can authenticate each
+-- other with the local CA / self-signed certificates instead of public PKI.
+s2s_secure_auth = false
+
+-- HTTP services: plain HTTP on 5280, no reverse proxy involved.
+http_ports = { 5280 }
+https_ports = { }
+http_interfaces = { "*", "::" }
+-- Upload slot URLs are built from this, so they resolve to the host-mapped
+-- port without any DNS record.
+http_external_url = "http://127.0.0.1:5280/"
+
+-- No rate limits: the limits module is omitted so deterministic tests are
+-- never throttled.
+
+modules_enabled = {
+  "roster";
+  "saslauth";
+  "tls";
+  "dialback";
+  "disco";
+  "carbons";
+  "pep";       -- PEP/pubsub: required for OMEMO key distribution
+  "private";
+  "blocklist";
+  "vcard4";
+  "vcard_legacy";
+  "version";
+  "ping";
+  "mam";       -- message archive
+  "offline";
+  "register";  -- kept for password changes; account creation stays disabled
+  "websocket"; -- served on the shared HTTP port
+  "bookmarks"; -- MUC bookmark sync (XEP-0402), needed for MUC workflows
+  "cloud_notify"; -- push notifications (XEP-0357); idle without a push backend
+}
+
+-- No in-band registration, but password changes are still allowed for
+-- existing accounts.
+allow_registration = false
+
+-- Message archive retention
+archive_expires_after = "3d"
+
+-- Main virtual host
+VirtualHost "xmpp.test"
+
+-- MUC (group chat) component
+Component "conference.xmpp.test" "muc"
+  modules_enabled = { "muc_mam" }
+  muc_log_expires_after = "3d"
+
+-- HTTP file share component
+-- Defined manually here (note: the docker env template's option name for the
+-- expiry is misspelled, so the template is not a reliable reference).
+Component "upload.xmpp.test" "http_file_share"
+  -- Upload/download HTTP traffic is served on the shared HTTP port under the
+  -- host the client actually connects to (no DNS involved locally).
+  http_host = "127.0.0.1"
+  http_file_share_expires_after = "3d"
+  -- Modest limits, plenty for tests.
+  http_file_share_size_limit = 1 * 1024 * 1024 * 1024
+  http_file_share_global_quota = 3 * 1024 * 1024 * 1024
+  http_paths = { file_share = "/share" }
+  -- only offer upload service to local users, not remote servers
+  modules_disabled = { "s2s" }

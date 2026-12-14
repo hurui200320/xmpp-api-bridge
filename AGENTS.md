@@ -79,8 +79,14 @@ uv sync                              # keep .venv / uv.lock in sync
 pyright                              # 0 errors (strict)
 uvx ruff check .                     # all checks passed
 uvx ruff format --check .            # no diff
-uv run python -m unittest discover -s tests   # unit tests
+uv run python -m unittest discover -s tests   # unit + integration tests
 ```
+
+The discover command also runs the integration tests in `tests/integration/`,
+which drive the local Prosody stack in `tests/xmpp_server/` through docker
+compose (c2s, TLS, MUC, file share, MAM/PEP) and skip automatically when
+`docker compose` is unavailable. The same stack serves manual development; see
+`tests/xmpp_server/README.md` for accounts, ports and client setup.
 
 When touching `pyproject.toml`, also run `uv build` to catch packaging problems early.
 

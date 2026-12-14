@@ -1,0 +1,11 @@
+# Test accounts for the local xmpp.test server.
+#
+# These are NOT secrets: the server binds to 127.0.0.1 only and the .test
+# domain can never reach (or be reached by) a real server.
+#
+# Format: <localpart> <password>, one account per line; '#' starts a comment.
+# This file is the single source of truth for account credentials: it is read
+# by up.sh (provisioning) and by the integration tests (test clients).
+alice alice-test-password
+bob bob-test-password
+bridge bridge-test-password

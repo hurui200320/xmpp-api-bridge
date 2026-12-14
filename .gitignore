@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local test XMPP server certificates (generated, see tests/xmpp_server/)
+tests/xmpp_server/certs/
+tests/xmpp_server/.stack-hash
