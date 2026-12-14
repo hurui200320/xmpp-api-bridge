@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Rui Hu <hurui200320@skyblond.info>
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# This schema is the API contract for downstream client and SDK authors. It is
+# licensed separately from the AGPL-licensed server implementation; see the
+# "License" section of README.md and REUSE.toml.
+#
+# Placeholder skeleton: fill in the endpoints described in
+# docs/chat-export-discuss-and-design.json.
+
+openapi: 3.1.0
+info:
+  title: xmpp-api-bridge HTTP API
+  description: >-
+    HTTP interface for sending messages to XMPP and polling updates.
+  version: 0.1.0
+paths: {}

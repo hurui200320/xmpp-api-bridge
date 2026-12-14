@@ -1,5 +1,6 @@
 # Checks from AGENTS.md: lint (ruff check + format), typecheck (pyright strict),
-# unit + integration tests, and a packaging build.
+# unit + integration tests, and a packaging build. A REUSE license compliance
+# check runs first (see REUSE.toml and the "License" section of README.md).
 #
 # Triggers are limited to master: pushes to feature branches run nothing, and
 # PRs opened against master carry the check instead.
@@ -43,6 +44,14 @@ jobs:
           # Keep in sync with the uv version used locally.
           version: "0.13.13"
           enable-cache: true
+
+      # License coverage before anything else: uvx provides an isolated reuse
+      # install, so no project dependencies are needed and a violation fails
+      # the run before the slower checks start. The version is pinned so a new
+      # reuse release cannot silently change what CI enforces; keep in sync
+      # with the version used locally.
+      - name: Check license compliance
+        run: uvx reuse@6.2.0 lint
 
       # uv reads .python-version (3.15) and provisions the interpreter itself;
       # no actions/setup-python needed. --locked fails on a stale uv.lock

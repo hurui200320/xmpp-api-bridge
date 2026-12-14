@@ -1,0 +1,18 @@
+version = 1
+
+# Catch-all: the server implementation and all supporting repository files.
+# Annotations are resolved last-match-wins, so the entries below override this
+# default. The root LICENSE and everything under LICENSES/ are exempt from
+# coverage per the REUSE Specification.
+[[annotations]]
+path = ["**"]
+SPDX-FileCopyrightText = "2026 Rui Hu <hurui200320@skyblond.info>"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# The OpenAPI contract is published separately under Apache-2.0 so that
+# downstream client and SDK authors are not bound by the AGPL; see the
+# "License" section of README.md.
+[[annotations]]
+path = ["docs/api/openapi.yaml"]
+SPDX-FileCopyrightText = "2026 Rui Hu <hurui200320@skyblond.info>"
+SPDX-License-Identifier = "Apache-2.0"
