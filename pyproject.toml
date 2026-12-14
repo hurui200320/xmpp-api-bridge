@@ -5,7 +5,7 @@ description = "HTTP API bridge for XMPP: send messages and poll updates through 
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 authors = [{ name = "hurui200320" }]
-requires-python = ">=3.15"
+requires-python = ">=3.14"
 dependencies = [
     "slixmpp>=1.18",
     "fastapi>=0.168",

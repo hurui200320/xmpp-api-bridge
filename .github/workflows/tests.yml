@@ -53,7 +53,7 @@ jobs:
       - name: Check license compliance
         run: uvx reuse@6.2.0 lint
 
-      # uv reads .python-version (3.15) and provisions the interpreter itself;
+      # uv reads .python-version (3.14) and provisions the interpreter itself;
       # no actions/setup-python needed. --locked fails on a stale uv.lock
       # instead of re-resolving it here.
       - name: Install dependencies

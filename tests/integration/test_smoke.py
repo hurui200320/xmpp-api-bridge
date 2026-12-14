@@ -11,7 +11,7 @@ import unittest
 from collections.abc import Iterable
 from typing import cast
 
-from slixmpp import ClientXMPP, JID
+from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.xep_0030.stanza.info import DiscoInfo, IdentityType
 
 from .xmpp_server import (

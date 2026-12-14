@@ -1,14 +1,16 @@
 # AGENTS.md
 
-## First hand reference
+## Reference
 
 This repository enforces the "Single Source of Truth" standard, which means one piece of information should NOT be
 repeated at multiple place. It MUST only live at its original place, which should be the code and its comments.
 
 Use the following ordered list to source references:
 
-1. Source code: source code is always the ground truth.
-2. [The exported chat](docs/chat-export-discuss-and-design.json): Currently the project is at its very early stage.
+1. [OpenAPI schema](docs/api/openapi.yaml): This OpenAPI schema serves as a design document, the implementation MUST
+   always match it. To change the behavior, this schema file MUST be updated first.
+2. [Source code](src): source code is always the ground truth for implementation details.
+3. [The exported chat](docs/chat-export-discuss-and-design.json): Currently the project is at its very early stage.
    The author has previously discussed and finalized the idea within OpenWebUI, this is the exported chat that captures
    the whole discussion. Use this as reference if no source code can be found for a given topic.
    + Later messages always override previous messages, double check the chat so you don't take early overridden
@@ -34,7 +36,6 @@ following perspectives:
   no complex logic without comments. Maintainability is the first priority.
   - Single Source of Truth for Comments: Only explain logic at its original/primary location. Other places referencing
     this logic MUST use pointers (e.g., `see Component/File`) and MUST NOT repeat the same explanation.
-  - Wire Protocol Documentation: see [Backend style](#backend-style).
 - File size budget: all main source code files must stay at or below 800 lines — scope: `src/`, test files excluded
   (`tests/`). A change that would push a file past the cap must refactor it first: split by cohesive responsibility
   into named modules. Grab-bag files (`utils.py`, `helpers.py`, `common.py`) are forbidden. They just relocate the
