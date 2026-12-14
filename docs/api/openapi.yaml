@@ -6,13 +6,1537 @@
 # licensed separately from the AGPL-licensed server implementation; see the
 # "License" section of README.md and REUSE.toml.
 #
-# Placeholder skeleton: fill in the endpoints described in
+# Behavioral decisions encoded here (opaque cursors, encryption allow-list,
+# trust model, media flow) follow the design discussion captured in
 # docs/chat-export-discuss-and-design.json.
 
 openapi: 3.1.0
 info:
   title: xmpp-api-bridge HTTP API
-  description: >-
-    HTTP interface for sending messages to XMPP and polling updates.
   version: 0.1.0
-paths: {}
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: >-
+    HTTP API exposed by the XMPP API Bridge, a single-tenant middleware that
+    owns exactly one XMPP bot account (JID) and translates between XMPP
+    (including OMEMO end-to-end encryption) and plain HTTP JSON for downstream
+    services such as bots. The bridge is a thin translation layer: it never
+    makes policy decisions on behalf of the client.
+
+
+    Conventions:
+
+
+    - All paths are prefixed with `/v1` and require `Authorization: Bearer
+    <token>` except `GET /v1/health`.
+
+    - Errors always use one envelope: `{"error": {"code", "message",
+    "details"}}`. Error codes are extensible; clients must handle unknown codes
+    gracefully.
+
+    - Event consumption is pull-only (short or long polling). Updates are kept
+    for a fixed retention window (default 72 hours) and then deleted. There is
+    no acknowledgement endpoint; replaying from any cursor is always safe.
+
+    - Cursors are opaque strings issued by the server (`next_cursor`). Clients
+    must treat them as black boxes and never parse them. A cursor encodes the
+    bridge instance epoch, so cursors issued before a cold rebuild (loss of the
+    bridge database) are detected and reported as `cursor_status:
+    "epoch_reset"`.
+
+    - Outbound encryption is an allow-list of precise mechanism identifiers
+    (XMPP namespace URIs, or the literal `plaintext`). The bridge never falls
+    back to a mechanism that is not in the list, and in particular never
+    degrades to plaintext on its own.
+
+    - Data follows a three-layer model: typed core fields, an `extensions`
+    object keyed by XML namespace for recognized XEPs, and raw XML escape
+    hatches (`raw_xml` on updates, `raw_children_xml` on sends,
+    `POST /v1/xmpp/stanza`, `POST /v1/xmpp/iq`) for anything the bridge does
+    not model natively.
+servers:
+  - url: "http://{host}:{port}"
+    description: >-
+      Bridge deployed in a private network (homelab). The HTTP listener is
+      configured on the bridge side; this URL only documents how the base path
+      is composed.
+    variables:
+      host:
+        default: "127.0.0.1"
+      port:
+        default: "8080"
+security:
+  - bearerAuth: []
+tags:
+  - name: Updates
+    description: >-
+      Polling of inbound events (messages, retractions, reactions, MUC
+      membership, subscription requests, OMEMO device discovery, raw stanzas).
+  - name: Messages
+    description: Outbound messages, retractions (XEP-0424) and reactions (XEP-0444).
+  - name: Media
+    description: On-demand proxy download and transparent decryption of inbound media.
+  - name: Rooms
+    description: Persistent MUC (group chat) membership management.
+  - name: Roster
+    description: Presence subscription (contact request) handling.
+  - name: Raw XMPP
+    description: Escape hatch for raw stanzas the bridge does not model.
+  - name: OMEMO
+    description: End-to-end encryption state inspection, trust management and recovery actions.
+  - name: Ops
+    description: Health and readiness reporting.
+paths:
+  /v1/updates:
+    get:
+      operationId: getUpdates
+      tags: [Updates]
+      summary: Poll inbound updates
+      description: >-
+        Returns updates with a cursor greater than the given cursor, up to
+        `limit` items. Exactly one of `cursor` or `start` must be provided:
+        passing both, or neither, is a `400 BAD_REQUEST`. A malformed cursor
+        (not decodable as issued by this endpoint) is a `400 INVALID_CURSOR`
+        and is never silently reset.
+
+
+        `timeout=0` performs a short poll and returns immediately. With
+        `timeout` between 1 and 60 the request is held open (long poll) until
+        at least one update is available or the timeout expires.
+
+
+        The retained window is a TTL-bounded append-only log: updates older
+        than the retention window (default 72 hours) are deleted. If updates
+        after the supplied cursor have expired from the retention window, the
+        response starts at the oldest available update and `cursor_status` is
+        `"truncated"`; a cursor immediately before the oldest retained update
+        is still valid and returns `"ok"`. If the bridge database was rebuilt
+        since the cursor was issued, polling restarts from the beginning of
+        the new instance and `cursor_status` is `"epoch_reset"`; the client
+        should log/alert and treat the stream as a new one.
+
+
+        Always persist and echo back `next_cursor` from the response, even
+        when `updates` is empty; it is bound to the current instance epoch.
+      parameters:
+        - name: cursor
+          in: query
+          description: >-
+            Opaque cursor previously returned as `next_cursor`. Mutually
+            exclusive with `start`.
+          schema: { type: string }
+        - name: start
+          in: query
+          description: >-
+            Cold-start position when no cursor is held yet. `latest` returns
+            only updates that arrive after this call (an empty list if none),
+            `earliest` returns updates starting from the oldest retained one.
+            Mutually exclusive with `cursor`.
+          schema:
+            type: string
+            enum: [earliest, latest]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: timeout
+          in: query
+          description: >-
+            Seconds to wait for new updates before returning an empty list.
+            `0` (default) never waits.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60
+            default: 0
+        - name: include_raw
+          in: query
+          description: >-
+            Attach the raw (decrypted) stanza XML to every returned update.
+            Raw XML is only available when the bridge is configured to retain
+            it; with retention disabled, setting this parameter has no effect.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Current batch of updates. `updates` may be empty.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UpdatesResponse' }
+              examples:
+                messageUpdate:
+                  summary: A batch containing one OMEMO-encrypted direct message
+                  value:
+                    cursor_status: ok
+                    next_cursor: "N2I4Y2YxZTAtLi4uOjEwNDI"
+                    has_more: false
+                    updates:
+                      - event_id: "N2I4Y2YxZTAtLi4uOjEwNDI"
+                        type: message
+                        timestamp: "2026-04-20T09:15:30.123Z"
+                        chat:
+                          type: direct
+                          jid: "alice@example.com"
+                        sender:
+                          jid: "alice@example.com"
+                          resource: "Conversations.a1b2"
+                          nick: null
+                        encryption:
+                          mechanism: "eu.siacs.conversations.axolotl"
+                          sender_device_id: 12345678
+                          fingerprint: "a1b2c3d4..."
+                          trust_level: blindly_trusted
+                        payload:
+                          message_id: "de305d54-75b4-431b-adb2-eb6b9e546013"
+                          stanza_id_by: "bot@example.com"
+                          origin_id: "client-uuid-001"
+                          reply_to: null
+                          segments:
+                            - type: text
+                              text: "hello"
+                            - type: media
+                              media_id: "m_9f8e7d6c"
+                              filename: "photo.jpg"
+                              mime_type: "image/jpeg"
+                              encrypted_transfer: true
+                        extensions:
+                          "urn:xmpp:receipts":
+                            request: true
+                        raw_xml: null
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/messages:
+    post:
+      operationId: sendMessage
+      tags: [Messages]
+      summary: Send a message to a direct chat or a MUC room
+      description: >-
+        Sends one logical message. Plain-text-only sends use
+        `application/json`; to attach files, send `multipart/form-data` with
+        the same request object serialized as the `payload` part plus one or
+        more binary `files` parts.
+
+
+        The `text` and each attached file are transmitted as separate XMPP
+        stanzas in order (text first, then files in the order given); the
+        returned `message_ids` follow that order. Attachments are staged
+        temporarily by the bridge and uploaded on the fly: plaintext sends use
+        HTTP File Upload (XEP-0363), OMEMO sends encrypt the file first and
+        upload it per XEP-0454. No file store is maintained. Attachments are
+        subject to the bridge upload size limit and to the XMPP server's
+        advertised maximum file size; exceeding either fails the send with
+        `413`.
+
+
+        `encryption` is a required allow-list of precise mechanisms. Rules:
+
+
+        - Must not be empty and must not contain duplicates (`400
+        INVALID_ENCRYPTION`).
+
+        - `plaintext` must be the only entry when present (`400
+        INVALID_ENCRYPTION` otherwise).
+
+        - Array order is the priority when a recipient device supports several
+        allowed mechanisms.
+
+        - The bridge attempts only mechanisms from the list that it supports;
+        unsupported ones are reported with status `unsupported_by_bridge`. It
+        never falls back to a mechanism outside the list.
+
+        - Overall success requires at least one allowed mechanism to reach at
+        least one recipient device (`200`, `sent: true`). Otherwise no stanza
+        is sent and the response is `422` with the same body, `sent: false`,
+        including per-device `recipient_errors`.
+
+
+        For encrypted sends to a MUC room, the target set is the union of the
+        online occupants' real bare JIDs and the room's
+        `owner`/`admin`/`member` affiliation list, excluding the bridge's own
+        account; members offline at send time therefore still receive the
+        message when they catch up. If the affiliation list cannot be read,
+        the send falls back to encrypting for online occupants only and a
+        note is added to `warnings`.
+
+
+        With the optional `Idempotency-Key` header, replaying the same key
+        within the bridge idempotency window returns the original response
+        without sending again. Reusing a key with a different request body is
+        a `409 IDEMPOTENCY_KEY_CONFLICT`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Client-chosen key for at-most-once sending under retries.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendMessageRequest' }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [payload]
+              properties:
+                payload:
+                  type: string
+                  description: The SendMessageRequest object, serialized as JSON.
+                files:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                  description: One or more binary attachments.
+            encoding:
+              payload:
+                contentType: application/json
+      responses:
+        "200":
+          description: Message sent; at least one allowed mechanism reached at least one device.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SendMessageResponse' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "409":
+          description: The Idempotency-Key was already used with a different request body.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "413":
+          description: >-
+            An attached file exceeds the bridge upload size limit or the XMPP
+            server's advertised maximum file size.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "422":
+          description: >-
+            No allowed mechanism reached any recipient device, so no stanza
+            was sent. The body reports the per-mechanism and per-device
+            outcome (for example unknown devices, undecided trust,
+            semi-anonymous MUC).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SendMessageResponse' }
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          description: The XMPP connection is down or the file upload to the XMPP server failed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "503":
+          description: The XMPP connection is temporarily unavailable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/messages/retract:
+    post:
+      operationId: retractMessage
+      tags: [Messages]
+      summary: Retract a previously sent or received message (XEP-0424)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetractRequest' }
+      responses:
+        "200":
+          description: Retraction stanza sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MessageActionResponse' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          $ref: '#/components/responses/XmppUnavailable'
+
+  /v1/messages/react:
+    post:
+      operationId: reactToMessage
+      tags: [Messages]
+      summary: Send emoji reactions to a message (XEP-0444)
+      description: >-
+        The emoji list replaces the sender's previous reactions to the target
+        message, mirroring XEP-0444 semantics. An empty list retracts all of
+        the sender's reactions to that message (XEP-0444 retraction).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReactRequest' }
+      responses:
+        "200":
+          description: Reaction stanza sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MessageActionResponse' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          $ref: '#/components/responses/XmppUnavailable'
+
+  /v1/media/{media_id}:
+    get:
+      operationId: downloadMedia
+      tags: [Media]
+      summary: Download an inbound media attachment
+      description: >-
+        Streams the media referenced by a `media` segment of a received
+        message. The bridge downloads from the source URL on demand, verifies
+        and removes the AES-GCM wrapper for `aesgcm://` transfers
+        (XEP-0454) before streaming, and keeps no long-term copy: media
+        references expire together with the update retention window. To
+        prevent SSRF, source URLs must use `http` or `https`; targets that
+        resolve to a loopback, private (RFC1918/RFC4193) or link-local
+        address are rejected, and redirects are followed only when every hop
+        passes the same checks.
+      parameters:
+        - name: media_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: >-
+            The decrypted (or plaintext) file content. The response
+            `Content-Type` reflects the source file type, not the fixed value
+            shown below.
+          headers:
+            Content-Disposition:
+              description: Attachment header carrying the original filename when known.
+              schema: { type: string }
+            Content-Length:
+              description: Set when the size is known before streaming.
+              schema: { type: integer }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "404":
+          description: Unknown media_id, or the media reference has expired.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "413":
+          description: The source file exceeds the bridge download size limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          description: >-
+            The bridge failed to fetch or decrypt the source file, or refused
+            the source URL on security-policy grounds (SSRF protection; error
+            code `MEDIA_URL_BLOCKED`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/rooms:
+    get:
+      operationId: listRooms
+      tags: [Rooms]
+      summary: List persisted MUC rooms and their live state
+      responses:
+        "200":
+          description: All rooms the bridge has persisted, joined after every restart.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomsResponse' }
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/rooms/join:
+    post:
+      operationId: joinRoom
+      tags: [Rooms]
+      summary: Join a MUC room and persist it
+      description: >-
+        The room is persisted in the bridge database and re-joined
+        automatically on every restart and reconnect. Room history replay on
+        join is disabled; offline catch-up is handled by MAM (XEP-0313).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/JoinRoomRequest' }
+      responses:
+        "200":
+          description: Joined; returns the room status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomStatus' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          description: The room refused or failed the join (banned, registration required, timeout, ...).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/rooms/leave:
+    post:
+      operationId: leaveRoom
+      tags: [Rooms]
+      summary: Leave a MUC room and remove the persisted membership
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LeaveRoomRequest' }
+      responses:
+        "204":
+          description: Left and removed from persistence.
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/roster/subscription:
+    post:
+      operationId: handleSubscription
+      tags: [Roster]
+      summary: Handle a presence subscription (contact request)
+      description: >-
+        Responds to, initiates or removes a roster subscription. Incoming
+        `subscribe` requests are delivered to the client as `subscription`
+        updates when the bridge is configured to report them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriptionRequest' }
+      responses:
+        "204":
+          description: Action applied.
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/xmpp/stanza:
+    post:
+      operationId: sendRawStanza
+      tags: [Raw XMPP]
+      summary: Send a raw message or presence stanza
+      description: >-
+        Escape hatch for features the bridge does not model. The XML string
+        must have `<message>` or `<presence>` as its root element and carry
+        the `xmlns` attributes of the extensions being used; it is sent
+        essentially as-is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RawStanzaRequest' }
+      responses:
+        "200":
+          description: Stanza handed to the XMPP connection.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RawSendResponse' }
+        "400":
+          description: Not valid XML, or the root element is not message/presence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          $ref: '#/components/responses/XmppUnavailable'
+
+  /v1/xmpp/iq:
+    post:
+      operationId: sendRawIq
+      tags: [Raw XMPP]
+      summary: Send a raw iq request and wait for the response
+      description: >-
+        Sends the given `<iq>` XML and blocks until the peer's response
+        stanza arrives or the timeout expires. The full response stanza is
+        returned as XML for the client to parse.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IqRequest' }
+      responses:
+        "200":
+          description: Response stanza received.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IqResponse' }
+        "400":
+          description: Not valid XML, or the root element is not an iq.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "502":
+          $ref: '#/components/responses/XmppUnavailable'
+        "504":
+          description: No response arrived within the timeout.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/omemo/devices:
+    get:
+      operationId: listOmemoDevices
+      tags: [OMEMO]
+      summary: List own identity and known contact devices
+      description: >-
+        Returns the bridge's own device (id and fingerprint) plus, per
+        contact, the known OMEMO devices with their fingerprints, activity
+        and current trust level. Trust is bound to `jid + fingerprint`, not
+        to the device id alone.
+      parameters:
+        - name: jid
+          in: query
+          description: Only list devices of this contact JID instead of all contacts.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Current OMEMO device inventory.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OmemoDevicesResponse' }
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/omemo/devices/trust:
+    put:
+      operationId: setDeviceTrust
+      tags: [OMEMO]
+      summary: Set the trust level of a contact device
+      description: >-
+        Targets a device by its `jid` and `fingerprint`. Setting an explicit
+        trust value may switch the contact away from blind trust, depending
+        on the bridge trust mode: in `btbv` mode the contact's future new
+        devices stop being trusted automatically, `auto_all` keeps trusting
+        new devices regardless, and `manual` keeps every newly seen device
+        `undecided` until it is explicitly trusted. The trust API is
+        available in all modes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TrustRequest' }
+      responses:
+        "200":
+          description: Trust level applied.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrustResult' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "404":
+          description: No known device matches the given jid and fingerprint.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/omemo/actions:
+    post:
+      operationId: performOmemoAction
+      tags: [OMEMO]
+      summary: Run an OMEMO maintenance action
+      description: >-
+        `reset_session` drops the ratchet sessions for one contact (optionally
+        one device) so that the next exchange rebuilds them; use when a
+        contact's session is desynchronized. `purge_own_stale_devices`
+        overwrites the account's published device list on the server so that
+        only the bridge's current device remains; intended for recovery after
+        the bridge database was lost and rebuilt, and relies on the
+        single-account-exclusivity rule of the bridge.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OmemoActionRequest' }
+      responses:
+        "200":
+          description: Action outcome.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OmemoActionResult' }
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+  /v1/health:
+    get:
+      operationId: getHealth
+      tags: [Ops]
+      summary: Report bridge readiness
+      description: >-
+        Reports the XMPP connection state, OMEMO readiness, the encryption
+        mechanisms this build actually supports, and the features announced by
+        the XMPP server (disco#info). May be exposed without authentication;
+        clients must not rely on it for anything beyond readiness.
+      security: []
+      responses:
+        "200":
+          description: Bridge status snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+        "500":
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 'Static API token configured on the bridge (`Authorization: Bearer <token>`).'
+  responses:
+    BadRequest:
+      description: >-
+        Malformed request. Known codes: `BAD_REQUEST` (generic validation,
+        including the cursor/start mutual exclusion on `GET /v1/updates`),
+        `INVALID_CURSOR`, `INVALID_ENCRYPTION`, `INVALID_STANZA`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unauthorized:
+      description: Missing, malformed or wrong bearer token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    XmppUnavailable:
+      description: The XMPP connection is down or the upstream operation failed.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    InternalError:
+      description: Unexpected bridge-side failure (`INTERNAL`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: >-
+            Machine-readable error code carried by this envelope. Known
+            values: `BAD_REQUEST`, `INVALID_CURSOR`, `INVALID_ENCRYPTION`,
+            `INVALID_STANZA`, `UNAUTHORIZED`, `IDEMPOTENCY_KEY_CONFLICT`,
+            `MUC_JOIN_FAILED`, `MEDIA_NOT_FOUND`, `MEDIA_TOO_LARGE`,
+            `MEDIA_URL_BLOCKED`, `MEDIA_UPSTREAM_ERROR`, `UNKNOWN_DEVICE`,
+            `IQ_TIMEOUT`, `INTERNAL`. New codes may appear at any time.
+            Per-mechanism and per-device send outcomes are not carried here;
+            they appear in the `results` and `recipient_errors` arrays of the
+            send responses (see MechanismResult and RecipientError).
+        message:
+          type: string
+          description: Human-readable explanation.
+        details:
+          type: object
+          description: Optional structured context, e.g. the offending field.
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: '#/components/schemas/Error' }
+
+    Chat:
+      type: object
+      required: [type, jid]
+      properties:
+        type:
+          type: string
+          enum: [direct, group]
+          description: '`direct` is a 1:1 chat, `group` is a MUC room.'
+        jid:
+          type: string
+          description: Bare JID of the contact or of the room (`room@conference.example.com`).
+
+    Sender:
+      type: object
+      required: [jid]
+      properties:
+        jid:
+          type: string
+          description: Real bare JID of the sender when known (always known for direct chats and non-anonymous MUCs).
+        resource:
+          type: string
+        nick:
+          type: [string, 'null']
+          description: MUC nickname, present for group messages only, null for direct chats.
+
+    TrustLevel:
+      type: string
+      enum: [blindly_trusted, trusted, distrusted, undecided]
+      description: >-
+        `blindly_trusted` devices were accepted automatically without manual
+        verification, `trusted` devices were approved explicitly,
+        `distrusted` devices are blocked, and `undecided` devices await a
+        decision through the trust API. Outgoing OMEMO encryption never
+        targets `undecided` or `distrusted` devices.
+
+    EncryptionInfo:
+      type: object
+      required: [mechanism]
+      description: >-
+        How an inbound message was protected. For plaintext messages only
+        `mechanism` is present, with the value `plaintext`. Inbound OMEMO
+        messages are decrypted even when the sending device is `undecided`;
+        for OMEMO mechanisms the sender fields are always present and report
+        the sending device and its current trust state, so the client can act
+        through the trust API.
+      properties:
+        mechanism:
+          type: string
+          description: >-
+            Either `plaintext` or the encryption namespace used, e.g.
+            `eu.siacs.conversations.axolotl` (legacy OMEMO) or
+            `urn:xmpp:omemo:2` (OMEMO 2).
+        sender_device_id:
+          type: integer
+          description: OMEMO device id of the sending device (unsigned 32-bit).
+        fingerprint:
+          type: string
+          description: Hex-encoded Curve25519 public key fingerprint of the sending device.
+        trust_level: { $ref: '#/components/schemas/TrustLevel' }
+      allOf:
+        - if:
+            properties:
+              mechanism:
+                not: { const: plaintext }
+          then:
+            required: [sender_device_id, fingerprint, trust_level]
+
+    TextSegment:
+      type: object
+      required: [type, text]
+      properties:
+        type: { const: text }
+        text: { type: string }
+
+    MediaSegment:
+      type: object
+      required: [type, media_id, encrypted_transfer]
+      properties:
+        type: { const: media }
+        media_id:
+          type: string
+          description: Reference for `GET /v1/media/{media_id}`; the bridge keeps no file copy.
+        filename:
+          type: string
+        mime_type:
+          type: string
+          description: Best-effort, inferred from the source URL or upload headers.
+        encrypted_transfer:
+          type: boolean
+          description: >-
+            True when the file itself is encrypted end to end (XEP-0454
+            `aesgcm://`); the bridge decrypts on download.
+    Segment:
+      oneOf:
+        - $ref: '#/components/schemas/TextSegment'
+        - $ref: '#/components/schemas/MediaSegment'
+      discriminator:
+        propertyName: type
+        mapping:
+          text: '#/components/schemas/TextSegment'
+          media: '#/components/schemas/MediaSegment'
+
+    MessagePayload:
+      type: object
+      required: [message_id]
+      properties:
+        message_id:
+          type: string
+          description: >-
+            Best available message identity, used for replies, retractions,
+            reactions and corrections. The bridge prefers a verified
+            XEP-0359 `stanza-id`, then `origin-id`, then the stanza id.
+        stanza_id_by:
+          type: string
+          description: The `by` JID of the accepted stanza-id.
+        origin_id:
+          type: string
+          description: XEP-0359 origin-id set by the original sender.
+        reply_to:
+          type: [string, 'null']
+          description: message_id of the message this one replies to (XEP-0461), when present.
+        segments:
+          type: array
+          items: { $ref: '#/components/schemas/Segment' }
+          description: Ordered body parts of the message.
+
+    RetractionPayload:
+      type: object
+      required: [message_id, retracted_id]
+      description: A message retraction notification (XEP-0424).
+      properties:
+        message_id:
+          type: string
+          description: message_id of the retraction stanza itself.
+        retracted_id:
+          type: string
+          description: message_id of the retracted message.
+
+    ReactionPayload:
+      type: object
+      required: [message_id, reactions_to, emojis]
+      description: An emoji reaction update (XEP-0444).
+      properties:
+        message_id:
+          type: string
+          description: message_id of the reactions stanza.
+        reactions_to:
+          type: string
+          description: message_id of the reacted-to message.
+        emojis:
+          type: array
+          items: { type: string }
+          description: The sender's current set of reactions to that message.
+
+    MucMemberPayload:
+      type: object
+      required: [room_jid, nick, change]
+      description: A MUC occupant membership change.
+      properties:
+        room_jid:
+          type: string
+        nick:
+          type: string
+        real_jid:
+          type: [string, 'null']
+          description: Real bare JID when the room is non-anonymous, otherwise null.
+        change:
+          type: string
+          enum: [joined, left, kicked, banned]
+        affiliation:
+          type: string
+          enum: [owner, admin, member, outcast, none]
+        role:
+          type: string
+          description: MUC role such as moderator, participant or visitor.
+
+    SubscriptionPayload:
+      type: object
+      required: [jid, presence_type]
+      description: A presence subscription event, reported when the bridge is configured to surface contact requests.
+      properties:
+        jid:
+          type: string
+          description: Bare JID of the peer the subscription concerns.
+        presence_type:
+          type: string
+          enum: [subscribe, subscribed, unsubscribe, unsubscribed]
+
+    OmemoDevicePayload:
+      type: object
+      required: [jid, device_id, fingerprint, namespace, trust_level]
+      description: A previously unknown OMEMO device was discovered for a contact.
+      properties:
+        jid: { type: string }
+        device_id: { type: integer }
+        fingerprint: { type: string }
+        namespace:
+          type: string
+          description: OMEMO namespace the device publishes.
+        trust_level: { $ref: '#/components/schemas/TrustLevel' }
+
+    RawStanzaPayload:
+      type: object
+      required: [xml]
+      description: A stanza the bridge could not classify into a typed update.
+      properties:
+        xml:
+          type: string
+          description: Raw (decrypted where applicable) stanza XML.
+
+    UpdateBase:
+      type: object
+      required: [event_id, type, timestamp, chat, sender, encryption, payload, raw_xml]
+      properties:
+        event_id:
+          type: string
+          description: >-
+            Opaque identifier of this update. Treat it as an opaque string;
+            only `next_cursor` advances the cursor.
+        timestamp:
+          type: string
+          format: date-time
+          description: Original message time when known (e.g. MAM catch-up delay stamp), otherwise arrival time.
+        chat: { $ref: '#/components/schemas/Chat' }
+        sender:
+          description: Sender identity; null when unknown or not applicable.
+          anyOf:
+            - $ref: '#/components/schemas/Sender'
+            - type: 'null'
+        encryption: { $ref: '#/components/schemas/EncryptionInfo' }
+        extensions:
+          type: object
+          description: >-
+            XEP payload elements the bridge recognized, keyed by their XML
+            namespace (for example `urn:xmpp:receipts`), with the parsed
+            content as the value. New namespaces appear as new keys without
+            breaking older clients.
+          additionalProperties: { type: object }
+        raw_xml:
+          type: [string, 'null']
+          description: >-
+            Raw (decrypted where applicable) stanza XML. Always present; null
+            when the bridge does not record raw XML or the poll did not pass
+            `include_raw=true`.
+    MessageUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: message }
+            payload: { $ref: '#/components/schemas/MessagePayload' }
+    RetractionUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: retraction }
+            payload: { $ref: '#/components/schemas/RetractionPayload' }
+    ReactionUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: reaction }
+            payload: { $ref: '#/components/schemas/ReactionPayload' }
+    MucMemberUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: muc_member }
+            payload: { $ref: '#/components/schemas/MucMemberPayload' }
+    SubscriptionUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: subscription }
+            payload: { $ref: '#/components/schemas/SubscriptionPayload' }
+    OmemoDeviceUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: omemo_device }
+            payload: { $ref: '#/components/schemas/OmemoDevicePayload' }
+    RawStanzaUpdate:
+      allOf:
+        - $ref: '#/components/schemas/UpdateBase'
+        - type: object
+          required: [type, payload]
+          properties:
+            type: { const: raw_stanza }
+            payload: { $ref: '#/components/schemas/RawStanzaPayload' }
+    Update:
+      oneOf:
+        - $ref: '#/components/schemas/MessageUpdate'
+        - $ref: '#/components/schemas/RetractionUpdate'
+        - $ref: '#/components/schemas/ReactionUpdate'
+        - $ref: '#/components/schemas/MucMemberUpdate'
+        - $ref: '#/components/schemas/SubscriptionUpdate'
+        - $ref: '#/components/schemas/OmemoDeviceUpdate'
+        - $ref: '#/components/schemas/RawStanzaUpdate'
+      discriminator:
+        propertyName: type
+        mapping:
+          message: '#/components/schemas/MessageUpdate'
+          retraction: '#/components/schemas/RetractionUpdate'
+          reaction: '#/components/schemas/ReactionUpdate'
+          muc_member: '#/components/schemas/MucMemberUpdate'
+          subscription: '#/components/schemas/SubscriptionUpdate'
+          omemo_device: '#/components/schemas/OmemoDeviceUpdate'
+          raw_stanza: '#/components/schemas/RawStanzaUpdate'
+
+    UpdatesResponse:
+      type: object
+      required: [cursor_status, next_cursor, has_more, updates]
+      properties:
+        cursor_status:
+          type: string
+          enum: [ok, epoch_reset, truncated]
+          description: >-
+            `ok` for a normal batch, `epoch_reset` when the cursor belonged to
+            a previous bridge instance (database rebuilt; polling restarted
+            from the new instance's beginning), `truncated` when one or more
+            updates after the supplied cursor have expired from the retention
+            window (a cursor immediately before the oldest retained update is
+            still valid and yields `ok`).
+        next_cursor:
+          type: string
+          description: Opaque cursor to echo back on the next poll; always present, even for empty batches.
+        has_more:
+          type: boolean
+          description: True when more updates are available beyond this batch.
+        updates:
+          type: array
+          items: { $ref: '#/components/schemas/Update' }
+
+    SendMessageRequest:
+      type: object
+      required: [chat, encryption]
+      properties:
+        chat: { $ref: '#/components/schemas/Chat' }
+        encryption:
+          type: array
+          items:
+            type: string
+            description: >-
+              A precise mechanism identifier: an XMPP namespace such as
+              `eu.siacs.conversations.axolotl` or `urn:xmpp:omemo:2`, or the
+              literal `plaintext`.
+          minItems: 1
+          uniqueItems: true
+          description: >-
+            Allow-list of encryption mechanisms. Array order is the priority.
+            `plaintext` must be the only entry when present. The bridge
+            performs no fallback outside this list and never degrades to
+            plaintext on its own. Check `GET /v1/health` for the mechanisms
+            the current build supports.
+        reply_to:
+          type: string
+          description: message_id of the message being replied to (XEP-0461).
+        text:
+          type: string
+          description: Plain-text body. Sent as its own stanza before any attached files.
+        extensions:
+          type: object
+          description: Additional XEP payloads to attach, keyed by XML namespace.
+          additionalProperties: { type: object }
+        raw_children_xml:
+          type: array
+          items: { type: string }
+          description: >-
+            Raw XML child elements appended to the outgoing message stanza,
+            for features the bridge does not model.
+
+    RecipientError:
+      type: object
+      required: [jid, device_id, error_code]
+      description: Why one recipient device was not included in the encryption.
+      properties:
+        jid:
+          type: string
+          description: Bare JID of the affected recipient; the room JID for room-level errors.
+        device_id:
+          type: [integer, 'null']
+          description: >-
+            OMEMO device id of the affected device; null for recipient-level
+            (`NO_DEVICES`) and room-level (`MUC_SEMI_ANONYMOUS_NOT_SUPPORTED`)
+            errors.
+        fingerprint:
+          type: string
+          description: >-
+            Hex-encoded fingerprint of the affected device, so the client can
+            act on it through the trust API.
+        error_code:
+          type: string
+          description: >-
+            Known values: `NO_DEVICES` (the recipient publishes no devices for
+            this mechanism), `UNDECIDED_TRUST` (device awaits a trust
+            decision), `DISTRUSTED_DEVICE` (device was explicitly distrusted),
+            `BUNDLE_NOT_FOUND` (key material could not be fetched),
+            `MUC_SEMI_ANONYMOUS_NOT_SUPPORTED`
+            (room-level refusal: the room is semi-anonymous so OMEMO is
+            impossible; reported as a single entry covering the room, with
+            `device_id` null). A mechanism the bridge cannot perform is not
+            reported here; it appears as `status: "unsupported_by_bridge"` on
+            the corresponding MechanismResult. New codes may appear.
+        detail:
+          type: string
+      allOf:
+        - if:
+            properties:
+              error_code:
+                enum: [UNDECIDED_TRUST, DISTRUSTED_DEVICE, BUNDLE_NOT_FOUND]
+          then:
+            required: [fingerprint]
+
+    MechanismResult:
+      type: object
+      required: [mechanism, status, encrypted_device_count, recipient_errors]
+      properties:
+        mechanism:
+          type: string
+          description: The mechanism identifier exactly as it appeared in the request `encryption` list.
+        status:
+          type: string
+          enum: [succeeded, unsupported_by_bridge, failed]
+          description: >-
+            `succeeded` means at least one recipient device was reached with
+            this mechanism (for OMEMO mechanisms: encrypted; for `plaintext`:
+            sent in the clear), `unsupported_by_bridge` means the current
+            build cannot perform it, `failed` means the bridge supports it but
+            the attempt reached no device (see `recipient_errors`).
+        encrypted_device_count:
+          type: integer
+          default: 0
+        recipient_errors:
+          type: array
+          items: { $ref: '#/components/schemas/RecipientError' }
+
+    SendMessageResponse:
+      type: object
+      required: [sent, message_ids, results]
+      description: >-
+        Returned with HTTP 200 when `sent` is true and with HTTP 422 when no
+        stanza was sent at all; `results` and `warnings` explain the outcome
+        either way.
+      properties:
+        sent:
+          type: boolean
+        message_ids:
+          type: array
+          items: { type: string }
+          description: >-
+            Ids of the stanzas actually sent, in transmission order (text
+            first, then each attached file). Empty when `sent` is false.
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/MechanismResult' }
+          description: One entry per requested mechanism, in request order.
+        warnings:
+          type: array
+          items: { type: string }
+          description: >-
+            Non-fatal notes, e.g. encrypted MUC sends degraded to online
+            members only because the affiliation list could not be read.
+
+    RetractRequest:
+      type: object
+      required: [chat, target_message_id]
+      properties:
+        chat: { $ref: '#/components/schemas/Chat' }
+        target_message_id:
+          type: string
+          description: message_id of the message to retract (XEP-0424).
+
+    ReactRequest:
+      type: object
+      required: [chat, target_message_id, emojis]
+      properties:
+        chat: { $ref: '#/components/schemas/Chat' }
+        target_message_id:
+          type: string
+          description: message_id of the message to react to (XEP-0444).
+        emojis:
+          type: array
+          items: { type: string }
+          description: >-
+            The full replacement set of reaction emojis. An empty list
+            retracts all of the sender's reactions to the target message
+            (XEP-0444 retraction).
+
+    MessageActionResponse:
+      type: object
+      required: [sent, message_id]
+      properties:
+        sent: { type: boolean }
+        message_id:
+          type: string
+          description: Id of the retraction or reaction stanza that was sent.
+
+    RoomsResponse:
+      type: object
+      required: [rooms]
+      properties:
+        rooms:
+          type: array
+          items: { $ref: '#/components/schemas/RoomStatus' }
+
+    RoomStatus:
+      type: object
+      required: [room_jid, nick, online, anonymity, occupant_count, omemo_supported]
+      properties:
+        room_jid:
+          type: string
+        nick:
+          type: string
+          description: The nickname the bridge uses in this room.
+        online:
+          type: boolean
+          description: Whether the bridge currently occupies the room.
+        anonymity:
+          type: string
+          enum: [non_anonymous, semi_anonymous, unknown]
+          description: >-
+            Room anonymity as discovered from the server. OMEMO encryption is
+            only possible in non-anonymous rooms; in semi-anonymous rooms only
+            plaintext sends are accepted.
+        occupant_count:
+          type: [integer, 'null']
+          description: Live occupant count, null when offline.
+        omemo_supported:
+          type: [boolean, 'null']
+          description: Whether all discoverable preconditions for OMEMO in this room hold, null when offline.
+
+    JoinRoomRequest:
+      type: object
+      required: [room_jid, nick]
+      properties:
+        room_jid: { type: string }
+        nick: { type: string }
+        password: { type: string }
+
+    LeaveRoomRequest:
+      type: object
+      required: [room_jid]
+      properties:
+        room_jid: { type: string }
+
+    SubscriptionRequest:
+      type: object
+      required: [jid, action]
+      properties:
+        jid: { type: string }
+        action:
+          type: string
+          enum: [approve, reject, subscribe, remove]
+          description: >-
+            `approve`/`reject` answer an incoming subscription request,
+            `subscribe` sends an outgoing request, `remove` deletes the roster
+            item and cancels the subscription.
+        remark:
+          type: string
+          description: Roster name to set for the contact.
+
+    RawStanzaRequest:
+      type: object
+      required: [xml]
+      properties:
+        xml:
+          type: string
+          description: Complete stanza XML with `<message>` or `<presence>` as the root element.
+
+    RawSendResponse:
+      type: object
+      required: [sent]
+      properties:
+        sent: { type: boolean }
+
+    IqRequest:
+      type: object
+      required: [xml]
+      properties:
+        xml:
+          type: string
+          description: Complete `<iq>` XML including type and id attributes.
+        timeout_seconds:
+          type: integer
+          minimum: 1
+          default: 15
+          description: How long to wait for the response stanza.
+
+    IqResponse:
+      type: object
+      required: [response_xml]
+      properties:
+        response_xml:
+          type: string
+          description: The full response stanza XML.
+
+    OwnOmemoDevice:
+      type: object
+      required: [jid, device_id, fingerprint, namespaces]
+      properties:
+        jid: { type: string }
+        device_id: { type: integer }
+        fingerprint: { type: string }
+        namespaces:
+          type: array
+          items: { type: string }
+          description: OMEMO namespaces this device publishes (e.g. legacy OMEMO and/or OMEMO 2).
+
+    OmemoDevice:
+      type: object
+      required: [device_id, fingerprint, namespace, active, trust_level]
+      properties:
+        device_id: { type: integer }
+        fingerprint: { type: string }
+        namespace:
+          type: string
+          description: OMEMO namespace the device publishes.
+        active:
+          type: boolean
+          description: Whether the device currently appears in the contact's published device list.
+        trust_level: { $ref: '#/components/schemas/TrustLevel' }
+
+    OmemoContact:
+      type: object
+      required: [jid, devices]
+      properties:
+        jid: { type: string }
+        devices:
+          type: array
+          items: { $ref: '#/components/schemas/OmemoDevice' }
+
+    OmemoDevicesResponse:
+      type: object
+      required: [own, contacts]
+      properties:
+        own: { $ref: '#/components/schemas/OwnOmemoDevice' }
+        contacts:
+          type: array
+          items: { $ref: '#/components/schemas/OmemoContact' }
+
+    TrustRequest:
+      type: object
+      required: [jid, fingerprint, trust_level]
+      properties:
+        jid: { type: string }
+        fingerprint:
+          type: string
+          description: Hex-encoded identity key fingerprint of the device; trust is bound to this, not to the device id.
+        trust_level:
+          type: string
+          enum: [trusted, distrusted, undecided]
+
+    TrustResult:
+      type: object
+      required: [jid, fingerprint, trust_level]
+      properties:
+        jid: { type: string }
+        fingerprint: { type: string }
+        trust_level: { $ref: '#/components/schemas/TrustLevel' }
+
+    ResetSessionRequest:
+      type: object
+      required: [action, jid]
+      properties:
+        action: { const: reset_session }
+        jid:
+          type: string
+          description: Contact whose ratchet sessions should be dropped.
+        device_id:
+          type: integer
+          description: Restrict the reset to one device; omit to reset all sessions with that contact.
+    PurgeOwnDevicesRequest:
+      type: object
+      required: [action]
+      properties:
+        action: { const: purge_own_stale_devices }
+    OmemoActionRequest:
+      oneOf:
+        - $ref: '#/components/schemas/ResetSessionRequest'
+        - $ref: '#/components/schemas/PurgeOwnDevicesRequest'
+      discriminator:
+        propertyName: action
+        mapping:
+          reset_session: '#/components/schemas/ResetSessionRequest'
+          purge_own_stale_devices: '#/components/schemas/PurgeOwnDevicesRequest'
+
+    ResetSessionResult:
+      type: object
+      required: [action, jid, reset_device_ids]
+      properties:
+        action: { const: reset_session }
+        jid: { type: string }
+        reset_device_ids:
+          type: array
+          items: { type: integer }
+    PurgeOwnDevicesResult:
+      type: object
+      required: [action, purged_device_ids]
+      properties:
+        action: { const: purge_own_stale_devices }
+        purged_device_ids:
+          type: array
+          items: { type: integer }
+          description: Device ids removed from the account's published device list.
+    OmemoActionResult:
+      oneOf:
+        - $ref: '#/components/schemas/ResetSessionResult'
+        - $ref: '#/components/schemas/PurgeOwnDevicesResult'
+      discriminator:
+        propertyName: action
+        mapping:
+          reset_session: '#/components/schemas/ResetSessionResult'
+          purge_own_stale_devices: '#/components/schemas/PurgeOwnDevicesResult'
+
+    HealthResponse:
+      type: object
+      required: [xmpp_connected, omemo_ready, supported_encryptions, capabilities]
+      properties:
+        xmpp_connected:
+          type: boolean
+          description: Whether the XMPP session is currently established.
+        omemo_ready:
+          type: boolean
+          description: Whether the OMEMO plugin finished initialization (keys loaded or generated).
+        supported_encryptions:
+          type: array
+          items: { type: string }
+          description: >-
+            Mechanism identifiers this build actually supports, from the same
+            vocabulary as the request `encryption` allow-list, e.g.
+            `["eu.siacs.conversations.axolotl", "plaintext"]`. Requests
+            containing only unsupported mechanisms fail with
+            `unsupported_by_bridge` results.
+        capabilities:
+          type: array
+          items: { type: string }
+          description: Feature strings announced by the XMPP server (disco#info), e.g. `urn:xmpp:mam:2`.
