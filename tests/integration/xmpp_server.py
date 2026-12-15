@@ -170,6 +170,7 @@ class TestXmppServer:
       ["docker", "inspect", "-f", "{{.State.Running}}", container_id],
       capture_output=True,
       check=False,
+      stdin=subprocess.DEVNULL,
       timeout=30.0,
     )
     return inspect.stdout.decode().strip() == "true"

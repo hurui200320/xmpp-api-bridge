@@ -42,13 +42,22 @@ info:
     `SendMessageResponse` (or `MediaSendResponse`) body with `sent: false`
     instead. Request validation failures (including framework-level body
     validation) are reported as `400 BAD_REQUEST` in the standard envelope;
-    they never use HTTP 422.
+    they never use HTTP 422. Validation always precedes business checks: a
+    request that fails validation is answered with `400` without any XMPP
+    interaction, even when a `409`/`422`/`503` condition would also apply.
 
     - Nullable convention: every response object lists all of its properties
     as `required`. A field whose value can be absent is typed nullable
     (`[T, 'null']`) and is serialized as an explicit JSON `null`; collections
     are always present and empty (`[]` / `{}`) when there is nothing to
     report. Clients can rely on every documented field being present.
+
+    - Request bodies are null-tolerant: an optional request field may be
+    sent as an explicit JSON `null` or omitted, with identical meaning
+    (`"text": null` behaves exactly like a missing `text`). Required request
+    fields must be present and non-null. A field that is present (non-null)
+    must still satisfy its own constraints (non-empty string, at least one
+    entry, ...).
 
     - Event consumption is pull-only (short or long polling). Updates are kept
     for a fixed retention window (default 72 hours) and then deleted. There is
@@ -376,9 +385,10 @@ paths:
           description: >-
             No stanza was sent: no allowed mechanism reached any recipient
             device, an intended recipient has a device with undecided trust
-            (fail-closed), or the target room is semi-anonymous and the
-            request was OMEMO-only. The body reports the per-mechanism and
-            per-device outcome.
+            (fail-closed), every allowed mechanism is unsupported by this
+            instance (e.g. OMEMO disabled in the bridge configuration), or
+            the target room is semi-anonymous and the request was OMEMO-only.
+            The body reports the per-mechanism and per-device outcome.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SendMessageResponse' }
@@ -431,7 +441,11 @@ paths:
 
 
         `Idempotency-Key` behaves as on `POST /v1/messages`; only `200`
-        responses are cached.
+        responses are cached. Conflict detection never hashes the raw HTTP
+        body (multipart boundaries differ between retries): two requests
+        with the same key are considered identical when the canonicalized
+        `payload` JSON, the SHA-256 digest of the `file` bytes and the
+        effective `filename`/`mime_type` all match.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -489,9 +503,10 @@ paths:
             Nothing was uploaded or sent: a precondition check failed before
             the upload started (no allowed mechanism reached any recipient
             device, an intended recipient has a device with undecided trust,
-            or the target room is semi-anonymous and the request was
-            OMEMO-only), so the XMPP file server holds no orphaned file. The
-            body reports the per-mechanism and per-device outcome.
+            every allowed mechanism is unsupported by this instance, or the
+            target room is semi-anonymous and the request was OMEMO-only), so
+            the XMPP file server holds no orphaned file. The body reports the
+            per-mechanism and per-device outcome.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MediaSendResponse' }
@@ -754,7 +769,9 @@ paths:
       description: >-
         Removes the room from persistence and sends the leave presence when
         the bridge is online. Works while offline: persistence is removed and
-        the room simply is not re-joined on the next connect.
+        the room simply is not re-joined on the next connect. Leaving a room
+        that was never joined (or already left) also returns `204`: the
+        operation is idempotent.
       requestBody:
         required: true
         content:
@@ -897,8 +914,10 @@ paths:
       summary: List own identity and known contact devices
       description: >-
         Returns the bridge's own device (id and fingerprint) plus, per
-        contact, the known OMEMO devices with their fingerprints, namespaces,
-        activity and current trust level. A physical device may advertise
+        contact, the known OMEMO devices with their fingerprints (where the
+        device's bundle has already been fetched; `null` until then, see
+        OmemoDevice), namespaces, activity and current trust level. A
+        physical device may advertise
         several OMEMO namespaces (legacy OMEMO and/or OMEMO 2); activity is
         tracked per namespace. Trust is bound to `jid + fingerprint`, not to
         the device id alone.
@@ -1087,10 +1106,13 @@ components:
       description: >-
         The bridge currently has no usable XMPP session (`XMPP_DISCONNECTED`)
         or the OMEMO plugin has not finished initializing (`OMEMO_NOT_READY`);
-        both are transient, retry later. On the OMEMO endpoints this status
-        also carries `OMEMO_DISABLED` when OMEMO is disabled in the bridge
-        configuration, a permanent state until the bridge is reconfigured
-        (check `omemo_enabled` on `GET /v1/health`).
+        both are transient, retry later. On the `/v1/omemo/*` endpoints this
+        status also carries `OMEMO_DISABLED` when OMEMO is disabled in the
+        bridge configuration, a permanent state until the bridge is
+        reconfigured (check `omemo_enabled` on `GET /v1/health`). The send
+        endpoints never answer `503 OMEMO_DISABLED`; see
+        `supported_encryptions` on `GET /v1/health` for how an OMEMO
+        mechanism is reported on a disabled instance.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1310,7 +1332,12 @@ components:
             (note: messages in rooms without XEP-0359 support cannot be
             referenced reliably); for `direct` chats, the sender's `origin-id`,
             then the stanza `id` attribute — never the local server-assigned
-            `stanza-id`, which the peer never sees.
+            `stanza-id`, which the peer never sees. If a message carries
+            neither `origin-id` nor a stanza `id` attribute (rare: old
+            clients, some system messages), the local `stanza-id` is used
+            when present, else the bridge generates a synthetic id; such an
+            id identifies the message inside this bridge only and cannot be
+            used for cross-client references.
         stanza_id:
           type: [string, 'null']
           description: >-
@@ -1676,8 +1703,10 @@ components:
         - required: [raw_children_xml]
       description: >-
         One outgoing message stanza. At least one of `text`, `extensions` or
-        `raw_children_xml` must be provided, and each provided field must be
-        non-empty (see the field constraints). In this version the bridge's
+        `raw_children_xml` must carry a non-null value, and each present
+        field must be non-empty (see the field constraints; optional fields
+        may also be sent as explicit `null`, which counts as absent). In
+        this version the bridge's
         OMEMO support encrypts only the message body (legacy OMEMO; OMEMO 2
         with SCE payload encryption is not implemented yet, see
         `supported_encryptions` on `GET /v1/health`), so when the allow-list
@@ -1703,7 +1732,9 @@ components:
             may go unused (reported as `skipped`). `plaintext` must be the
             only entry when present. The bridge performs no fallback outside
             this list and never degrades to plaintext on its own. Check
-            `GET /v1/health` for the mechanisms the current build supports.
+            `GET /v1/health` for the mechanisms this bridge instance
+            currently supports; `supported_encryptions` there also defines
+            the behavior when OMEMO is disabled.
         reply_to:
           anyOf:
             - $ref: '#/components/schemas/ReplyReference'
@@ -1713,24 +1744,26 @@ components:
             XEP-0428 fallback quoting; include quoted text in `text` yourself
             if legacy-client visibility matters.
         text:
-          type: string
+          type: [string, 'null']
           minLength: 1
           description: >-
             Plain-text body. Required when the allow-list contains only OMEMO
             mechanisms (the bridge's OMEMO layer encrypts only the body in
             this version; see the request description). Must be non-empty
-            when present: an empty body is rejected with `400 BAD_REQUEST`
-            (legacy OMEMO skips empty bodies).
+            when present (an explicit `null` counts as absent): an empty body
+            is rejected with `400 BAD_REQUEST` (legacy OMEMO skips empty
+            bodies).
         extensions:
-          type: object
+          type: [object, 'null']
           minProperties: 1
           description: >-
             Additional XEP payloads to attach, keyed by XML namespace.
             Attached to the outer stanza unencrypted under legacy OMEMO. Must
-            carry at least one entry when present.
+            carry at least one entry when present (an explicit `null` counts
+            as absent).
           additionalProperties: { type: object }
         raw_children_xml:
-          type: array
+          type: [array, 'null']
           minItems: 1
           items:
             type: string
@@ -1740,7 +1773,7 @@ components:
             for features the bridge does not model. Parsed and re-serialized
             (declarations/DTDs/entities rejected); attached to the outer
             stanza unencrypted under legacy OMEMO. Must carry at least one
-            child when present.
+            child when present (an explicit `null` counts as absent).
 
     SendMessageMediaRequest:
       type: object
@@ -1773,14 +1806,14 @@ components:
             - $ref: '#/components/schemas/ReplyReference'
             - type: 'null'
         extensions:
-          type: object
+          type: [object, 'null']
           minProperties: 1
           description: >-
             Additional XEP payloads to attach to the media stanza, keyed by
             XML namespace; same semantics as on `SendMessageRequest`.
           additionalProperties: { type: object }
         raw_children_xml:
-          type: array
+          type: [array, 'null']
           minItems: 1
           items:
             type: string
@@ -1789,13 +1822,13 @@ components:
             Raw XML child elements appended to the outgoing media stanza;
             same semantics as on `SendMessageRequest`.
         filename:
-          type: string
+          type: [string, 'null']
           minLength: 1
           description: >-
             Filename to use for the upload and the stanza's file metadata.
             Defaults to the uploaded part's filename.
         mime_type:
-          type: string
+          type: [string, 'null']
           minLength: 1
           description: >-
             MIME type announced for the file. Defaults to the uploaded part's
@@ -2028,7 +2061,7 @@ components:
       properties:
         room_jid: { type: string }
         nick: { type: string }
-        password: { type: string }
+        password: { type: [string, 'null'] }
 
     LeaveRoomRequest:
       type: object
@@ -2051,7 +2084,7 @@ components:
             `subscribe` sends an outgoing request, `remove` deletes the roster
             item and cancels the subscription.
         remark:
-          type: string
+          type: [string, 'null']
           description: Roster name to set for the contact; only used with `approve` and `subscribe`.
 
     RawStanzaRequest:
@@ -2076,11 +2109,11 @@ components:
             attribute is optional: the bridge assigns a unique wire id for
             correlation, replacing any client-supplied id.
         timeout_seconds:
-          type: integer
+          type: [integer, 'null']
           minimum: 1
           maximum: 60
           default: 15
-          description: How long to wait for the response stanza.
+          description: How long to wait for the response stanza; `null` counts as omitted (default 15).
 
     IqResponse:
       type: object
@@ -2123,9 +2156,17 @@ components:
           minimum: 1
           maximum: 4294967295
         fingerprint:
-          type: string
+          type: [string, 'null']
           pattern: '^[0-9a-f]{64}$'
-          description: Curve25519 fingerprint (64 lowercase hex characters); trust is bound to this, not to the device id.
+          description: >-
+            Curve25519 fingerprint (64 lowercase hex characters); trust is
+            bound to this, not to the device id. `null` while the device's
+            bundle has not been fetched: a device freshly discovered via the
+            contact's PEP device list, or a fetch that failed with
+            `BUNDLE_NOT_FOUND`/`BUNDLE_DOWNLOAD_FAILED`. Obtain it with
+            `GET /v1/omemo/devices?jid=...&refresh=true`. The trust API
+            targets `jid + fingerprint`, so a bundle-less device must be
+            refreshed before it can be trusted.
         namespaces:
           type: array
           items: { type: string }
@@ -2192,11 +2233,13 @@ components:
           type: string
           description: Contact whose ratchet sessions should be replaced.
         device_id:
-          type: integer
+          type: [integer, 'null']
           format: int64
           minimum: 1
           maximum: 4294967295
-          description: Restrict the reset to one device; omit to reset all sessions with that contact.
+          description: >-
+            Restrict the reset to one device; omit (or send `null`) to reset
+            all sessions with that contact.
     PurgeOwnDevicesRequest:
       type: object
       required: [action]
@@ -2293,9 +2336,14 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Mechanism identifiers this build actually supports, from the same
-            vocabulary as the request `encryption` allow-list, e.g.
-            `["eu.siacs.conversations.axolotl", "plaintext"]`. Requests
+            Mechanism identifiers this bridge instance currently supports,
+            from the same vocabulary as the request `encryption` allow-list,
+            e.g. `["eu.siacs.conversations.axolotl", "plaintext"]`. When
+            `omemo_enabled` is `false` the list is `["plaintext"]`: an OMEMO
+            mechanism requested anyway is then reported with status
+            `unsupported_by_bridge` on the send endpoints (a `422` when no
+            allowed mechanism remains), never with `503 OMEMO_DISABLED` —
+            that code is reserved for the `/v1/omemo/*` endpoints. Requests
             containing only unsupported mechanisms fail with
             `unsupported_by_bridge` results.
         max_upload_bytes:

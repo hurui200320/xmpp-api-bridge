@@ -45,6 +45,54 @@ following perspectives:
   is a business outcome, not a validation failure). Register a global `RequestValidationError` handler that
   overrides the framework default.
 
+## Internal architecture invariants
+
+These constraints come from the design discussion (see Reference item 3) and must hold in the implementation.
+Until the corresponding code exists, this section is their home; afterwards the code and its comments are the
+single source of truth and this section only points at the relevant modules.
+
+- Single event loop: `slixmpp` and `uvicorn` must run on the same `asyncio` event loop in one process (startup
+  order: SQLite init → slixmpp connect → `await uvicorn.Server(config).serve()`). Never operate slixmpp objects
+  from another thread or a second loop.
+- SQLite: one database file. Every connection sets `PRAGMA journal_mode = WAL`, `synchronous = FULL`,
+  `foreign_keys = ON`, `busy_timeout = 5000`. OMEMO Storage `_store`/`_delete` calls commit immediately. Inbound
+  OMEMO messages follow the atomic order: decrypt → build update JSON → persist into `updates` with COMMIT →
+  wake long-poll waiters (Double Ratchet forward secrecy makes re-fetching impossible, so skipping the commit
+  loses the message forever).
+- Single homes: all runtime configuration lives in one config module (TOML file plus environment-variable
+  overrides); all DDL lives in one database module. No other module reads environment variables or executes
+  schema statements.
+- Single-account exclusivity: the bridge owns exactly one bot JID. On a fresh empty database with
+  `purge_own_devices_on_fresh_db = true`, the account's PEP device lists are overwritten so only the current
+  device remains. Never restore an outdated SQLite backup over a running OMEMO database.
+- Media handling: stream into bounded temporary files under the configured temp dir and delete them in `finally`;
+  no long-term file store.
+- XML parsing: all inbound/outbound XML parsing uses `defusedxml`; `xml.etree.ElementTree` must not be imported
+  anywhere.
+
+## Implementation notes — known pitfalls
+
+Pointers for upcoming implementation work; the details live in the schema and in the code once written.
+
+- TLS trust in tests: the test stack's upload slot URLs use `https://127.0.0.1:5281/` behind the local CA
+  (`tests/xmpp_server/certs/ca/ca.crt`). `httpx.AsyncClient` needs the same CA `ssl_context` as slixmpp for the
+  XEP-0363 upload and `GET /v1/media/{media_id}` integration tests, otherwise TLS verification fails there.
+- Media download SSRF handling: do not enable `follow_redirects`. Follow redirects in a manual loop with a hop
+  cap, resolve DNS per hop, check the resolved IP against the private-address policy, and connect using the
+  resolved IP while keeping the `Host` header (and TLS SNI) of the original hostname — this closes the
+  DNS-rebinding hole.
+- `POST /v1/messages/media` in FastAPI: receive the `payload` part as a form field (`Form()`) and validate the
+  JSON manually (`model_validate_json`); FastAPI's generated OpenAPI will not map it to
+  `$ref: SendMessageMediaRequest` (the contract alignment test only compares `(path, method)` sets, so this is
+  expected, not a failure). Note that python-multipart treats a part carrying a `filename` as a file, so a client
+  that puts a filename on the `payload` part arrives as an upload rather than a string — handle that case
+  explicitly (reject or parse). Integration tests must cover a `payload` part carrying a
+  `Content-Type: application/json` header.
+- Integration-test MUC helpers: instant rooms on the test Prosody are semi-anonymous by default
+  (`whois = "moderators"`). That is exactly right for `MUC_SEMI_ANONYMOUS_NOT_SUPPORTED` tests; a test that needs
+  an OMEMO-capable room must set `muc#roomconfig_whois = "anyone"` and `muc#roomconfig_membersonly = true`
+  through the XEP-0045 room configuration form.
+
 ## Type checking — pyright, strict mode
 
 Configured in `pyrightconfig.json` (`typeCheckingMode: "strict"`). Run through `uv run pyright`; imports
@@ -127,6 +175,16 @@ documented-but-unimplemented path). This is what turns "the implementation
 must match the schema" (see Reference) into a CI gate, since
 `openapi-spec-validator` only checks the YAML's validity.
 
+Two lightweight gates go into the same test module (or the suite generally):
+
+- Auth coverage: a static assertion that every registered route except
+  `GET /v1/health` carries the auth dependency, so a forgotten
+  `Depends(require_auth)` fails the suite instead of shipping an open route.
+- Validation-envelope check: a unit test posting an invalid body (e.g.
+  malformed JSON) to a JSON endpoint must receive the `400 BAD_REQUEST`
+  standard envelope, never FastAPI's default `422` (see the HTTP layer rule
+  in Code quality and style rules).
+
 ### Test isolation
 
 - Unit tests share nothing: each test writes its SQLite database and any other files into its own temporary
@@ -151,3 +209,7 @@ When touching `pyproject.toml`, also run `uv build` to catch packaging problems 
 - DO NOT touch git after making changes. User should review the change and manually stage the changes.
   - Do not mutate git state (stage, stash, commit, push, rebase, etc.) unless user explicitly asked you to do so.
   - Read-only operations are always fine, no user confirmation required.
+- Before implementing any code, first check the reference documents and dependencies. If those documents have internal
+  conflicts and/or don't agree with each other, stop and ask user to clearify, or suggest how to tweak the docs to
+  match the dependencies/code/protocol. ONLY start implementing after every reference material and user instructions
+  matches.
