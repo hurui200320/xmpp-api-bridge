@@ -276,6 +276,8 @@ api_token = "${MISSING_TOKEN}"
     self.assertEqual(config.xmpp.jid, "bot@example.com")
 
   def test_unresolvable_path_raises_config_error(self) -> None:
+    # Outside the mock allow-list (see AGENTS.md, "Mock hygiene"): expanduser only raises RuntimeError when no
+    # home directory can be determined, which no hermetic environment or filesystem state can trigger.
     with mock.patch("pathlib.Path.expanduser", side_effect=RuntimeError("no home directory")):
       with self.assertRaises(ConfigError) as ctx:
         load_config("~/config.toml")

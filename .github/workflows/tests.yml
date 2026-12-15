@@ -1,5 +1,6 @@
 # Checks from AGENTS.md: OpenAPI schema validation, lint (ruff check + format),
-# typecheck (pyright strict), unit + integration tests, and a packaging build.
+# typecheck (pyright strict), the unit coverage gate (95% branch coverage; see
+# pyproject.toml), unit + integration tests, and a packaging build.
 # A REUSE license compliance check runs first (see REUSE.toml and the "License"
 # section of README.md).
 #
@@ -75,6 +76,15 @@ jobs:
       - name: Typecheck
         # pyrightconfig.json selects strict mode and resolves imports from .venv.
         run: uv run pyright
+
+      # The unit coverage gate: source scope, branch mode and the 95% threshold
+      # live in [tool.coverage.run] / [tool.coverage.report] of pyproject.toml.
+      # The separate integration gate is not wired yet; see docs/TODO.md.
+      - name: Run unit tests with coverage
+        run: uv run coverage run -m unittest discover -s tests/unit
+
+      - name: Enforce coverage threshold
+        run: uv run coverage report
 
       # The integration tests bring up the docker compose stack in
       # tests/xmpp_server/ themselves (see tests/integration/xmpp_server.py)

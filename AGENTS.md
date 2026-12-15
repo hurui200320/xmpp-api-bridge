@@ -138,6 +138,8 @@ uv run openapi-spec-validator docs/api/openapi.yaml   # valid OpenAPI 3.1 schema
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
+uv run coverage run -m unittest discover -s tests/unit   # unit suite under coverage
+uv run coverage report               # enforce the 95% unit coverage gate
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
 
@@ -184,6 +186,62 @@ Two lightweight gates go into the same test module (or the suite generally):
   malformed JSON) to a JSON endpoint must receive the `400 BAD_REQUEST`
   standard envelope, never FastAPI's default `422` (see the HTTP layer rule
   in Code quality and style rules).
+
+### Coverage gates
+
+Two independent gates are enforced, one per test suite; they are never merged into a single combined number.
+Line coverage takes the logical OR over all tests, so a strong suite can mask a weak one: unit tests that mock
+everything can report 100% while the integration suite exercises nothing against the real server.
+
+- Unit gate (active): at least 95% branch coverage over all of `src/xmpp_api_bridge`, measured on the
+  `tests/unit` run alone. Scope and threshold live in `[tool.coverage.run]` / `[tool.coverage.report]` of
+  `pyproject.toml`; CI runs `uv run coverage run -m unittest discover -s tests/unit` followed by
+  `uv run coverage report`.
+- Integration gate (deferred): measured on the `tests/integration` run alone, with its own threshold calibrated
+  from the first real integration suite. It is wired into CI when the first integration tests that import
+  `xmpp_api_bridge` land (see `docs/TODO.md`). Its counted scope is the whole XMPP-related logic: the XMPP layer,
+  message parsing, OMEMO, media handling (XEP-0363), dispatch and long-poll, and the HTTP routes. These modules
+  are never omit-able. In particular, OMEMO must always be exercised against the real server, because mocking
+  the crypto layer can produce perfect line coverage while the security properties are never validated. Only
+  non-XMPP infrastructure may be omitted from the integration report: `config.py`, `main.py`, and the database
+  module. The omit list declares what integration tests must own, not what they may not touch. Because the
+  database module is omitted from the integration gate, the atomic inbound-OMEMO order invariant (see
+  `Internal architecture invariants`) is a unit-test responsibility.
+
+### Coverage rules for tests
+
+- Production code paths must be exercised in-process. Subprocess-driven tests (for example `ConfigCliTest`)
+  validate the real entry point end to end but never feed either coverage gate, because `coverage` does not
+  trace child processes.
+- `# pragma: no cover` requires an adjacent comment explaining why the line cannot be exercised; restructure the
+  code instead when possible. The `if __name__ == "__main__"` guard is excluded centrally in `pyproject.toml`.
+- In async tests (`unittest.IsolatedAsyncioTestCase`) no coverage flags are needed: coroutines run on the same
+  process and are traced normally. Every task or future created during a test must be awaited, or explicitly
+  cancelled and joined, before the test returns; abandoned coroutines show as uncovered lines and can hide
+  deadlocks.
+
+### Mock hygiene
+
+Coverage records which lines executed; it does not verify that assertions are meaningful. Mocks are allowed only
+at a dependency seam declared by the module under test, and only when the real collaborator cannot run
+hermetically. In review, every `mock.patch` target must be classifiable as a declared dependency of the module
+under test: never mock the module under test itself, nothing below the seam being replaced, and no collaborator
+of a collaborator.
+
+- Allowed mock targets: the slixmpp client object (when testing the thin `xmpp/` wrapper layer) or the wrapper
+  module (when testing business logic above it); outbound third-party HTTP, preferring `httpx.MockTransport` or a
+  local test server so the real redirect/DNS policy code runs; wall-clock or monotonic time; environment
+  variables via `mock.patch.dict`.
+- Never mock: the database (use real SQLite in a temporary directory), the filesystem (use real temporary
+  directories), and the OMEMO/crypto layer (slixmpp-omemo runs for real in-process; tests that need a live
+  server belong to the integration suite).
+- Every direct mock construction must pin a spec (`create_autospec` / `MagicMock(spec=...)`); `create=True` and
+  unspec'd constructions are forbidden. Spec'd mocks fail at patch time when the attribute does not exist and at
+  call time when signatures drift, so mock drift surfaces loudly instead of passing silently. The static gate in
+  `tests/test_mock_hygiene.py` (a suite-level check: it scans the whole `tests/` tree and runs with the full-suite
+  discovery, not the unit-only pass) enforces the mechanical part of these rules.
+- A mock target outside the allow-list needs a justification comment at the patch site, mirroring the
+  `pyright: ignore` convention.
 
 ### Test isolation
 

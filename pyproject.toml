@@ -35,7 +35,21 @@ packages = ["src/xmpp_api_bridge"]
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
     "openapi-spec-validator>=0.9.0",
     "pyright[nodejs]>=1.1.414",
     "ruff>=0.17.7",
 ]
+
+# Coverage configuration; the gate scope and rationale live in the "Coverage gates" section of AGENTS.md.
+[tool.coverage.run]
+source_pkgs = ["xmpp_api_bridge"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+# Two decimals so a failing total (e.g. 94.9%) never displays as "95%".
+precision = 2
+# The module entry point only executes outside the test harness.
+exclude_also = ["if __name__ == .__main__.:"]
