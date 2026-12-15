@@ -11,6 +11,11 @@ dependencies = [
     "fastapi>=0.168",
     "uvicorn[standard]>=0.56",
     "aiosqlite>=0.22",
+    "slixmpp-omemo>=2.2.0",
+    "python-multipart>=0.0.34",
+    "httpx>=0.29.0",
+    "cryptography>=51.0.1",
+    "defusedxml>=0.7.1",
 ]
 
 [project.urls]

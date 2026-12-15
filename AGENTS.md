@@ -40,6 +40,10 @@ following perspectives:
   (`tests/`). A change that would push a file past the cap must refactor it first: split by cohesive responsibility
   into named modules. Grab-bag files (`utils.py`, `helpers.py`, `common.py`) are forbidden. They just relocate the
   problem.
+- HTTP layer (FastAPI): FastAPI's default handler maps `RequestValidationError` to HTTP 422, but the schema requires
+  request validation failures as `400 BAD_REQUEST` in the standard error envelope (the `422` of the send endpoints
+  is a business outcome, not a validation failure). Register a global `RequestValidationError` handler that
+  overrides the framework default.
 
 ## Type checking — pyright, strict mode
 
@@ -57,6 +61,9 @@ resolve from `.venv`, so run `uv sync` once after cloning or after dependency ch
   `try/except`) or `typing.cast("list[Any]", ...)` over chained isinstance checks.
 - Do not silence diagnostics with `# pyright: ignore` unless there is a comment explaining why; restructure the code
   instead when possible.
+- slixmpp / slixmpp-omemo are not fully typed. Confine the calls strict pyright cannot infer to thin wrapper
+  functions inside the `xmpp/` layer (for the wrapper pattern see `tests/integration/xmpp_server.py`); do not
+  scatter `# pyright: ignore` through HTTP routes or business logic.
 
 ## Lint & format — ruff
 
@@ -78,6 +85,7 @@ From this directory:
 
 ```bash
 uv sync                              # keep .venv / uv.lock in sync
+uvx reuse@6.2.0 lint                 # license compliance (REUSE.toml declares the repo defaults)
 uv run openapi-spec-validator docs/api/openapi.yaml   # valid OpenAPI 3.1 schema
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
@@ -89,11 +97,24 @@ The OpenAPI schema validation runs before the code checks in CI as well: `docs/a
 source of truth (see Reference), so an invalid schema must fail before lint, type checking or tests. The validator
 comes from the `dev` dependency group, so `uv.lock` pins its exact version.
 
+The `reuse` invocation above is pinned to the exact version CI runs (`.github/workflows/tests.yml`). `REUSE.toml`
+declares the repository's default licenses: a new file must either carry a valid SPDX header or be covered by a
+`REUSE.toml` entry, otherwise the violation surfaces only in CI.
+
 The discover command also runs the integration tests in `tests/integration/`,
 which drive the local Prosody stack in `tests/xmpp_server/` through docker
 compose (c2s, TLS, MUC, file share, MAM/PEP) and skip automatically when
 `docker compose` is unavailable. The same stack serves manual development; see
 `tests/xmpp_server/README.md` for accounts, ports and client setup.
+
+### Test isolation
+
+- Unit tests share nothing: each test writes its SQLite database and any other files into its own temporary
+  directory (`tempfile`), never a fixed path.
+- The local Prosody stack is shared across integration tests, so PEP device lists, MUC memberships and MAM
+  archives accumulate between cases. Tests that need clean XMPP state must not depend on the persistent state of
+  the fixed accounts: register ephemeral accounts (`register-user.sh` / `prosodyctl register`) and create MUC
+  rooms with random names (e.g. a per-test uuid prefix) instead of reusing long-lived state.
 
 When touching `pyproject.toml`, also run `uv build` to catch packaging problems early.
 

@@ -394,7 +394,10 @@ paths:
         Uploads a single file and sends exactly one XMPP message stanza whose
         body is the file URL (and, for plaintext transfers, an XEP-0066 OOB
         element). One media message per call; several files are sent by
-        calling this endpoint several times.
+        calling this endpoint several times. The JSON `payload` form part
+        carries the same optional stanza decorations as `POST /v1/messages`
+        (`reply_to`, `extensions`, `raw_children_xml`; see
+        SendMessageMediaRequest).
 
 
         The file is streamed to temporary storage, checked against the bridge
@@ -593,13 +596,14 @@ paths:
         references expire together with the update retention window.
 
 
-        For encrypted transfers the plaintext size is known from the
-        decrypted byte count and `Content-Length` is set. For plaintext
-        sources whose upstream omits `Content-Length`, the bridge streams
-        through a bounded temporary buffer; if the source exceeds the
-        download size limit mid-stream, the response is aborted with `413`
-        after headers were already sent, so clients should treat a
-        connection reset on this endpoint as a possible size-limit trip.
+        The download size limit is always enforced before the response
+        headers are sent, so a size-limit trip is always a real `413`
+        response and never a mid-stream abort: encrypted transfers are
+        decrypted into a bounded temporary file for AES-GCM verification,
+        plaintext sources with an upstream `Content-Length` are checked
+        against that length up front, and plaintext sources without a length
+        are streamed into the same bounded temporary file first. The
+        response `Content-Length` is therefore always set.
 
 
         To prevent SSRF, source URLs must use `http` or `https`; targets that
@@ -629,9 +633,12 @@ paths:
               schema: { type: string }
             Content-Length:
               description: >-
-                Set when the size is known before streaming (always for
-                decrypted transfers; for plaintext sources when the upstream
-                provided a length).
+                Always set: the plaintext size is known before the response
+                begins, either from the upstream length (checked against the
+                download size limit up front) or from the fully received
+                (and, for encrypted transfers, decrypted) temporary file (see
+                the endpoint description).
+              required: true
               schema:
                 type: integer
                 format: int64
@@ -647,7 +654,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         "413":
-          description: The source file exceeds the bridge download size limit.
+          description: >-
+            The source file exceeds the bridge download size limit; detected
+            before any response begins, so nothing is sent.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -885,7 +894,8 @@ paths:
         contact's current PEP device lists and downloads bundles for unknown
         devices first; this performs network operations and can fail with
         `502`/`503`. Use it to learn a brand-new contact's fingerprints
-        before the first send instead of triggering a `422`.
+        before the first send instead of triggering a `422`. The endpoint
+        requires OMEMO to be enabled and ready; see the `503` response.
       parameters:
         - name: jid
           in: query
@@ -938,7 +948,8 @@ paths:
 
 
         Setting trust is a local storage operation and does not require the
-        XMPP connection.
+        XMPP connection, but it requires OMEMO to be enabled; see the `503`
+        response.
       requestBody:
         required: true
         content:
@@ -961,6 +972,8 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         "500":
           $ref: '#/components/responses/InternalError'
+        "503":
+          $ref: '#/components/responses/XmppUnavailable'
 
   /v1/omemo/actions:
     post:
@@ -1052,8 +1065,11 @@ components:
     XmppUnavailable:
       description: >-
         The bridge currently has no usable XMPP session (`XMPP_DISCONNECTED`)
-        or the OMEMO plugin has not finished initializing (`OMEMO_NOT_READY`).
-        Retry later.
+        or the OMEMO plugin has not finished initializing (`OMEMO_NOT_READY`);
+        both are transient, retry later. On the OMEMO endpoints this status
+        also carries `OMEMO_DISABLED` when OMEMO is disabled in the bridge
+        configuration, a permanent state until the bridge is reconfigured
+        (check `omemo_enabled` on `GET /v1/health`).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1085,7 +1101,8 @@ components:
             `MUC_NOT_JOINED`, `MUC_JOIN_FAILED`, `MEDIA_NOT_FOUND`,
             `MEDIA_TOO_LARGE`, `MEDIA_URL_BLOCKED`, `MEDIA_UPSTREAM_ERROR`,
             `XMPP_DISCONNECTED`, `XMPP_UPSTREAM_ERROR`, `OMEMO_NOT_READY`,
-            `UNKNOWN_DEVICE`, `IQ_TIMEOUT`, `INTERNAL`. New codes may appear
+            `OMEMO_DISABLED`, `UNKNOWN_DEVICE`, `IQ_TIMEOUT`, `INTERNAL`. New
+            codes may appear
             at any time. Per-mechanism and per-device send outcomes are not
             carried here; they appear in the `results` and `recipient_errors`
             arrays of the send responses (see MechanismResult and
@@ -1179,9 +1196,10 @@ components:
             device (64 lowercase hex characters, no separators); `null` for
             plaintext.
         trust_level:
-          type: [string, 'null']
-          $ref: '#/components/schemas/TrustLevel'
           description: Current trust level of the sending device; `null` for plaintext.
+          anyOf:
+            - $ref: '#/components/schemas/TrustLevel'
+            - type: 'null'
 
     ReplyReference:
       type: object
@@ -1400,7 +1418,10 @@ components:
       description: >-
         An inbound OMEMO message could not be decrypted. Emitted so the
         downstream can alert or trigger recovery (e.g. `reset_session`);
-        the encrypted stanza itself is dropped.
+        the encrypted stanza itself is dropped. This update type carries no
+        `encryption` object (see DecryptionErrorUpdate): the sending device's
+        fingerprint and trust state may be unknown at failure time, so
+        `sender_device_id` and `fingerprint` are `null` when unavailable.
       properties:
         mechanism:
           type: string
@@ -1462,11 +1483,11 @@ components:
             XML, the poll did not pass `include_raw=true`, or the update type
             carries its XML in `payload` instead (`raw_stanza` updates).
 
-    ChatUpdateBase:
+    ChatContextBase:
       allOf:
         - $ref: '#/components/schemas/UpdateBase'
         - type: object
-          required: [chat, sender, encryption, extensions]
+          required: [chat, sender, extensions]
           properties:
             chat: { $ref: '#/components/schemas/Chat' }
             sender:
@@ -1474,7 +1495,6 @@ components:
               anyOf:
                 - $ref: '#/components/schemas/Sender'
                 - type: 'null'
-            encryption: { $ref: '#/components/schemas/EncryptionInfo' }
             extensions:
               type: object
               description: >-
@@ -1483,6 +1503,14 @@ components:
                 content as the value. Empty object when none. New namespaces
                 appear as new keys without breaking older clients.
               additionalProperties: { type: object }
+
+    ChatUpdateBase:
+      allOf:
+        - $ref: '#/components/schemas/ChatContextBase'
+        - type: object
+          required: [encryption]
+          properties:
+            encryption: { $ref: '#/components/schemas/EncryptionInfo' }
 
     MessageUpdate:
       allOf:
@@ -1546,7 +1574,7 @@ components:
             payload: { $ref: '#/components/schemas/OmemoDevicePayload' }
     DecryptionErrorUpdate:
       allOf:
-        - $ref: '#/components/schemas/ChatUpdateBase'
+        - $ref: '#/components/schemas/ChatContextBase'
         - type: object
           required: [type, payload]
           properties:
@@ -1621,9 +1649,10 @@ components:
         - required: [raw_children_xml]
       description: >-
         One outgoing message stanza. At least one of `text`, `extensions` or
-        `raw_children_xml` must be provided. When the allow-list contains only
-        OMEMO mechanisms, `text` is required (legacy OMEMO encrypts only the
-        body); a request without `text` is rejected with `400 BAD_REQUEST`.
+        `raw_children_xml` must be provided, and each provided field must be
+        non-empty (see the field constraints). When the allow-list contains
+        only OMEMO mechanisms, `text` is required (legacy OMEMO encrypts only
+        the body); a request without `text` is rejected with `400 BAD_REQUEST`.
       properties:
         chat: { $ref: '#/components/schemas/Chat' }
         encryption:
@@ -1654,21 +1683,31 @@ components:
             if legacy-client visibility matters.
         text:
           type: string
-          description: Plain-text body. Required when the allow-list contains only OMEMO mechanisms.
+          minLength: 1
+          description: >-
+            Plain-text body. Required when the allow-list contains only OMEMO
+            mechanisms. Must be non-empty when present: an empty body is
+            rejected with `400 BAD_REQUEST` (legacy OMEMO skips empty bodies).
         extensions:
           type: object
+          minProperties: 1
           description: >-
             Additional XEP payloads to attach, keyed by XML namespace.
-            Attached to the outer stanza unencrypted under legacy OMEMO.
+            Attached to the outer stanza unencrypted under legacy OMEMO. Must
+            carry at least one entry when present.
           additionalProperties: { type: object }
         raw_children_xml:
           type: array
-          items: { type: string }
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
           description: >-
             Raw XML child elements appended to the outgoing message stanza,
             for features the bridge does not model. Parsed and re-serialized
             (declarations/DTDs/entities rejected); attached to the outer
-            stanza unencrypted under legacy OMEMO.
+            stanza unencrypted under legacy OMEMO. Must carry at least one
+            child when present.
 
     SendMessageMediaRequest:
       type: object
@@ -1693,6 +1732,25 @@ components:
             Allow-list of encryption mechanisms; same rules and priority
             semantics as on `POST /v1/messages`. `plaintext` uploads the file
             as-is; OMEMO mechanisms encrypt it per XEP-0454 before upload.
+        reply_to:
+          description: >-
+            Message being replied to (XEP-0461); same semantics as `reply_to`
+            on `SendMessageRequest`.
+          anyOf:
+            - $ref: '#/components/schemas/ReplyReference'
+            - type: 'null'
+        extensions:
+          type: object
+          description: >-
+            Additional XEP payloads to attach to the media stanza, keyed by
+            XML namespace; same semantics as on `SendMessageRequest`.
+          additionalProperties: { type: object }
+        raw_children_xml:
+          type: array
+          items: { type: string }
+          description: >-
+            Raw XML child elements appended to the outgoing media stanza;
+            same semantics as on `SendMessageRequest`.
         filename:
           type: string
           description: >-

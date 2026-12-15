@@ -50,7 +50,7 @@ the integration tests:
 | :------ | :------------------- | :------------------------------------ |
 | alice   | alice-test-password  | test actor (human-like client)        |
 | bob     | bob-test-password    | test actor (human-like client)        |
-| bridge  | bridge-test-password | the bridge's account, server admin    |
+| bridge  | bridge-test-password | the bridge's account (regular user)   |
 
 ## Connection details
 

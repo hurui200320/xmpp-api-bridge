@@ -9,7 +9,10 @@
 
 -- Server identity and administration
 
-admins = { "bridge@xmpp.test" }
+-- No server admins: the account under test must hold the same role as the
+-- production bridge (a normal registered user); admin status changes
+-- permission outcomes in several server modules.
+admins = {}
 
 authentication = "internal_hashed"
 storage = "internal"
@@ -58,6 +61,7 @@ modules_enabled = {
   "vcard_legacy";
   "version";
   "ping";
+  "smacks";    -- stream management/resumption (XEP-0198), core since 0.12
   "mam";       -- message archive
   "offline";
   "register";  -- kept for password changes; account creation stays disabled
