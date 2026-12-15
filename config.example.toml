@@ -1,0 +1,46 @@
+# Example configuration for xmpp-api-bridge.
+#
+# ${VAR} placeholders are substituted from the process environment at startup;
+# write $${VAR} for a literal ${VAR}. An unset placeholder is a startup error.
+# Unknown keys are rejected, so the keys below are the complete set.
+# Keep the deployed copy private on the host (chmod 600) if it contains
+# literal secrets instead of ${VAR} references.
+
+[xmpp]
+jid = "bot@example.com"
+password = "${XMPP_PASSWORD}"
+resource = "api-bridge"
+# Optional: set the server host and port manually; when omitted, SRV records
+# of the JID's domain are used.
+# host = "xmpp.example.com"
+# port = 5222
+mam_catchup = true
+mam_initial_lookback_seconds = 0
+mam_max_messages_per_archive = 500
+mam_max_age_hours = 72
+auto_answer_receipts = true                 # auto-reply to XEP-0184 delivery receipts
+contact_requests_mode = "report"            # report | accept | reject
+
+[omemo]
+enabled = true
+trust_mode = "auto_all"                     # auto_all | btbv | manual
+purge_own_devices_on_fresh_db = true        # purge PEP zombies on first start with an empty DB
+fallback_body = "This message is OMEMO encrypted."
+
+[http]
+host = "0.0.0.0"
+port = 8080
+api_token = "${BRIDGE_API_TOKEN}"
+
+[storage]
+sqlite_path = "/app/data/bridge.db"
+update_ttl_hours = 72
+idempotency_ttl_seconds = 600
+store_raw_xml = true                        # keep raw_xml in updates for include_raw queries
+
+[media]
+temp_dir = "/tmp/xmpp-bridge-media"
+max_download_bytes = 104857600              # 100 MiB
+max_upload_bytes = 104857600                # 100 MiB
+download_timeout_seconds = 60
+allow_private_ip_download = false           # keep false in production (SSRF protection)

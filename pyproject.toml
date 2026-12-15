@@ -17,6 +17,7 @@ dependencies = [
     "httpx>=0.29.0",
     "cryptography>=51.0.1",
     "defusedxml>=0.7.1",
+    "pydantic-settings>=2.16.4",
 ]
 
 [project.urls]

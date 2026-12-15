@@ -59,9 +59,9 @@ single source of truth and this section only points at the relevant modules.
   OMEMO messages follow the atomic order: decrypt → build update JSON → persist into `updates` with COMMIT →
   wake long-poll waiters (Double Ratchet forward secrecy makes re-fetching impossible, so skipping the commit
   loses the message forever).
-- Single homes: all runtime configuration lives in one config module (TOML file plus environment-variable
-  overrides); all DDL lives in one database module. No other module reads environment variables or executes
-  schema statements.
+- Single homes: all runtime configuration lives in `src/xmpp_api_bridge/config.py` (the module docstring
+  defines the environment-access policy); all DDL lives in one database module. No other module reads
+  environment variables or executes schema statements.
 - Single-account exclusivity: the bridge owns exactly one bot JID. On a fresh empty database with
   `purge_own_devices_on_fresh_db = true`, the account's PEP device lists are overwritten so only the current
   device remains. Never restore an outdated SQLite backup over a running OMEMO database.
