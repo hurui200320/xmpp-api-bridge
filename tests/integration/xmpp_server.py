@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import hashlib
 import os
+import secrets
 import shutil
 import socket
 import ssl
@@ -263,6 +264,31 @@ class TestXmppServer:
       if result.returncode != 0:
         output = (result.stderr + result.stdout).decode(errors="replace").strip()
         print(f"register {user}@{DOMAIN} exited {result.returncode}: {output}")
+
+  async def register_ephemeral_account(self) -> tuple[str, str]:
+    """Register a fresh account for one test and return (user, password).
+
+    Username and password are random, so concurrent tests never share account
+    state (see the test isolation rules in AGENTS.md); create any MUC rooms
+    for this account with random names too. The account stays registered on
+    the shared stack after the test ends — tests must depend only on state
+    they create themselves, never on leftovers. The shared stack must already
+    run (call ensure_ready() first, as the smoke-test template does). The
+    subprocess call blocks and is kept off the event loop like in
+    ensure_ready().
+    """
+    return await asyncio.to_thread(self._register_ephemeral_account)
+
+  def _register_ephemeral_account(self) -> tuple[str, str]:
+    user = f"eph-{secrets.token_hex(8)}"
+    password = secrets.token_hex(16)
+    result = self._compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
+    if result.returncode != 0:
+      # Unlike _provision_accounts, a fresh random name cannot collide, so a
+      # failure here is a real problem.
+      output = (result.stderr + result.stdout).decode(errors="replace").strip()
+      raise RuntimeError(f"registering {user}@{DOMAIN} failed: {output}")
+    return user, password
 
   def _teardown(self) -> None:
     if not self._started_by_fixture or os.environ.get("XMPP_TEST_KEEP") == "1":

@@ -107,6 +107,26 @@ compose (c2s, TLS, MUC, file share, MAM/PEP) and skip automatically when
 `docker compose` is unavailable. The same stack serves manual development; see
 `tests/xmpp_server/README.md` for accounts, ports and client setup.
 
+During development iterations, run only the unit tests (they never touch
+docker):
+
+```bash
+uv run python -m unittest discover -s tests/unit
+```
+
+The full suite above must still run before finishing any change.
+
+HTTP route tests use the same `unittest` stack, not pytest (do not add it):
+`unittest.IsolatedAsyncioTestCase` driving the ASGI app directly with
+`httpx.AsyncClient(transport=httpx.ASGITransport(app=...))`.
+
+Once routes exist, a contract alignment test must compare the
+`(path, method)` set exposed by `app.openapi()` against `docs/api/openapi.yaml`
+exactly (both directions: no implemented-but-undocumented route, no
+documented-but-unimplemented path). This is what turns "the implementation
+must match the schema" (see Reference) into a CI gate, since
+`openapi-spec-validator` only checks the YAML's validity.
+
 ### Test isolation
 
 - Unit tests share nothing: each test writes its SQLite database and any other files into its own temporary

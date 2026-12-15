@@ -3,8 +3,9 @@
 # Output goes to certs/ (gitignored). Idempotent: existing certificates are
 # kept unless --force is passed.
 #
-# A single certificate covers the main domain and both components, copied
-# under each hostname so Prosody's automatic certificate discovery finds it.
+# A single certificate covers the main domain, both components and the
+# loopback IP (the HTTP upload slot URLs point at 127.0.0.1), copied under
+# each hostname so Prosody's automatic certificate discovery finds it.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -51,7 +52,7 @@ if ! {
       -CA "$CA_DIR/ca.crt" -CAkey "$CA_DIR/ca.key" -CAcreateserial \
       -out "$CERTS_DIR/$PRIMARY_HOST.crt" -days 825 \
       -extfile <(printf "%s\nextendedKeyUsage=serverAuth\n" \
-        "subjectAltName=DNS:xmpp.test,DNS:conference.xmpp.test,DNS:upload.xmpp.test")
+        "subjectAltName=DNS:xmpp.test,DNS:conference.xmpp.test,DNS:upload.xmpp.test,IP:127.0.0.1")
 } >/dev/null 2>"$gen_log"; then
   echo "Certificate generation failed:" >&2
   cat "$gen_log" >&2

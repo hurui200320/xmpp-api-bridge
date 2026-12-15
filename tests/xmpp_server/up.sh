@@ -38,6 +38,19 @@ for i in $(seq 1 60); do
   sleep 1
 done
 
+# The HTTPS service port is part of the contract too (slot URLs point there);
+# give it the same readiness wait as c2s.
+for i in $(seq 1 60); do
+  if (echo > /dev/tcp/127.0.0.1/5281) 2>/dev/null; then
+    break
+  fi
+  if [[ "$i" == 60 ]]; then
+    echo "Prosody did not open port 5281 in time; check 'docker compose logs prosody'." >&2
+    exit 1
+  fi
+  sleep 1
+done
+
 # Re-registering an existing account fails; the exit code is ignored so this
 # stays idempotent without depending on version-specific error strings.
 while read -r user password; do
@@ -51,6 +64,7 @@ echo
 echo "Test server ready:"
 echo "  c2s STARTTLS:   127.0.0.1:5222"
 echo "  c2s direct TLS: 127.0.0.1:5223"
-echo "  HTTP (file share, websocket): 127.0.0.1:5280"
+echo "  HTTPS (file share, websocket): 127.0.0.1:5281"
+echo "  HTTP (debug only): 127.0.0.1:5280"
 echo "  JID domain: xmpp.test   CA to trust: $PWD/certs/ca/ca.crt"
 echo "Verify with: uv run python -m unittest discover -s tests"

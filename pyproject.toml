@@ -9,6 +9,7 @@ requires-python = ">=3.14"
 dependencies = [
     "slixmpp>=1.18",
     "fastapi>=0.168",
+    "pydantic>=2",
     "uvicorn[standard]>=0.56",
     "aiosqlite>=0.22",
     "slixmpp-omemo>=2.2.0",
@@ -20,6 +21,9 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/hurui200320/xmpp-api-bridge"
+
+[project.scripts]
+xmpp-api-bridge = "xmpp_api_bridge.main:main"
 
 [build-system]
 requires = ["hatchling"]

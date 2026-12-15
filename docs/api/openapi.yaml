@@ -335,7 +335,11 @@ paths:
         without sending again. Only successful `200` responses are cached; a
         retry after a `422` or `5xx` (no stanza transmitted) is processed
         normally. Reusing a key with a different request body is a `409
-        IDEMPOTENCY_KEY_CONFLICT`.
+        IDEMPOTENCY_KEY_CONFLICT`. A request that arrives while an earlier
+        request with the same key is still in progress waits for that
+        request to finish instead of sending a second time: if the earlier
+        request succeeded, the waiter receives the cached response;
+        otherwise the waiter is processed as a normal retry.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -400,10 +404,18 @@ paths:
         SendMessageMediaRequest).
 
 
-        The file is streamed to temporary storage, checked against the bridge
-        upload size limit and the XMPP server's advertised maximum file size
-        (exceeding either fails with `413` before anything is sent or
-        uploaded), then uploaded to HTTP File Upload (XEP-0363). Plaintext
+        Steps run strictly in this order. (1) Request validation and size
+        checks: the file is streamed to temporary storage and checked
+        against the bridge upload size limit and the XMPP server's
+        advertised maximum file size; exceeding either fails with `413`
+        before anything else happens. (2) Send precondition checks: MUC
+        state (sending to an unjoined MUC is `409 MUC_NOT_JOINED`) and the
+        OMEMO prerequisites — allow-list validation, recipient device
+        resolution, fail-closed undecided trust, semi-anonymous MUC
+        refusal; every `409`/`422` outcome happens here, before any upload,
+        so a rejected send leaves no orphaned file on the XMPP file server.
+        (3) The file is encrypted (for OMEMO mechanisms) and uploaded to
+        HTTP File Upload (XEP-0363). (4) The stanza is sent. Plaintext
         sends upload the file as-is and reference the `https://` slot URL;
         OMEMO sends encrypt the file first (AES-256-GCM, random 12-byte IV)
         and upload it per XEP-0454, referencing the resulting `aesgcm://`
@@ -412,12 +424,10 @@ paths:
         OMEMO.
 
 
-        Encryption semantics (allow-list validation, per-device outcomes,
-        fail-closed undecided trust, semi-anonymous MUC refusal) are identical
-        to `POST /v1/messages`; sending to an unjoined MUC is a `409
-        MUC_NOT_JOINED`. For MUC sends the same reflection wait applies, so
-        `message_id` is the MUC-assigned stanza-id whenever the reflection
-        arrives in time.
+        Per-mechanism and per-device outcomes, reflection wait semantics and
+        warnings are identical to `POST /v1/messages`. For MUC sends the
+        same reflection wait applies, so `message_id` is the MUC-assigned
+        stanza-id whenever the reflection arrives in time.
 
 
         `Idempotency-Key` behaves as on `POST /v1/messages`; only `200`
@@ -476,10 +486,12 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         "422":
           description: >-
-            The file was not sent: no allowed mechanism reached any recipient
+            Nothing was uploaded or sent: a precondition check failed before
+            the upload started (no allowed mechanism reached any recipient
             device, an intended recipient has a device with undecided trust,
             or the target room is semi-anonymous and the request was
-            OMEMO-only.
+            OMEMO-only), so the XMPP file server holds no orphaned file. The
+            body reports the per-mechanism and per-device outcome.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MediaSendResponse' }
@@ -598,11 +610,15 @@ paths:
 
         The download size limit is always enforced before the response
         headers are sent, so a size-limit trip is always a real `413`
-        response and never a mid-stream abort: encrypted transfers are
-        decrypted into a bounded temporary file for AES-GCM verification,
-        plaintext sources with an upstream `Content-Length` are checked
-        against that length up front, and plaintext sources without a length
-        are streamed into the same bounded temporary file first. The
+        response and never a mid-stream abort. Every source — encrypted or
+        plaintext, with or without an upstream `Content-Length` — is
+        therefore fully streamed into the same bounded temporary file before
+        the response begins; for encrypted transfers the file is decrypted
+        in that step for AES-GCM verification. The upstream `Content-Length`
+        is used only as an early fast-fail against the limit, never as a
+        pass-through license: the limit is enforced on the actual bytes
+        received, and a source whose actual byte count exceeds its declared
+        length is aborted with `502` (the upstream cannot be trusted). The
         response `Content-Length` is therefore always set.
 
 
@@ -634,10 +650,9 @@ paths:
             Content-Length:
               description: >-
                 Always set: the plaintext size is known before the response
-                begins, either from the upstream length (checked against the
-                download size limit up front) or from the fully received
-                (and, for encrypted transfers, decrypted) temporary file (see
-                the endpoint description).
+                begins because every source is fully received (and, for
+                encrypted transfers, decrypted) into a temporary file first
+                (see the endpoint description).
               required: true
               schema:
                 type: integer
@@ -986,7 +1001,13 @@ paths:
         when a contact's session is desynchronized. The replacement builds
         new sessions from the peer's bundles and notifies the peer with empty
         OMEMO messages, so it requires a live connection and can partially
-        fail; per-namespace failures are reported in `failures`.
+        fail; per-namespace failures are reported in `failures`. The action
+        reports its outcome with `200` whenever it could be carried out and
+        per-namespace results were collected — including the case where
+        every namespace failed (`reset_device_ids: []` with a non-empty
+        `failures`); `502` is reserved for operations the XMPP server
+        rejected or failed as a whole, and `404` for unknown contacts or
+        devices.
         `purge_own_stale_devices` overwrites the account's published device
         lists on the server (one per OMEMO namespace) so that only the
         bridge's current device remains; intended for recovery after the
@@ -1491,7 +1512,13 @@ components:
           properties:
             chat: { $ref: '#/components/schemas/Chat' }
             sender:
-              description: Sender identity; `null` when unknown (e.g. semi-anonymous MUC without occupant resolution).
+              description: >-
+                Sender identity; `null` only for updates that have no sender
+                identity at all, i.e. room-level system messages sent by the
+                bare room JID. Ordinary MUC messages always carry the
+                sender's nickname (plus `occupant_id` where the room
+                provides one) even in semi-anonymous rooms, where `jid` and
+                `resource` are `null` instead of the whole sender.
               anyOf:
                 - $ref: '#/components/schemas/Sender'
                 - type: 'null'
@@ -1650,9 +1677,13 @@ components:
       description: >-
         One outgoing message stanza. At least one of `text`, `extensions` or
         `raw_children_xml` must be provided, and each provided field must be
-        non-empty (see the field constraints). When the allow-list contains
-        only OMEMO mechanisms, `text` is required (legacy OMEMO encrypts only
-        the body); a request without `text` is rejected with `400 BAD_REQUEST`.
+        non-empty (see the field constraints). In this version the bridge's
+        OMEMO support encrypts only the message body (legacy OMEMO; OMEMO 2
+        with SCE payload encryption is not implemented yet, see
+        `supported_encryptions` on `GET /v1/health`), so when the allow-list
+        contains only OMEMO mechanisms, `text` is required and a request
+        without `text` is rejected with `400 BAD_REQUEST`. The requirement
+        may be relaxed for OMEMO 2 in a future version.
       properties:
         chat: { $ref: '#/components/schemas/Chat' }
         encryption:
@@ -1686,8 +1717,10 @@ components:
           minLength: 1
           description: >-
             Plain-text body. Required when the allow-list contains only OMEMO
-            mechanisms. Must be non-empty when present: an empty body is
-            rejected with `400 BAD_REQUEST` (legacy OMEMO skips empty bodies).
+            mechanisms (the bridge's OMEMO layer encrypts only the body in
+            this version; see the request description). Must be non-empty
+            when present: an empty body is rejected with `400 BAD_REQUEST`
+            (legacy OMEMO skips empty bodies).
         extensions:
           type: object
           minProperties: 1
@@ -1741,23 +1774,29 @@ components:
             - type: 'null'
         extensions:
           type: object
+          minProperties: 1
           description: >-
             Additional XEP payloads to attach to the media stanza, keyed by
             XML namespace; same semantics as on `SendMessageRequest`.
           additionalProperties: { type: object }
         raw_children_xml:
           type: array
-          items: { type: string }
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
           description: >-
             Raw XML child elements appended to the outgoing media stanza;
             same semantics as on `SendMessageRequest`.
         filename:
           type: string
+          minLength: 1
           description: >-
             Filename to use for the upload and the stanza's file metadata.
             Defaults to the uploaded part's filename.
         mime_type:
           type: string
+          minLength: 1
           description: >-
             MIME type announced for the file. Defaults to the uploaded part's
             Content-Type, else `application/octet-stream`.
@@ -1859,7 +1898,7 @@ components:
         message_id:
           type: [string, 'null']
           description: >-
-            Id of the sent message stanza, in transmission order. For MUC
+            Id of the sent message stanza. For MUC
             sends this is the MUC-assigned stanza-id when the reflection
             arrived within the wait window, else the client-generated id
             (with a `muc_reflection_timeout` warning). `null` when `sent` is

@@ -36,13 +36,18 @@ s2s_direct_tls_ports = { 5270 }
 -- other with the local CA / self-signed certificates instead of public PKI.
 s2s_secure_auth = false
 
--- HTTP services: plain HTTP on 5280, no reverse proxy involved.
+-- HTTP services: file share upload/download and websocket. HTTPS on 5281 is
+-- the canonical listener: slot URLs must be https:// so OMEMO media sends can
+-- build valid aesgcm:// URLs (XEP-0454: only https:// URLs may be converted).
+-- Plain HTTP on 5280 stays mapped for curl-style debugging only; it is never
+-- referenced by generated URLs.
 http_ports = { 5280 }
-https_ports = { }
+https_ports = { 5281 }
 http_interfaces = { "*", "::" }
+https_interfaces = { "*", "::" }
 -- Upload slot URLs are built from this, so they resolve to the host-mapped
 -- port without any DNS record.
-http_external_url = "http://127.0.0.1:5280/"
+http_external_url = "https://127.0.0.1:5281/"
 
 -- No rate limits: the limits module is omitted so deterministic tests are
 -- never throttled.
@@ -89,7 +94,7 @@ Component "conference.xmpp.test" "muc"
 -- Defined manually here (note: the docker env template's option name for the
 -- expiry is misspelled, so the template is not a reliable reference).
 Component "upload.xmpp.test" "http_file_share"
-  -- Upload/download HTTP traffic is served on the shared HTTP port under the
+  -- Upload/download HTTP traffic is served on the shared HTTPS port under the
   -- host the client actually connects to (no DNS involved locally).
   http_host = "127.0.0.1"
   http_file_share_expires_after = "3d"

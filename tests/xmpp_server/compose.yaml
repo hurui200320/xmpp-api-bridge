@@ -14,8 +14,10 @@ services:
       - "127.0.0.1:5222:5222"
       # client connections (direct TLS)
       - "127.0.0.1:5223:5223"
-      # HTTP services: file share upload/download, websocket
+      # HTTP services (debugging only; generated URLs never point here)
       - "127.0.0.1:5280:5280"
+      # HTTPS services: file share upload/download (slot URLs), websocket
+      - "127.0.0.1:5281:5281"
 
     volumes:
       # Full standalone config; the image's env template is not used.

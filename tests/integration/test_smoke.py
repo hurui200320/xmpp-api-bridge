@@ -8,6 +8,7 @@ template for future integration tests: acquire the shared server with
 
 import asyncio
 import unittest
+import uuid
 from collections.abc import Iterable
 from typing import cast
 
@@ -113,6 +114,28 @@ class XmppServerSmokeTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(any(identity[0] == "conference" for identity in identities))
     self.assertIn("http://jabber.org/protocol/muc", features)
     self.assertIn("urn:xmpp:mam:2", features)
+
+  async def test_muc_occupant_id(self) -> None:
+    """XEP-0421 occupant ids: advertised by rooms and stamped on our presence.
+
+    The bridge maps these ids to `Sender.occupant_id`, which survives
+    nick changes in semi-anonymous rooms, so the capability must be on by
+    default (built into mod_muc since Prosody 13).
+    """
+    client = await self._login(STARTTLS_PORT, direct_tls=False)
+    client.register_plugin("xep_0045")  # pyright: ignore[reportUnknownMemberType]
+    # Random room name: the shared stack accumulates rooms between tests
+    # (see the test isolation rules in AGENTS.md).
+    room = JID(f"{uuid.uuid4().hex}@conference.{DOMAIN}")
+    own_presence, _subject, _occupants, _history = await client.plugin["xep_0045"].join_muc_wait(
+      room, "smoke", timeout=30.0
+    )
+    _identities, features = await self._disco_features(str(room))
+    self.assertIn("urn:xmpp:occupant-id:0", features)
+    occupant_id = own_presence.xml.find("{urn:xmpp:occupant-id:0}occupant-id")
+    if occupant_id is None:
+      self.fail("own presence carries no XEP-0421 occupant-id")
+    self.assertTrue(occupant_id.get("id"))
 
   async def test_upload_component_advertises_http_upload(self) -> None:
     _identities, features = await self._disco_features(f"upload.{DOMAIN}")
