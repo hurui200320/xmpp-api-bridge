@@ -62,9 +62,12 @@ single source of truth and this section only points at the relevant modules.
 - Single homes: all runtime configuration lives in `src/xmpp_api_bridge/config.py` (the module docstring
   defines the environment-access policy); all DDL lives in one database module. No other module reads
   environment variables or executes schema statements.
-- Single-account exclusivity: the bridge owns exactly one bot JID. On a fresh empty database with
-  `purge_own_devices_on_fresh_db = true`, the account's PEP device lists are overwritten so only the current
-  device remains. Never restore an outdated SQLite backup over a running OMEMO database.
+- Single-account exclusivity: the bridge owns exactly one bot JID and never shares it with another client.
+  With `purge_stale_devices_on_boot = true` (default), every startup overwrites the account's PEP device lists
+  so only the current device remains: any other device on the account counts as stale, because the bridge is the
+  account's only legitimate client. This converges the published list to the local OMEMO state after a database
+  loss, a crash during recovery, or a restored backup. Never restore an outdated SQLite backup over a running
+  OMEMO database.
 - Media handling: stream into bounded temporary files under the configured temp dir and delete them in `finally`;
   no long-term file store.
 - XML parsing: all inbound/outbound XML parsing uses `defusedxml`; `xml.etree.ElementTree` must not be imported

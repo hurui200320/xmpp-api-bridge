@@ -45,7 +45,7 @@ contact_requests_mode = "accept"
 [omemo]
 enabled = false
 trust_mode = "manual"
-purge_own_devices_on_fresh_db = false
+purge_stale_devices_on_boot = false
 fallback_body = "Encrypted fallback"
 
 [http]
@@ -106,7 +106,7 @@ class ConfigLoadingTest(unittest.TestCase):
 
     self.assertFalse(config.omemo.enabled)
     self.assertEqual(config.omemo.trust_mode, TrustMode.MANUAL)
-    self.assertFalse(config.omemo.purge_own_devices_on_fresh_db)
+    self.assertFalse(config.omemo.purge_stale_devices_on_boot)
     self.assertEqual(config.omemo.fallback_body, "Encrypted fallback")
 
     self.assertEqual(config.http.host, "127.0.0.1")
@@ -143,7 +143,7 @@ class ConfigLoadingTest(unittest.TestCase):
 
     self.assertTrue(config.omemo.enabled)
     self.assertEqual(config.omemo.trust_mode, TrustMode.AUTO_ALL)
-    self.assertTrue(config.omemo.purge_own_devices_on_fresh_db)
+    self.assertTrue(config.omemo.purge_stale_devices_on_boot)
     self.assertEqual(config.omemo.fallback_body, "This message is OMEMO encrypted.")
 
     self.assertEqual(config.http.host, "0.0.0.0")

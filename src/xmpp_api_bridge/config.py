@@ -86,7 +86,7 @@ class OmemoConfig(BaseModel):
 
   enabled: bool = True
   trust_mode: TrustMode = TrustMode.AUTO_ALL
-  purge_own_devices_on_fresh_db: bool = True
+  purge_stale_devices_on_boot: bool = True
   fallback_body: str = "This message is OMEMO encrypted."
 
 

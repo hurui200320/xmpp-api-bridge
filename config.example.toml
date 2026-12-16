@@ -24,7 +24,7 @@ contact_requests_mode = "report"            # report | accept | reject
 [omemo]
 enabled = true
 trust_mode = "auto_all"                     # auto_all | btbv | manual
-purge_own_devices_on_fresh_db = true        # purge PEP zombies on first start with an empty DB
+purge_stale_devices_on_boot = true          # purge every account device except ours on each start
 fallback_body = "This message is OMEMO encrypted."
 
 [http]
