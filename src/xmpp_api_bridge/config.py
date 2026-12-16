@@ -21,7 +21,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import (
   BaseSettings,
   PydanticBaseSettingsSource,
@@ -97,7 +97,17 @@ class HttpConfig(BaseModel):
 
   host: str = Field(default="0.0.0.0", min_length=1)
   port: int = Field(default=8080, ge=1, le=65535)
+  # ASCII-only (enforced by _ascii_api_token): the auth comparison matches the
+  # token's bytes against the raw wire bytes (see xmpp_api_bridge.http.auth),
+  # and HTTP clients disagree on how to encode non-ASCII header values.
   api_token: SecretStr = Field(min_length=1)
+
+  @field_validator("api_token")
+  @classmethod
+  def _ascii_api_token(cls, value: SecretStr) -> SecretStr:
+    if not value.get_secret_value().isascii():
+      raise ValueError("must contain only ASCII characters")
+    return value
 
 
 class StorageConfig(BaseModel):

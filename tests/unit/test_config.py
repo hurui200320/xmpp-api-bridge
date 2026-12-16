@@ -333,6 +333,12 @@ api_token = "${MISSING_TOKEN}"
     message = self._load_error(content)
     self.assertIn("http.port", message)
 
+  def test_non_ascii_api_token_rejected(self) -> None:
+    content = MINIMAL_CONFIG.replace("secret-token", "töken")
+    message = self._load_error(content)
+    self.assertIn("http.api_token", message)
+    self.assertIn("ASCII", message)
+
   def test_non_positive_ttl_rejected(self) -> None:
     content = MINIMAL_CONFIG + "[storage]\nupdate_ttl_hours = 0\n"
     message = self._load_error(content)
