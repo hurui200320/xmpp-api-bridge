@@ -242,6 +242,11 @@ class Database:
   single statement is committed immediately; use :meth:`transaction` for
   multi-statement atomic blocks. ``transaction`` must not be nested.
 
+  The statement methods and the :attr:`connection` property are package-internal: only the repositories
+  and the OMEMO storage of this package may call them. Modules outside the ``db`` package go through the
+  repositories for data access and through :meth:`transaction` for atomic blocks (see AGENTS.md,
+  "Module boundaries — Kotlin-style encapsulation").
+
   Statement methods (:meth:`execute`, :meth:`execute_insert`, :meth:`fetch_one`,
   :meth:`fetch_all`) translate every ``sqlite3.Error`` into
   :class:`DatabaseError` (see :meth:`_statement`), so callers above this class
@@ -282,7 +287,10 @@ class Database:
 
   @property
   def connection(self) -> aiosqlite.Connection:
-    """Raw aiosqlite access; bypasses the cross-transaction task guard of :meth:`execute`."""
+    """Raw aiosqlite access; bypasses the cross-transaction task guard of :meth:`execute`.
+
+    Package-internal: see the class docstring for the audience restriction.
+    """
     if self._connection is None:
       raise DatabaseError("database connection is closed")
     return self._connection

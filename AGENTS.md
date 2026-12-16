@@ -73,6 +73,52 @@ single source of truth and this section only points at the relevant modules.
 - XML parsing: all inbound/outbound XML parsing uses `defusedxml`; `xml.etree.ElementTree` must not be imported
   anywhere.
 
+## Module boundaries — Kotlin-style encapsulation
+
+The codebase follows Kotlin/Java-style object orientation: each package exposes a small, typed API for the
+resources it owns, and callers never reach past that API to the underlying resource. This section prescribes both
+the implemented and the planned boundaries; where a referenced anchor does not exist yet (for example the slixmpp
+client construction in `main.py`), the bullet is the requirement the upcoming code must satisfy. The rules govern
+production code under `src/`; the white-box tests of a module may exercise that module's internals, including
+underscore-prefixed names and package-internal entry points (see `tests/unit/test_database.py`, which constructs
+`Database` directly around a raw connection instead of calling `Database.open()`).
+
+- Immutable config objects: configuration is parsed once into frozen pydantic value objects shared by the whole
+  program (see the frozen models in `config.py`). A component MUST receive the specific config section it
+  needs (e.g. `XmppConfig`), never the whole parsed tree (`BridgeConfig`) and never values re-read from the
+  environment (environment access is pinned to `config.py`, see the `Single homes` invariant above).
+- Repository-gated database access: every read and write of stored data goes through a repository class
+  or the OMEMO storage. No module outside the `db` package may import `sqlite3`/`aiosqlite` or touch the raw
+  connection. Adding a table, column or query means extending the owning repository's public methods. Schema
+  statements (DDL) are covered separately by the `Single homes` invariant above.
+- Exposed db surface: outside the `db` package, data access goes through the repository classes (and the OMEMO
+  storage) and atomic multi-statement blocks through `Database.transaction()` (see the `db/repositories.py` module
+  docstring for the combination pattern, and the `Database` class docstring in `db/sqlite.py` for the cross-task
+  transaction guard and the package-internal audience of the statement methods and the `connection` property).
+  `Database`'s statement methods (`execute`, `execute_insert`, `fetch_one`, `fetch_all`) and the raw `connection`
+  property are package-internal, reserved for the repositories and the OMEMO storage; calling them from outside
+  the package, or handing them to another module so it can run its own SQL, bypasses the repositories and is a
+  violation. Apart from the composition root's opening and wiring role (see the "Constructor wiring" bullet
+  below), a component outside the `db` package may therefore hold a `Database` reference only to open
+  transactions around repository calls.
+- XMPP access through the wrapper: only the `xmpp/` wrapper package imports slixmpp (and slixmpp-omemo) and holds
+  the live client. Business logic, dispatch and HTTP routes receive the wrapper's typed methods and plain value
+  objects; they must never import slixmpp or operate client objects directly (this is the seam the type-checking
+  and mock-hygiene rules below already assume).
+- Constructor wiring: only the composition root (`main.py`) opens the `Database` and constructs repositories and
+  the slixmpp client. Every other component receives its collaborators through constructor parameters (see the
+  `__init__(db: Database, ...)` pattern in `db/repositories.py`), never by acquiring them itself.
+- Underscore means internal: a leading underscore marks names that belong to their module or class
+  (`self._connection`, module-private helpers). Other modules must not import or call them; sharing at package
+  level happens only through the public names a module exposes (see the re-exports in `db/__init__.py`).
+  Package-internal names that stay public carry no underscore; each one is declared in the owning module's or
+  class's docstring and listed for its package in this section (e.g. `Database`'s statement methods). When a
+  module reaches for an underscore-prefixed name, the owning package is missing a public method; add the method
+  instead of reaching in. The added method performs the operation itself and must never hand out the underlying
+  resource (a connection, cursor, or raw row tuple) to the caller.
+- Value objects over raw rows: repositories return named record classes (e.g. `UpdateRecord`, `RoomRecord`; see
+  `db/repositories.py`), so callers never decode SQLite tuples themselves.
+
 ## Implementation notes — known pitfalls
 
 Pointers for upcoming implementation work; the details live in the schema and in the code once written.
