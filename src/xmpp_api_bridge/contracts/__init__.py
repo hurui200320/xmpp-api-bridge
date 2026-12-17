@@ -1,4 +1,8 @@
-"""Pydantic models mirroring docs/api/openapi.yaml, one module per API area."""
+"""Shared API contract models mirroring docs/api/openapi.yaml, one module per API area.
+
+Neutral package: both the HTTP layer and the XMPP wrapper import these value
+objects without either layer importing the other.
+"""
 
 from .base import ApiModel as ApiModel
 from .errors import Error as Error

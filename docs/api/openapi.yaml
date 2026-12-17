@@ -1341,9 +1341,11 @@ components:
         stanza_id:
           type: [string, 'null']
           description: >-
-            XEP-0359 stanza-id observed on the message, informational only.
-            In 1:1 chats each side's server assigns its own; use
-            `message_id` for references.
+            Verified XEP-0359 stanza-id assigned by a trusted archive (for
+            1:1 chats the bridge's own server archive), the same pair the
+            bridge uses for deduplication; informational only. In 1:1 chats
+            each side's server assigns its own; use `message_id` for
+            references. Stanza-ids from untrusted entities stay unexposed.
         stanza_id_by:
           type: [string, 'null']
           description: The `by` JID of the `stanza_id` above.

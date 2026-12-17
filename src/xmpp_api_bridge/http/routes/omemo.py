@@ -4,17 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 
-from ..auth import require_auth
-from ..errors import (
-  RESPONSES_BAD_REQUEST,
-  RESPONSES_INTERNAL,
-  RESPONSES_NOT_FOUND,
-  RESPONSES_UNAUTHORIZED,
-  RESPONSES_UNAVAILABLE,
-  RESPONSES_UPSTREAM,
-  ApiError,
-)
-from ..models import (
+from ...contracts import (
   OmemoActionRequest,
   OmemoActionResult,
   OmemoContact,
@@ -27,6 +17,16 @@ from ..models import (
   TrustLevel,
   TrustRequest,
   TrustResult,
+)
+from ..auth import require_auth
+from ..errors import (
+  RESPONSES_BAD_REQUEST,
+  RESPONSES_INTERNAL,
+  RESPONSES_NOT_FOUND,
+  RESPONSES_UNAUTHORIZED,
+  RESPONSES_UNAVAILABLE,
+  RESPONSES_UPSTREAM,
+  ApiError,
 )
 
 router = APIRouter(tags=["OMEMO"])

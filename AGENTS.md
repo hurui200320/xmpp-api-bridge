@@ -44,6 +44,7 @@ following perspectives:
   request validation failures as `400 BAD_REQUEST` in the standard error envelope (the `422` of the send endpoints
   is a business outcome, not a validation failure). Register a global `RequestValidationError` handler that
   overrides the framework default.
+- Prefer the solution that fail fast and cause no silent data loss. If loss is unavoidable, we must fail loudly.
 
 ## Internal architecture invariants
 
@@ -206,6 +207,12 @@ compose (c2s, TLS, MUC, file share, MAM/PEP) and skip automatically when
 `docker compose` is unavailable. The same stack serves manual development; see
 `tests/xmpp_server/README.md` for accounts, ports and client setup.
 
+CI runs three separate discovery steps instead of full-suite discovery:
+`tests/unit` (unit coverage gate), `tests/integration` (integration coverage
+gate) and the explicit `test_mock_hygiene.py` pattern. A new test module
+placed elsewhere under `tests/` runs under local full-suite discovery but
+would be skipped by CI unless a discovery step covers it.
+
 During development iterations, run only the unit tests (they never touch
 docker):
 
@@ -246,15 +253,16 @@ everything can report 100% while the integration suite exercises nothing against
   `tests/unit` run alone. Scope and threshold live in `[tool.coverage.run]` / `[tool.coverage.report]` of
   `pyproject.toml`; CI runs `uv run coverage run -m unittest discover -s tests/unit` followed by
   `uv run coverage report`.
-- Integration gate (deferred): measured on the `tests/integration` run alone, with its own threshold calibrated
-  from the first real integration suite. It is wired into CI when the first integration tests that import
-  `xmpp_api_bridge` land (see `docs/TODO.md`). Its counted scope is the whole XMPP-related logic: the XMPP layer,
+- Integration gate (active): measured on the `tests/integration` run alone, with its own threshold calibrated
+  from the first real integration suite. The wiring (the threshold and the omit pattern, in the `Run integration
+  tests with coverage` and `Enforce integration coverage threshold` steps) lives in `.github/workflows/tests.yml`.
+  Its counted scope is the whole XMPP-related logic: the XMPP layer,
   message parsing, OMEMO, media handling (XEP-0363), dispatch and long-poll, and the HTTP routes. These modules
   are never omit-able. In particular, OMEMO must always be exercised against the real server, because mocking
   the crypto layer can produce perfect line coverage while the security properties are never validated. Only
   non-XMPP infrastructure may be omitted from the integration report: `config.py`, `main.py`, and the database
-  module. The omit list declares what integration tests must own, not what they may not touch. Because the
-  database module is omitted from the integration gate, the atomic inbound-OMEMO order invariant (see
+  module (`db/sqlite.py`). The omit list declares what integration tests must own, not what they may not touch.
+  Because the database module is omitted from the integration gate, the atomic inbound-OMEMO order invariant (see
   `Internal architecture invariants`) is a unit-test responsibility.
 
 ### Coverage rules for tests
@@ -320,3 +328,6 @@ When touching `pyproject.toml`, also run `uv build` to catch packaging problems 
   conflicts and/or don't agree with each other, stop and ask user to clearify, or suggest how to tweak the docs to
   match the dependencies/code/protocol. ONLY start implementing after every reference material and user instructions
   matches.
+- Track deferred tasks in `docs/TODO.md`, so it's not silently discarded
+  - Avoid deferring tasks unless it is impossible to do now (for example, modules or code it depends on is not implemented yet).
+    If the task can be done and should be done, but just add complexity or take more time, ask user and make your suggestion.

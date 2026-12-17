@@ -5,9 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 
-from ..auth import require_auth
-from ..errors import RESPONSES_BAD_REQUEST, RESPONSES_INTERNAL, RESPONSES_UNAUTHORIZED, ApiError
-from ..models import (
+from ...contracts import (
   Chat,
   EncryptionInfo,
   MessagePayload,
@@ -17,6 +15,8 @@ from ..models import (
   Update,
   UpdatesResponse,
 )
+from ..auth import require_auth
+from ..errors import RESPONSES_BAD_REQUEST, RESPONSES_INTERNAL, RESPONSES_UNAUTHORIZED, ApiError
 
 router = APIRouter(tags=["Updates"])
 

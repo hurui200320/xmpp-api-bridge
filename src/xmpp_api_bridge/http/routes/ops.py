@@ -2,8 +2,8 @@
 
 from fastapi import APIRouter
 
+from ...contracts import HealthResponse
 from ..errors import RESPONSES_INTERNAL
-from ..models import HealthResponse
 
 router = APIRouter(tags=["Ops"])
 

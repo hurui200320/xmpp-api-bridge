@@ -10,6 +10,7 @@ temporary server for debugging a failure.
 
 import asyncio
 import atexit
+import contextlib
 import hashlib
 import os
 import secrets
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 from slixmpp import ClientXMPP
 
@@ -101,15 +103,24 @@ async def disconnect_and_wait(client: ClientXMPP) -> None:
     client.cancel_connection_attempt()
   # slixmpp 1.18 leaves the return of disconnect() and the `disconnected`
   # attribute as bare (unparameterized) Futures; strict pyright cannot infer
-  # their result types.
+  # their result types. Capture the future before disconnect(): the
+  # no-transport branch resolves it and replaces the attribute immediately.
+  disconnected = client.disconnected  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
   client.disconnect()  # pyright: ignore[reportUnknownMemberType]
   try:
     await asyncio.wait_for(
-      client.disconnected,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+      disconnected,  # pyright: ignore[reportUnknownArgumentType]
       timeout=_DISCONNECT_TIMEOUT_SECONDS,
     )
   except TimeoutError:
     pass
+  # slixmpp only cancels its outbound filter loop in XMLStream.__del__, which
+  # leaves a pending task when the test loop closes; cancel it explicitly.
+  out_filters = cast("asyncio.Future[object] | None", client._run_out_filters)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+  if out_filters is not None and not out_filters.done():
+    out_filters.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+      await out_filters
 
 
 async def probe_login(port: int, *, enable_starttls: bool) -> None:

@@ -178,6 +178,7 @@ class ConfigLoadingTest(unittest.TestCase):
 jid = "bot@example.com"
 password = "secret-password"
 resource = "$PLAIN and ${bad-name}"
+host = "xmpp.example.com"
 port = "${HTTP_PORT}"
 
 [omemo]
@@ -332,6 +333,12 @@ api_token = "${MISSING_TOKEN}"
     content = MINIMAL_CONFIG.replace('api_token = "secret-token"', 'api_token = "secret-token"\nport = 70000')
     message = self._load_error(content)
     self.assertIn("http.port", message)
+
+  def test_xmpp_port_without_host_rejected(self) -> None:
+    content = MINIMAL_CONFIG.replace('jid = "bot@example.com"', 'jid = "bot@example.com"\nport = 5222')
+    message = self._load_error(content)
+    self.assertIn("xmpp.port", message)
+    self.assertIn("port requires host to be set", message)
 
   def test_non_ascii_api_token_rejected(self) -> None:
     content = MINIMAL_CONFIG.replace("secret-token", "töken")

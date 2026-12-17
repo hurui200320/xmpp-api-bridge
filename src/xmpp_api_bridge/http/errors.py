@@ -24,7 +24,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ExceptionHandler
 
-from .models import Error, ErrorResponse
+from ..contracts import Error, ErrorResponse
 
 
 class ApiError(Exception):

@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from xmpp_api_bridge.http.models import (
+from xmpp_api_bridge.contracts import (
   Chat,
   DecryptionErrorPayload,
   DecryptionErrorUpdate,

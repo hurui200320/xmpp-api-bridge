@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, Depends
 
+from ...contracts import IqRequest, IqResponse, RawStanzaRequest
 from ..auth import require_auth
 from ..errors import (
   RESPONSES_BAD_REQUEST,
@@ -11,7 +12,6 @@ from ..errors import (
   RESPONSES_UNAVAILABLE,
   RESPONSES_UPSTREAM,
 )
-from ..models import IqRequest, IqResponse, RawStanzaRequest
 
 router = APIRouter(tags=["Raw XMPP"])
 

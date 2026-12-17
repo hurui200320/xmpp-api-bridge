@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, Depends
 
+from ...contracts import JoinRoomRequest, LeaveRoomRequest, RoomsResponse, RoomStatus
 from ..auth import require_auth
 from ..errors import (
   RESPONSES_BAD_REQUEST,
@@ -10,7 +11,6 @@ from ..errors import (
   RESPONSES_UNAVAILABLE,
   RESPONSES_UPSTREAM,
 )
-from ..models import JoinRoomRequest, LeaveRoomRequest, RoomsResponse, RoomStatus
 
 router = APIRouter(tags=["Rooms"])
 

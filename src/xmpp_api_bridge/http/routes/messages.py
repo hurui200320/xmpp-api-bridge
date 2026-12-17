@@ -5,6 +5,17 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Form, Header, UploadFile
 from pydantic import ValidationError
 
+from ...contracts import (
+  ErrorResponse,
+  MechanismResult,
+  MediaSendResponse,
+  MessageActionResponse,
+  ReactRequest,
+  RetractRequest,
+  SendMessageMediaRequest,
+  SendMessageRequest,
+  SendMessageResponse,
+)
 from ..auth import require_auth
 from ..errors import (
   RESPONSES_BAD_REQUEST,
@@ -16,17 +27,6 @@ from ..errors import (
   RESPONSES_UPSTREAM,
   ApiError,
   validation_error_details,
-)
-from ..models import (
-  ErrorResponse,
-  MechanismResult,
-  MediaSendResponse,
-  MessageActionResponse,
-  ReactRequest,
-  RetractRequest,
-  SendMessageMediaRequest,
-  SendMessageRequest,
-  SendMessageResponse,
 )
 
 router = APIRouter(tags=["Messages"])

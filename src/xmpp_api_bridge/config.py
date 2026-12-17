@@ -21,7 +21,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import (
   BaseSettings,
   PydanticBaseSettingsSource,
@@ -77,6 +77,16 @@ class XmppConfig(BaseModel):
   mam_max_age_hours: int = Field(default=72, gt=0)
   auto_answer_receipts: bool = True
   contact_requests_mode: ContactRequestsMode = ContactRequestsMode.REPORT
+
+  @field_validator("port")
+  @classmethod
+  def _port_requires_host(cls, value: int | None, info: ValidationInfo) -> int | None:
+    # A configured port without a host is unreachable: without an explicit
+    # host, SRV discovery of the JID's domain selects both (see
+    # _open_connection() in xmpp_api_bridge.xmpp.client).
+    if value is not None and info.data.get("host") is None:
+      raise ValueError("port requires host to be set")
+    return value
 
 
 class OmemoConfig(BaseModel):
