@@ -1,0 +1,1289 @@
+openapi: 3.1.0
+info:
+  title: XMPP API Bridge
+  version: 0.1.0
+  summary: Protocol-faithful XMPP gateway with unified cursor-based inbound events.
+  description: >-
+    The bridge exposes inbound message, presence, and connection observations through one ordered event log. Clients
+    reconstruct current presence by replaying the current stream's complete raw presence history from start=stream.
+    Outbound messages and presence are admitted directly to the identified active stream's ordered XMPP outbound path;
+    outbound business IQ uses synchronous request/response endpoints.
+
+    Unless an endpoint states otherwise, all requests require bearer authentication. Error responses use the common
+    ErrorResponse schema unless a specialized response schema is referenced. A 202 response on a send endpoint confirms
+    irreversible admission to the stream identified by streamEpoch, not receipt by an XMPP peer or server. Admission is
+    serialized with stream transitions and is defined in [20-API-Style.md, Outbound HTTP
+    Admission](20-API-Style.md#outbound-http-admission). A successful synchronous IQ result likewise confirms only the IQ
+    exchange described by that response.
+
+    Optional request fields may be omitted. Only fields whose schemas explicitly include null accept explicit null.
+    Required nullable fields must still be present. MessageStanza.bodies preserves every decoded body and its
+    language. SendMessageRequest.bodies likewise preserves every requested outbound body and its language. An empty array
+    represents an extension-only stanza. SendMessageRequest defines the outbound non-empty-stanza validation rule.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: http://{host}:{port}
+    description: Bridge HTTP listener.
+    variables:
+      host:
+        default: 127.0.0.1
+      port:
+        default: "8080"
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Events
+    description: Unified message, presence, and connection history, including full current-stream presence replay.
+  - name: Presence
+    description: Outbound presence stanzas.
+  - name: Messages
+    description: Outbound message stanzas.
+  - name: Roster
+    description: Authoritative roster reads.
+  - name: IQ
+    description: Synchronous outbound Info/Query operations.
+  - name: Raw XMPP
+    description: Controlled raw-stanza escape hatches.
+  - name: Operations
+    description: Runtime probes, connection state, and synchronization status.
+
+paths:
+  /v1/events:
+    get:
+      operationId: getEvents
+      tags: [Events]
+      summary: Poll the unified inbound event stream
+      description: >-
+        Returns one batch from the unified event log. The complete parameter interaction, readiness, cursor-progress,
+        bootstrap, epoch-reset, conservative event-coverage, and long-poll rules are normatively defined in
+        [20-API-Style.md, Unified Event Log and Epochs](20-API-Style.md#unified-event-log-and-epochs). The parameter and
+        response schemas below define the wire fields; clients must follow the linked state-machine rules rather than
+        infer cursor movement from a single example.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: >-
+            Opaque nextCursor returned by an earlier response. Positioning and validation follow the linked polling
+            rules.
+          schema:
+            type: string
+            minLength: 1
+        - name: start
+          in: query
+          required: false
+          description: Cold-start selector defined by the linked polling rules.
+          schema:
+            type: string
+            enum: [earliest, latest, stream]
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of events in this batch.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: timeout
+          in: query
+          required: false
+          description: Long-poll wait in seconds. Zero returns immediately.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 60
+            default: 0
+        - name: includeRaw
+          in: query
+          required: false
+          description: >-
+            Controls whether raw XML stored with message and presence events is included in returned events. This
+            response-verbosity parameter does not affect storage or retention. The storage requirements are defined in
+            [20-API-Style.md, Ingestion Durability and Presence
+            Replay](20-API-Style.md#ingestion-durability-and-presence-replay).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: A batch in committed ingestion order. The events array may be empty.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventsResponse"
+              examples:
+                truncatedRangeReturnsRetainedEvents:
+                  summary: A retention gap marks the examined range truncated without discarding retained events
+                  description: >-
+                    Older messages expired, so the single combined coverage value is TRUNCATED. The returned
+                    current-stream presence events remain valid observations, and the response does not classify the gap.
+                  value:
+                    cursorStatus: OK
+                    nextCursor: cursor_01JYC8T2F4PBDFQ3D6J88H8VQ8
+                    hasMore: false
+                    instanceEpoch: 879f0d69-a9bd-4d9d-8203-6cb285de92bb
+                    currentStreamEpoch: cfd97db8-49bc-46e9-a1fc-e176dc044527
+                    coverage: TRUNCATED
+                    events:
+                      - eventId: evt_01JYC8T2KG6M81CME3XHCRSA2Q
+                        streamEpoch: cfd97db8-49bc-46e9-a1fc-e176dc044527
+                        receivedAt: "2026-12-18T07:00:00Z"
+                        kind: PRESENCE
+                        rawXml: null
+                        presence:
+                          id: null
+                          from: alice@example.com/home
+                          to: bot@example.com/bridge
+                          type: AVAILABLE
+                          show: null
+                          statuses: []
+                          priority: null
+                          extensions: []
+                      - eventId: evt_01JYC8T2S15G94MF5S9Q5R32TN
+                        streamEpoch: cfd97db8-49bc-46e9-a1fc-e176dc044527
+                        receivedAt: "2026-12-18T07:00:00.050Z"
+                        kind: MESSAGE
+                        rawXml: null
+                        message:
+                          id: msg-id-42
+                          originId: sender-origin-17
+                          from: alice@example.com/home
+                          to: bot@example.com/bridge
+                          type: CHAT
+                          bodies:
+                            - text: Hello
+                              lang: null
+                          stanzaIds:
+                            - id: archive-id-42
+                              by: example.com
+                          delay: null
+                          extensions: []
+                expiredRangeAdvancesCursor:
+                  summary: An empty truncated batch advances beyond the reported gap
+                  description: >-
+                    All remaining events in the examined range expired. The returned cursor identifies the high-water
+                    end of that examined range rather than repeating the request cursor, and no unexamined retained
+                    events were skipped.
+                  value:
+                    cursorStatus: OK
+                    nextCursor: cursor_01JYC8T5G7JCMQQQ84KG0305W7
+                    hasMore: false
+                    instanceEpoch: 879f0d69-a9bd-4d9d-8203-6cb285de92bb
+                    currentStreamEpoch: cfd97db8-49bc-46e9-a1fc-e176dc044527
+                    coverage: TRUNCATED
+                    events: []
+                epochResetReadsNewInstance:
+                  summary: Epoch reset starts reading the new instance in the same response
+                  description: >-
+                    The request cursor belonged to another instanceEpoch. This response discards that position and
+                    returns the new instance's first stream-boundary event; nextCursor follows only that returned event.
+                  value:
+                    cursorStatus: EPOCH_RESET
+                    nextCursor: cursor_01JYC8T7P3CNJZ4DYW066G774N
+                    hasMore: false
+                    instanceEpoch: 11111111-1111-4111-8111-111111111111
+                    currentStreamEpoch: 22222222-2222-4222-8222-222222222222
+                    coverage: COMPLETE
+                    events:
+                      - eventId: evt_01JYC8T7P3MH0CVQRB5SHRYB07
+                        streamEpoch: 22222222-2222-4222-8222-222222222222
+                        receivedAt: "2026-12-18T08:00:00Z"
+                        kind: CONNECTION
+                        rawXml: null
+                        connection:
+                          state: CONNECTED
+                          reason: null
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/presence:
+    post:
+      operationId: sendPresence
+      tags: [Presence]
+      summary: Send an outbound presence stanza
+      description: >-
+        Sends broadcast presence when to is absent and directed presence when to is present.
+
+        SUBSCRIBE requests a subscription to a contact's presence, and UNSUBSCRIBE cancels that outgoing subscription.
+        SUBSCRIBED approves or pre-approves the contact's subscription to the bridge account's presence, while
+        UNSUBSCRIBED denies such a request or cancels that incoming subscription. These operations do not directly
+        delete a roster item. Roster deletion uses a roster-set IQ containing item subscription="remove", which can be
+        sent through /v1/iq. Downstream callers control these decisions unless an explicit automatic policy is enabled.
+
+        The bridge assigns the account-side sender address. Callers cannot spoof from. show and priority are valid only
+        for AVAILABLE presence. to is required for all SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE, and UNSUBSCRIBED
+        operations. The response is a send-handoff acknowledgement, not confirmation that a contact changed subscription
+        state. That outcome is observed through presence events and authoritative roster state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendPresenceRequest"
+      responses:
+        "202":
+          description: >-
+            Presence admitted to the identified active stream's ordered outbound path. Admission semantics and failure
+            before admission are defined in [20-API-Style.md, Outbound HTTP
+            Admission](20-API-Style.md#outbound-http-admission).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SendAccepted"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/messages:
+    post:
+      operationId: sendMessage
+      tags: [Messages]
+      summary: Send an outbound message stanza
+      description: >-
+        Sends one message, including extension-only stanzas that carry no body.
+
+        Extensions are supplied as raw child elements so unknown XEP payloads remain representable without adding a
+        chat-specific abstraction.
+
+        A successful response means that the stanza was irrevocably admitted to the identified active stream's ordered
+        outbound path as defined in [20-API-Style.md, Outbound HTTP
+        Admission](20-API-Style.md#outbound-http-admission). It does not mean a recipient or the archive accepted the
+        stanza.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendMessageRequest"
+      responses:
+        "202":
+          description: >-
+            Message admitted to the identified active stream's ordered outbound path. Admission semantics and failure
+            before admission are defined in [20-API-Style.md, Outbound HTTP
+            Admission](20-API-Style.md#outbound-http-admission).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SendAccepted"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/roster:
+    get:
+      operationId: getRoster
+      tags: [Roster]
+      summary: Retrieve the authoritative roster from the XMPP server
+      description: >-
+        Performs an independent roster get and returns the authoritative current roster result. It is read-only for
+        roster contents and is not an event-log query, but it is still an XMPP IQ exchange: under RFC 6121 section 2.2 a
+        roster-get resource becomes interested in roster pushes. The base API's own roster bootstrap makes the bridge
+        interested before its send gate opens, as defined in [20-API-Style.md, Roster
+        Bootstrap](20-API-Style.md#roster-bootstrap), so normal authenticated calls do not create a new transition.
+        Roster pushes received by the XMPP client are validated and acknowledged internally. Presence history may
+        establish that a subscription was approved at some earlier time, but only this current roster state establishes
+        whether the relation still exists. If the server supports roster versioning, the returned version is opaque.
+      responses:
+        "200":
+          description: Current roster returned by the account server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Roster"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          description: The server returned an IQ error for the roster operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/IqUnavailable"
+        "504":
+          $ref: "#/components/responses/IqTimeout"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/iq:
+    post:
+      operationId: sendIq
+      tags: [IQ]
+      summary: Send an outbound IQ and await its response
+      description: >-
+        Performs a generic outbound IQ get/set. payloadXml must contain exactly one XML child element, including its
+        namespace, as required by IQ semantics. If id is omitted, the bridge generates a suitable identifier. Identifier
+        reservation, collision rejection, responder-address validation, and
+        one-response correlation follow [20-API-Style.md, IQ Handling](20-API-Style.md#iq-handling).
+
+        An XMPP error returned by the addressed entity is a completed IQ exchange and therefore uses HTTP 200 with
+        type=ERROR and an error object. HTTP 504 IQ_TIMEOUT means no matching response arrived before timeoutSeconds and
+        returns IqTimeoutResponse containing the effective id and streamEpoch. A timeout does not prove that the remote
+        entity did not apply a set operation. HTTP 503 returns IqUnavailableResponse: id and streamEpoch are null when
+        admission fails before identifier reservation, such as XMPP_STREAM_BOOTSTRAPPING, or identify the pending request
+        when a fresh stream invalidates it and returns XMPP_DISCONNECTED. HTTP 502 IQ_ERROR is reserved for failures where a
+        dedicated convenience endpoint cannot complete its own required IQ exchange.
+
+        Unknown inbound IQ requests are not routed to this or any event-polling endpoint. They are answered directly
+        by the XMPP layer with an appropriate error until asynchronous downstream handling is explicitly implemented.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendIqRequest"
+      responses:
+        "200":
+          description: Matching IQ result or remote stanza error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IqResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/IqUnavailable"
+        "504":
+          $ref: "#/components/responses/IqTimeout"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/xmpp/stanza:
+    post:
+      operationId: sendRawStanza
+      tags: [Raw XMPP]
+      summary: Send a raw outbound message or presence stanza
+      description: >-
+        Controlled escape hatch for message or presence features not represented by the typed send requests. The XML
+        document must contain exactly one message or presence root. The bridge validates and normalizes the stanza,
+        applies account-origin routing rules, and rejects IQ roots so IQ response correlation is not bypassed. XML
+        parsing and resource limits follow [20-API-Style.md, Raw XML Validation and
+        Security](20-API-Style.md#raw-xml-validation-and-security).
+
+        This endpoint does not add another event-log entry or imply remote delivery. Its response has the same
+        outbound-admission semantics as the typed endpoints. Unlike those endpoints, it does not reserve elements owned
+        by typed fields; the caller is responsible for the exact wire-level payloads. It also does not constitute opting
+        into extension-specific incremental state synchronization; behavior that requires negotiated support must be
+        implemented by the XMPP layer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RawStanzaRequest"
+      responses:
+        "202":
+          description: >-
+            Raw stanza admitted to the identified active stream's ordered outbound path. Admission semantics and failure
+            before admission are defined in [20-API-Style.md, Outbound HTTP
+            Admission](20-API-Style.md#outbound-http-admission).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SendAccepted"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Operations]
+      security: []
+      summary: Check local process liveness
+      description: >-
+        Reports only local HTTP process liveness. Remote XMPP connectivity, transport state, storage availability, and
+        replay completeness do not affect this probe. The normative behavior and deployment guidance are defined in
+        [20-API-Style.md, Runtime Status and Container
+        Probes](20-API-Style.md#runtime-status-and-container-probes).
+      responses:
+        "200":
+          description: The process is live.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthProbeResponse"
+              example:
+                status: UP
+        "503":
+          description: The listener detected an unrecoverable process failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthProbeResponse"
+              example:
+                status: DOWN
+
+  /ready:
+    get:
+      operationId: getReadiness
+      tags: [Operations]
+      security: []
+      summary: Check bridge readiness
+      description: >-
+        Reports whether storage recovery, required protocol handlers, and the first committed stream boundary allow
+        event service with the
+        documented loss-free ingestion guarantee. A transport disconnection after the first boundary does not alone
+        make the bridge unready. The complete conditions and their relationship to BridgeStatus.state are defined in
+        [20-API-Style.md, Runtime Status and Container
+        Probes](20-API-Style.md#runtime-status-and-container-probes).
+      responses:
+        "200":
+          description: The bridge is ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessProbeResponse"
+              example:
+                status: READY
+        "503":
+          description: The bridge is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessProbeResponse"
+              example:
+                status: NOT_READY
+
+  /v1/status:
+    get:
+      operationId: getStatus
+      tags: [Operations]
+      summary: Inspect runtime, connection, and replay status
+      description: >-
+        Reports detailed local process and synchronization state for authenticated clients. The state field mirrors the
+        readiness decision documented in [20-API-Style.md, Runtime Status and Container
+        Probes](20-API-Style.md#runtime-status-and-container-probes). Clients observe RESUMED versus RECONNECTED_FRESH
+        through the unified log and rebuild their own presence state after a fresh stream. The status also exposes the
+        effective [initial presence policy](20-API-Style.md#initial-presence-bootstrap). Where the status can still be
+        assembled, this inspection endpoint remains available in the DEGRADED state.
+      responses:
+        "200":
+          description: Current runtime status, including when the bridge is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BridgeStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: token
+
+  responses:
+    BadRequest:
+      description: Request validation or cursor validation failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Bearer authentication is missing or invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unavailable:
+      description: The bridge is not ready or the XMPP stream cannot accept the operation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    IqUnavailable:
+      description: >-
+        The IQ or roster operation failed before sending or its pending request was invalidated by a fresh stream. The
+        response identity context distinguishes those cases.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/IqUnavailableResponse"
+    IqTimeout:
+      description: >-
+        No matching IQ response arrived before the configured timeout; remote non-execution is not implied. The
+        response carries the effective request identity.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/IqTimeoutResponse"
+    Internal:
+      description: Unexpected bridge failure.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    Jid:
+      type: string
+      minLength: 1
+      description: >-
+        XMPP address string. Requests are normalized according to RFC 7622 before routing/comparison; inbound wire
+        values are exposed as received unless the endpoint explicitly documents a normalized field.
+
+    EventCursor:
+      type: string
+      minLength: 1
+      description: >-
+        Opaque event position issued only by the bridge. Clients must store and return it without parsing it. Its range
+        and progress semantics are defined in [20-API-Style.md, Unified Event Log and
+        Epochs](20-API-Style.md#unified-event-log-and-epochs).
+
+    NullableXml:
+      type: [string, "null"]
+      description: >-
+        Complete raw stanza XML when requested for a message or presence event; otherwise null. Connection events have
+        no raw stanza. Storage of raw XML with message and presence events does not depend on the includeRaw response
+        control; see [20-API-Style.md, Ingestion Durability and Presence
+        Replay](20-API-Style.md#ingestion-durability-and-presence-replay).
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ApiError"
+
+    ApiError:
+      type: object
+      required: [code, message, details]
+      properties:
+        code:
+          type: string
+          description: >-
+            Stable machine-readable value. Common values include BAD_REQUEST, UNAUTHORIZED, INTERNAL_ERROR,
+            INVALID_CURSOR, NOT_READY, XMPP_DISCONNECTED, XMPP_STREAM_BOOTSTRAPPING, EMPTY_MESSAGE,
+            DUPLICATE_IQ_ID, IQ_ERROR, and IQ_TIMEOUT. Domain-specific errors may add new values.
+        message:
+          type: string
+        details:
+          type: [object, "null"]
+          additionalProperties: true
+
+    StanzaId:
+      type: object
+      required: [id, by]
+      properties:
+        id:
+          type: string
+          minLength: 1
+        by:
+          $ref: "#/components/schemas/Jid"
+      description: XEP-0359 stanza-id. Uniqueness is scoped by by.
+
+    Delay:
+      type: object
+      required: [stamp, from, reason]
+      properties:
+        stamp:
+          type: string
+          format: date-time
+        from:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+          description: >-
+            Optional character data from the delay element, preserved without using it as a trusted routing fact.
+      description: Original delivery information from XEP-0203, distinct from EventBase.receivedAt.
+
+    XmlExtension:
+      type: object
+      required: [namespace, name, rawXml]
+      anyOf:
+        - required: [value]
+        - properties:
+            rawXml:
+              type: string
+              minLength: 1
+      properties:
+        namespace:
+          type: string
+          description: XML namespace URI. Preserve unknown namespaces verbatim.
+        name:
+          type: string
+          description: Local element name.
+        value:
+          description: >-
+            Optional arbitrary JSON value produced by the codec. Its shape is entirely codec-specific and may be an
+            object, array, scalar, or null; clients must not assume a common structured object shape. Presence of this
+            field, including an explicit null value, satisfies the decoded-value branch of the content requirement.
+        rawXml:
+          type: [string, "null"]
+          description: Complete raw element XML when no decoded value can faithfully represent it, or when raw inclusion was requested.
+      description: >-
+        One XML child element. Arrays preserve order and repeated namespaces instead of collapsing them into a map.
+        Every element contains either a decoded value field or non-empty rawXml. Unrecognized elements always retain
+        their complete rawXml; a successful decode therefore cannot erase unsupported protocol content.
+
+    OutboundXmlExtension:
+      type: object
+      additionalProperties: false
+      required: [rawXml]
+      properties:
+        rawXml:
+          type: string
+          minLength: 1
+          description: >-
+            Exactly one complete XML child element, including its namespace when applicable. The shared parser
+            restrictions and the typed-stanza reserved-element rules are defined in [20-API-Style.md, Raw XML Validation and
+            Security](20-API-Style.md#raw-xml-validation-and-security) and its [Typed-Stanza Reserved
+            Elements](20-API-Style.md#typed-stanza-reserved-elements) subsection. A reserved element is rejected with
+            HTTP 400 rather than merged with typed fields.
+
+    LocalizedText:
+      type: object
+      additionalProperties: false
+      required: [text, lang]
+      properties:
+        text:
+          type: string
+          description: >-
+            Complete element character data. Empty text is preserved on inbound stanzas; endpoint-specific send
+            validation may reject an otherwise empty stanza.
+        lang:
+          type: [string, "null"]
+          minLength: 1
+          description: >-
+            Effective XML language after applying xml:lang inheritance, or null when no language applies. Reconstructing
+            the element may require an explicit xml:lang attribute to retain this association.
+      description: Text content and its effective XML language.
+
+    MessageBody:
+      $ref: "#/components/schemas/LocalizedText"
+      description: One complete XMPP message body. bodies arrays preserve stanza order and all language variants.
+
+    MessageStanza:
+      type: object
+      required:
+        [id, originId, from, to, type, bodies, stanzaIds, delay, extensions]
+      properties:
+        id:
+          type: [string, "null"]
+          description: Message stanza id attribute as received, without inventing global uniqueness.
+        originId:
+          type: [string, "null"]
+          description: XEP-0359 origin-id as received.
+        from:
+          anyOf:
+            - $ref: "#/components/schemas/Jid"
+            - type: "null"
+          description: >-
+            Sender address as received, or null when the wire attribute was omitted. In that case RFC 6120 defines the
+            sender implicitly as the bridge account's bare JID; null does not make the event's origin unknown.
+        to:
+          type: [string, "null"]
+        type:
+          type: string
+          enum: [CHAT, GROUPCHAT, NORMAL, HEADLINE, ERROR]
+          description: >-
+            Normalized inbound message type. RFC 6121 section 5.2.2 requires an absent or unrecognized wire type to be
+            treated as NORMAL. The original attribute remains available in the retained raw XML. The CHAT default on
+            SendMessageRequest applies only to that outbound request and is not an inbound parsing default.
+        bodies:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageBody"
+          description: >-
+            Every decoded body child in stanza order, including all language variants and empty texts. No
+            decoded body is selected, merged, or discarded. An empty array represents an extension-only message.
+        stanzaIds:
+          type: array
+          items:
+            $ref: "#/components/schemas/StanzaId"
+        delay:
+          anyOf:
+            - $ref: "#/components/schemas/Delay"
+            - type: "null"
+        extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/XmlExtension"
+    PresenceType:
+      type: string
+      enum: [AVAILABLE, UNAVAILABLE, SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE, UNSUBSCRIBED, ERROR]
+      description: >-
+        Normalized inbound presence type. An absent wire type is mapped to AVAILABLE according to RFC 6121 section 4.7.1;
+        the original absence remains visible in the retained raw XML. Probe stanzas are handled by the account server or
+        the bridge's protocol layer rather than exposed as client presence observations.
+
+    PresenceStanza:
+      type: object
+      required: [id, from, to, type, show, statuses, priority, extensions]
+      properties:
+        id:
+          type: [string, "null"]
+        from:
+          anyOf:
+            - $ref: "#/components/schemas/Jid"
+            - type: "null"
+          description: >-
+            Sender address as received, or null when the wire attribute was omitted. In that case RFC 6120 defines the
+            sender implicitly as the bridge account's bare JID; null does not make the event's origin unknown.
+        to:
+          type: [string, "null"]
+        type:
+          $ref: "#/components/schemas/PresenceType"
+        show:
+          type: [string, "null"]
+          enum: [CHAT, AWAY, XA, DND, null]
+        statuses:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalizedText"
+          description: >-
+            Every status child in stanza order, including all language variants and empty texts. An empty array means
+            that the stanza contained no status children.
+        priority:
+          type: [integer, "null"]
+          minimum: -128
+          maximum: 127
+        extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/XmlExtension"
+
+    EventBase:
+      type: object
+      required: [eventId, streamEpoch, receivedAt, rawXml]
+      properties:
+        eventId:
+          type: string
+          minLength: 1
+          description: Stable bridge-generated replay/deduplication identity, independent of XMPP stanza identifiers.
+        streamEpoch:
+          type: string
+          format: uuid
+        receivedAt:
+          type: string
+          format: date-time
+          description: When the bridge received or generated the observation. Not the remote message timestamp.
+        rawXml:
+          $ref: "#/components/schemas/NullableXml"
+
+    MessageEvent:
+      allOf:
+        - $ref: "#/components/schemas/EventBase"
+        - type: object
+          required: [kind, message]
+          properties:
+            kind:
+              type: string
+              const: MESSAGE
+            message:
+              $ref: "#/components/schemas/MessageStanza"
+
+    PresenceEvent:
+      allOf:
+        - $ref: "#/components/schemas/EventBase"
+        - type: object
+          required: [kind, presence]
+          properties:
+            kind:
+              type: string
+              const: PRESENCE
+            presence:
+              $ref: "#/components/schemas/PresenceStanza"
+
+    ConnectionState:
+      type: string
+      enum: [CONNECTED, RESUMED, RECONNECTED_FRESH, DISCONNECTED]
+
+    ConnectionEvent:
+      allOf:
+        - $ref: "#/components/schemas/EventBase"
+        - type: object
+          required: [kind, connection]
+          properties:
+            kind:
+              type: string
+              const: CONNECTION
+            connection:
+              type: object
+              required: [state, reason]
+              properties:
+                state:
+                  $ref: "#/components/schemas/ConnectionState"
+                reason:
+                  type: [string, "null"]
+
+    Event:
+      oneOf:
+        - $ref: "#/components/schemas/MessageEvent"
+        - $ref: "#/components/schemas/PresenceEvent"
+        - $ref: "#/components/schemas/ConnectionEvent"
+      discriminator:
+        propertyName: kind
+        mapping:
+          MESSAGE: "#/components/schemas/MessageEvent"
+          PRESENCE: "#/components/schemas/PresenceEvent"
+          CONNECTION: "#/components/schemas/ConnectionEvent"
+
+    CoverageStatus:
+      type: string
+      enum: [COMPLETE, TRUNCATED]
+      description: >-
+        Combined completeness indicator for the examined range across all event classes. TRUNCATED means retention
+        metadata cannot prove the range complete; it does not identify the affected event class or prove that a
+        particular event was deleted. The normative range and single-watermark rules are defined in
+        [20-API-Style.md, Retention and Event-Log Gaps](20-API-Style.md#retention-and-event-log-gaps).
+
+    EventsResponse:
+      type: object
+      required: [cursorStatus, nextCursor, hasMore, instanceEpoch, currentStreamEpoch, coverage, events]
+      properties:
+        cursorStatus:
+          type: string
+          enum: [OK, EPOCH_RESET]
+          description: >-
+            EPOCH_RESET indicates that the supplied cursor belongs to another database instance. Response processing is
+            defined by the epoch-reset rules in [20-API-Style.md, Unified Event Log and
+            Epochs](20-API-Style.md#unified-event-log-and-epochs).
+        nextCursor:
+          $ref: "#/components/schemas/EventCursor"
+        hasMore:
+          type: boolean
+          description: >-
+            Whether the next poll has immediately reportable work at this response snapshot. The retained-event and
+            uncertain-range calculation is defined in [20-API-Style.md, Unified Event Log and
+            Epochs](20-API-Style.md#unified-event-log-and-epochs).
+        instanceEpoch:
+          type: string
+          format: uuid
+        currentStreamEpoch:
+          type: string
+          format: uuid
+          description: >-
+            Current stream identity at the response snapshot. The batch may still contain events from older streams;
+            each event's own streamEpoch and the ordered connection lifecycle govern replay. See
+            [20-API-Style.md, Client-Built Presence State](20-API-Style.md#client-built-presence-state).
+        coverage:
+          $ref: "#/components/schemas/CoverageStatus"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/Event"
+
+    SendPresenceRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        show and priority are valid only for AVAILABLE. to is required for every subscription operation and for directed
+        presence. Illegal combinations return 400 BAD_REQUEST. Raw extension items also follow the reserved-element rules
+        referenced by OutboundXmlExtension.
+      required: [type, extensions]
+      properties:
+        to:
+          $ref: "#/components/schemas/Jid"
+        type:
+          type: string
+          enum: [AVAILABLE, UNAVAILABLE, SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE, UNSUBSCRIBED]
+        show:
+          type: [string, "null"]
+          enum: [CHAT, AWAY, XA, DND, null]
+        statuses:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalizedText"
+          description: >-
+            Status children to emit in array order, preserving all language variants. Omit this field or pass an empty
+            array to emit no status children. Explicit null is not a substitute for omission. When multiple statuses are
+            present, every lang MUST be non-null and all language tags MUST be distinct under case-insensitive BCP 47
+            comparison; violations return 400 BAD_REQUEST. A single status may have lang=null.
+        priority:
+          type: [integer, "null"]
+          minimum: -128
+          maximum: 127
+        extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/OutboundXmlExtension"
+
+    SendMessageRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        A request with an empty extensions array MUST contain at least one body with non-empty text; otherwise it is
+        rejected with 400 EMPTY_MESSAGE. An empty body text is valid when at least one unreserved extension is present.
+        Raw extension items follow the reserved-element rules referenced by OutboundXmlExtension.
+      required: [to, bodies, extensions]
+      properties:
+        to:
+          $ref: "#/components/schemas/Jid"
+        type:
+          type: string
+          enum: [CHAT, GROUPCHAT, NORMAL, HEADLINE]
+          default: CHAT
+        id:
+          type: [string, "null"]
+          minLength: 1
+          description: Optional stanza id; the bridge generates one when this field is omitted or null.
+        originId:
+          type: [string, "null"]
+          minLength: 1
+          description: >-
+            Optional XEP-0359 origin-id. Every typed message emits exactly one origin-id: the caller-supplied value
+            when non-null, otherwise a compatible bridge-generated identifier. The raw-stanza endpoint is the only
+            message-send path that permits omitting origin-id.
+        bodies:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageBody"
+          description: >-
+            Every body child to emit, in array order, with an explicit xml:lang attribute when lang is non-null. All
+            language variants are preserved. An empty array is valid for extension-only stanzas. When multiple bodies
+            are present, every lang MUST be non-null and all language tags MUST be distinct under case-insensitive BCP 47
+            comparison; violations return 400 BAD_REQUEST. A single body may have lang=null.
+        extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/OutboundXmlExtension"
+
+    SendAccepted:
+      type: object
+      required: [acceptedAt, streamEpoch, stanzaId, originId]
+      properties:
+        acceptedAt:
+          type: string
+          format: date-time
+          description: When the identified active stream's ordered outbound path admitted the stanza.
+        streamEpoch:
+          type: string
+          format: uuid
+          description: Logical stream whose outbound path irrevocably admitted the stanza.
+        stanzaId:
+          type: [string, "null"]
+          description: Root stanza id used by the bridge, or null when the wire stanza legitimately has no id.
+        originId:
+          type: [string, "null"]
+          description: >-
+            Message origin-id used by the bridge. It is non-null for every typed message, and null for presence and for
+            raw-stanza messages that did not contain an origin-id.
+
+    RosterItem:
+      type: object
+      required: [jid, name, subscription, ask, approved, groups]
+      properties:
+        jid:
+          $ref: "#/components/schemas/Jid"
+        name:
+          type: [string, "null"]
+        subscription:
+          type: string
+          enum: [NONE, TO, FROM, BOTH]
+        ask:
+          type: [string, "null"]
+          enum: [SUBSCRIBE, null]
+        approved:
+          type: boolean
+          description: RFC 6121 subscription pre-approval flag. An absent wire attribute is normalized to false.
+        groups:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+
+    Roster:
+      type: object
+      required: [version, items]
+      properties:
+        version:
+          type: [string, "null"]
+          description: Opaque RFC 6121 roster version when supplied by the server.
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RosterItem"
+
+    SendIqRequest:
+      type: object
+      additionalProperties: false
+      required: [type, payloadXml]
+      properties:
+        to:
+          $ref: "#/components/schemas/Jid"
+        type:
+          type: string
+          enum: [GET, SET]
+        id:
+          type: [string, "null"]
+          minLength: 1
+          description: >-
+            Optional caller-supplied wire identifier. Reservation and collision handling are defined in
+            [20-API-Style.md, IQ Handling](20-API-Style.md#iq-handling).
+        payloadXml:
+          type: string
+          minLength: 1
+          description: >-
+            Exactly one complete XML payload child element for this IQ request. The shared parser restrictions are
+            defined in [20-API-Style.md, Raw XML Validation and
+            Security](20-API-Style.md#raw-xml-validation-and-security).
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 120
+          default: 15
+
+    IqTimeoutResponse:
+      type: object
+      required: [error, id, streamEpoch]
+      properties:
+        error:
+          allOf:
+            - $ref: "#/components/schemas/ApiError"
+            - type: object
+              properties:
+                code:
+                  type: string
+                  const: IQ_TIMEOUT
+              required: [code]
+        id:
+          type: string
+          minLength: 1
+          description: Effective client-supplied or bridge-generated request identifier.
+        streamEpoch:
+          type: string
+          format: uuid
+          description: Logical stream on which the timed-out request's identifier was reserved and transmitted.
+      description: >-
+        HTTP 504 failure for an IQ or roster exchange whose active request timed out. The identifier and streamEpoch
+        remain available for reconciliation even when the request did not supply an id.
+
+    IqUnavailableResponse:
+      type: object
+      required: [error, id, streamEpoch]
+      properties:
+        error:
+          $ref: "#/components/schemas/ApiError"
+        id:
+          type: [string, "null"]
+          minLength: 1
+          description: Effective request identifier, or null when failure occurred before identifier reservation.
+        streamEpoch:
+          type: [string, "null"]
+          format: uuid
+          description: Logical stream associated with the reserved request, or null before reservation.
+      allOf:
+        - oneOf:
+            - properties:
+                id:
+                  type: string
+                  minLength: 1
+                streamEpoch:
+                  type: string
+                  format: uuid
+              required: [id, streamEpoch]
+            - properties:
+                id:
+                  type: "null"
+                streamEpoch:
+                  type: "null"
+              required: [id, streamEpoch]
+      description: >-
+        HTTP 503 failure for an IQ or roster operation. Both fields are null when no request identifier was reserved,
+        for example during bootstrap or unavailability. Both fields are non-null
+        when an already reserved pending request is invalidated by a fresh stream and fails with XMPP_DISCONNECTED.
+
+    StanzaError:
+      type: object
+      required: [errorType, by, condition, text, applicationXml]
+      properties:
+        errorType:
+          type: string
+          enum: [AUTH, CANCEL, CONTINUE, MODIFY, WAIT]
+        by:
+          anyOf:
+            - $ref: "#/components/schemas/Jid"
+            - type: "null"
+          description: RFC 6120 error-generator address from the error element's by attribute, or null when absent.
+        condition:
+          type: string
+          description: Defined-condition element local name, such as feature-not-implemented or service-unavailable.
+        text:
+          type: [string, "null"]
+        applicationXml:
+          type: array
+          description: Application-specific child elements below the error element, preserved verbatim.
+          items:
+            type: string
+
+    IqResponse:
+      type: object
+      required: [id, type, from, to, payloadXml, error]
+      properties:
+        id:
+          type: string
+          description: Client-supplied or bridge-generated request identifier matched by this response.
+        type:
+          type: string
+          enum: [RESULT, ERROR]
+        from:
+          type: [string, "null"]
+        to:
+          type: [string, "null"]
+        payloadXml:
+          type: [string, "null"]
+          description: Zero/one result payload child, or the original payload echoed by an error where supplied.
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/StanzaError"
+            - type: "null"
+      allOf:
+        - if:
+            properties:
+              type:
+                const: ERROR
+            required: [type]
+          then:
+            properties:
+              error:
+                $ref: "#/components/schemas/StanzaError"
+        - if:
+            properties:
+              type:
+                const: RESULT
+            required: [type]
+          then:
+            properties:
+              error:
+                type: "null"
+
+    RawStanzaRequest:
+      type: object
+      additionalProperties: false
+      required: [xml]
+      properties:
+        xml:
+          type: string
+          minLength: 1
+          description: >-
+            XML document containing exactly one outbound message or presence stanza, never an IQ stanza. The shared
+            parser restrictions are defined in [20-API-Style.md, Raw XML Validation and
+            Security](20-API-Style.md#raw-xml-validation-and-security).
+
+    HealthProbeResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [UP, DOWN]
+          description: UP accompanies HTTP 200; DOWN accompanies HTTP 503.
+
+    ReadinessProbeResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [READY, NOT_READY]
+          description: READY accompanies HTTP 200; NOT_READY accompanies HTTP 503.
+
+    BridgeStatus:
+      type: object
+      required:
+        [state, degradedReason, instanceEpoch, streamEpoch, xmppState, initialPresenceMode,
+         presenceReplay, retainedCurrentStreamReplayRecords]
+      properties:
+        state:
+          type: string
+          enum: [READY, DEGRADED]
+          description: >-
+            Readiness decision shared with /ready. READY corresponds to a readiness response of HTTP 200 and DEGRADED to
+            HTTP 503; see [20-API-Style.md, Runtime Status and Container
+            Probes](20-API-Style.md#runtime-status-and-container-probes).
+        degradedReason:
+          type: [string, "null"]
+          description: >-
+            Primary machine-readable cause when state is DEGRADED, and null when state is READY. Defined values include
+            AWAITING_FIRST_STREAM and INGESTION_INTEGRITY_FAILURE; additional stable domain-specific values may be added.
+            The integrity value identifies a loss of the loss-free ingestion guarantee defined in [20-API-Style.md,
+            Ingestion Durability and Presence
+            Replay](20-API-Style.md#ingestion-durability-and-presence-replay).
+        instanceEpoch:
+          type: string
+          format: uuid
+        streamEpoch:
+          type: [string, "null"]
+          format: uuid
+          description: Null only until this database instance commits its first stream boundary.
+        xmppState:
+          type: string
+          enum: [CONNECTED, DISCONNECTED, RECONNECTING]
+          description: Current transport state. RESUMED is reported only as a ConnectionEvent, not as a persistent status value.
+        initialPresenceMode:
+          type: string
+          enum: [BRIDGE, CLIENT]
+          description: >-
+            Effective initial presence policy. The behavior attached to each value is defined in [20-API-Style.md,
+            Initial Presence Bootstrap](20-API-Style.md#initial-presence-bootstrap).
+        presenceReplay:
+          type: string
+          enum: [COMPLETE, INCOMPLETE]
+          description: >-
+            Whether every presence and connection-lifecycle record required to interpret full replay from the current
+            stream boundary remains retained, allowing complete reconstruction from start=stream. Per-request coverage
+            describes only the examined cursor range and does not classify gaps by event class. Rejected stanzas never
+            entered the accepted stream history. Before the first stream boundary, this field is INCOMPLETE. See
+            20-API-Style.md, Retention and Event-Log Gaps and Inbound XML Admission.
+        retainedCurrentStreamReplayRecords:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Combined number of currently retained presence and connection-lifecycle records belonging to streamEpoch, or
+            zero when streamEpoch is null. Message records are excluded. The count grows without bound in the current
+            design and is exposed for monitoring; storage bounding is deferred to 99-TODO.md.
+      allOf:
+        - if:
+            properties:
+              state:
+                const: DEGRADED
+            required: [state]
+          then:
+            properties:
+              degradedReason:
+                type: string
+                minLength: 1
+        - if:
+            properties:
+              state:
+                const: READY
+            required: [state]
+          then:
+            properties:
+              degradedReason:
+                type: "null"
