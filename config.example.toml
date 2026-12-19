@@ -35,6 +35,8 @@ servers = ["nats://127.0.0.1:4222"]
 # The placeholder is deliberately invalid so an unfilled copy fails loudly.
 expected_stream = "CHANGE.ME"
 # Optional credentials: either a token alone, or user plus password. Leave all three unset for anonymous access.
+# The [nats] section is passed to nats-py as-is: the bridge does not second-guess it, so verify the configured
+# combination against the nats-py documentation (server URL components and credential combinations).
 # user = "bridge"
 # password = "${XAB_NATS_PASSWORD}"
 # token = "${XAB_NATS_TOKEN}"

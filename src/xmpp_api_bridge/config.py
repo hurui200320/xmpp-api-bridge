@@ -19,8 +19,8 @@ Every string value in the file, including string elements inside arrays, may con
 environment variables. Expansion is single-pass and non-recursive: a substituted value is never scanned again, so a
 variable whose value contains ``${OTHER}`` keeps that text literally. ``$${NAME}`` escapes a literal ``${NAME}``, a
 lone ``$`` is literal, and an unterminated ``${`` is a configuration error. A reference to a variable that is not
-set fails startup naming the variable and the TOML key path. Parser errors never echo input values, so no secret
-value can leak into a message.
+set fails startup naming the variable and the TOML key path. Parser errors never echo substituted values or other
+file content, so no secret value can leak into a message.
 
 TOML types and coercion
 =======================
@@ -38,7 +38,8 @@ Configuration surface
   or ``DISABLED``);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
-  (a token excludes user/password authentication; a password requires a user);
+  (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
+  as-is (see ``NatsConfig``);
 - ``[storage]``: ``state_dir`` (required absolute path of the OMEMO state directory);
 - ``[probe]``: ``listen_address`` (required IP literal, hostnames rejected to avoid a startup DNS dependency),
   ``listen_port`` (required, 1..65535), ``max_request_bytes`` (default 8192), ``max_header_count`` (default 64),
@@ -89,6 +90,8 @@ _STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _JID_PATTERN = re.compile(r"[^@/\s]+@[^@/\s]+(?:/[^@/\s]+)?")
 _REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WHITESPACE_PATTERN = re.compile(r"\s")
+# Scheme-shaped guard for _redact_url's degraded display; the full URL rules live in NatsConfig.
+_SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 # RFC 7622 limits each JID part to 1023 bytes.
 _JID_PART_LIMIT = 1023
 
@@ -106,7 +109,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class ConfigurationError(Exception):
-  """Configuration cannot be parsed or validated; messages never contain secret or other input values."""
+  """Configuration cannot be parsed or validated; messages never echo secret-bearing input values."""
 
 
 class TlsMode(StrEnum):
@@ -151,7 +154,14 @@ class XmppConfig(_FrozenModel):
 
 
 class NatsConfig(_FrozenModel):
-  """NATS connection, credentials, and the expected event stream."""
+  """NATS connection, credentials, and the expected event stream.
+
+  The section is passed to nats-py as-is: the validators below enforce only the bridge's own rules
+  (URL scheme, whitespace, token-versus-user/password exclusion, stream name charset), and the
+  bridge never replicates nats-py's connection semantics. The operator is responsible for a
+  setting combination that nats-py honors; see the nats-py documentation for how it interprets
+  server URLs and credential combinations.
+  """
 
   servers: tuple[str, ...]
   user: str | None = Field(default=None, min_length=1)
@@ -167,15 +177,20 @@ class NatsConfig(_FrozenModel):
     for url in value:
       if _WHITESPACE_PATTERN.search(url):
         raise ValueError(f"NATS server URL must not contain whitespace: {_redact_url(url)}")
-      parts = urlsplit(url)
+      try:
+        parts = urlsplit(url)
+      except ValueError:
+        # urlsplit refuses some malformed URLs wholesale (for example an unbalanced bracketed IPv6
+        # host); _redact_url then degrades to the scheme plus a placeholder.
+        raise ValueError(f"NATS server URL cannot be parsed: {_redact_url(url)}") from None
       if parts.scheme not in ("nats", "tls") or not parts.hostname:
         raise ValueError(f"NATS server URL must use nats:// or tls:// with a host: {_redact_url(url)}")
       if parts.query or parts.fragment:
-        # nats-py gives query and fragment components no meaning; this error deliberately omits the URL because
-        # the rejected component may carry a secret that _redact_url would otherwise have to mask.
-        raise ValueError("NATS server URL must not contain a query or fragment")
+        # nats-py gives query and fragment components no meaning; _redact_url drops them from the
+        # message, so the rejected component's content cannot leak through it.
+        raise ValueError(f"NATS server URL must not contain a query or fragment: {_redact_url(url)}")
       try:
-        # Accessing .port parses and range-checks it; urlsplit raises ValueError for an invalid port.
+        # Accessing .port parses and range-checks it; the property raises ValueError for an invalid port.
         _ = parts.port
       except ValueError:
         raise ValueError(f"NATS server URL has an invalid port: {_redact_url(url)}") from None
@@ -288,9 +303,34 @@ class BridgeConfig(_FrozenModel):
 
 
 def _redact_url(url: str) -> str:
-  """Mask userinfo and query or fragment content so an error can name the offending URL without leaking credentials."""
-  masked_userinfo = re.sub(r"(//)[^@/]*(@)", r"\1***\2", url)
-  return re.sub(r"([?#]).*$", r"\1***", masked_userinfo, count=1)
+  """Render a server URL for error messages from its routing components only.
+
+  The URL is parsed into components and rebuilt from scheme, host, and port, so userinfo, path,
+  query, and fragment content never reach an error message whatever they contain. A routing
+  component that fails to parse (for example a non-numeric or out-of-range port) degrades to a
+  placeholder instead of echoing its raw text, and a URL that cannot be parsed at all degrades to
+  its scheme plus a placeholder.
+  """
+  scheme, _, _ = url.partition(":")
+  if _SCHEME_PATTERN.fullmatch(scheme) is None:
+    return "<server URL withheld>"
+  try:
+    parts = urlsplit(url)
+  except ValueError:
+    return f"{scheme}://<unparseable>"
+  raw_host = parts.hostname or ""
+  try:
+    address = ipaddress.ip_address(raw_host)
+  except ValueError:
+    host_text = raw_host
+  else:
+    host_text = f"[{address.compressed}]" if address.version == 6 else address.compressed
+  try:
+    port = parts.port
+  except ValueError:
+    return f"{scheme}://{host_text}:<invalid>"
+  port_text = "" if port is None else f":{port}"
+  return f"{scheme}://{host_text}{port_text}"
 
 
 def _format_validation_errors(exc: ValidationError) -> str:
@@ -345,7 +385,8 @@ def _expand_string(text: str, env: Mapping[str, str], path: str) -> str:
         raise ConfigurationError(f"unterminated ${{NAME}} reference in configuration value at {path}")
       name = text[dollar + 2 : end]
       if _REFERENCE_NAME_PATTERN.fullmatch(name) is None:
-        raise ConfigurationError(f"invalid environment variable reference ${{{name}}} at {path}")
+        # The key path already locates the value in the file, so the malformed text itself is not echoed.
+        raise ConfigurationError(f"invalid environment variable reference at {path}")
       if name not in env:
         raise ConfigurationError(f"environment variable {name} referenced at {path} is not set")
       # The substituted value is appended as-is and never rescanned: expansion stays single-pass.

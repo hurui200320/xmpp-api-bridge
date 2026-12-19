@@ -259,7 +259,7 @@ class MalformedValuesTest(ConfigTestCase):
       self.write_config(_MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["http://u:p@host"]'))
     )
     self.assertIn("must use nats:// or tls://", message)
-    self.assertIn("***", message)
+    self.assertIn("http://host", message)
     self.assertNotIn("u:p", message)
 
   def test_server_url_with_query_or_fragment(self) -> None:
@@ -267,18 +267,61 @@ class MalformedValuesTest(ConfigTestCase):
       with self.subTest(url=url):
         self.assert_rejected('servers = ["nats://127.0.0.1:4222"]', f'servers = ["{url}"]', "query or fragment")
 
-  def test_server_url_query_rejection_does_not_echo_url(self) -> None:
+  def test_server_url_query_rejection_redacts_url(self) -> None:
     toml = _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://host?password=sekret"]')
     message = self.load_failure(self.write_config(toml))
     self.assertIn("must not contain a query or fragment", message)
+    self.assertIn("nats://host", message)
     self.assertNotIn("sekret", message)
-    self.assertNotIn("nats://host", message)
 
   def test_server_url_error_masks_query_content(self) -> None:
     toml = _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://my host?password=sekret"]')
     message = self.load_failure(self.write_config(toml))
     self.assertIn("must not contain whitespace", message)
     self.assertNotIn("sekret", message)
+
+  def test_server_url_error_redacts_userinfo_containing_slash(self) -> None:
+    message = self.load_failure(
+      self.write_config(
+        _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://u:p/ass@host:99999"]')
+      )
+    )
+    self.assertIn("invalid port", message)
+    self.assertNotIn("p/ass", message)
+
+  def test_server_url_error_redacts_password_containing_at(self) -> None:
+    message = self.load_failure(
+      self.write_config(
+        _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://u:p@ss@host:99999"]')
+      )
+    )
+    self.assertIn("invalid port", message)
+    self.assertIn("nats://host:<invalid>", message)
+    self.assertNotIn("p@ss", message)
+
+  def test_server_url_error_brackets_ipv6_host(self) -> None:
+    message = self.load_failure(
+      self.write_config(
+        _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://[::1]:99999"]')
+      )
+    )
+    self.assertIn("invalid port", message)
+    self.assertIn("nats://[::1]:<invalid>", message)
+
+  def test_server_url_with_unbalanced_bracket_fails_actionably(self) -> None:
+    message = self.load_failure(
+      self.write_config(_MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://[::1"]'))
+    )
+    self.assertIn("cannot be parsed", message)
+    self.assertIn("nats://<unparseable>", message)
+    self.assertNotIn("[::1", message)
+
+  def test_server_url_error_withholds_non_scheme_prefix(self) -> None:
+    message = self.load_failure(
+      self.write_config(_MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats sec://x"]'))
+    )
+    self.assertIn("must not contain whitespace", message)
+    self.assertIn("<server URL withheld>", message)
 
   def test_nats_password_without_user(self) -> None:
     message = self.load_failure(
@@ -349,6 +392,33 @@ class MalformedValuesTest(ConfigTestCase):
         message = self.load_failure(self.write_config(_MINIMAL_TOML.replace(old, new)))
         self.assertIn(needle, message)
         self.assertIn("required", message)
+
+
+class NatsCredentialCombinationTest(ConfigTestCase):
+  """Valid credential combinations parse; beyond the bridge's own rules, combinations are nats-py's as-is domain."""
+
+  def test_token_alone_is_accepted(self) -> None:
+    toml = _MINIMAL_TOML.replace(
+      'expected_stream = "XMPP_EVENTS"',
+      'expected_stream = "XMPP_EVENTS"\ntoken = "${XAB_TEST_TOKEN}"',
+    )
+    environ = self.write_config(toml)
+    environ["XAB_TEST_TOKEN"] = "token-secret"
+    config = load_config(environ)
+    self.assertIsNone(config.nats.user)
+    self.assertIsNone(config.nats.password)
+    token = config.nats.token
+    assert token is not None  # narrows the optional field for the secret-value assertion below
+    self.assertEqual(token.get_secret_value(), "token-secret")
+
+  def test_user_without_password_is_accepted_as_is(self) -> None:
+    # NatsConfig passes the [nats] section to nats-py as-is and enforces only the token exclusion
+    # and the password-requires-user rule, so this combination is not a configuration failure.
+    toml = _MINIMAL_TOML.replace('expected_stream = "XMPP_EVENTS"', 'expected_stream = "XMPP_EVENTS"\nuser = "bridge"')
+    config = load_config(self.write_config(toml))
+    self.assertEqual(config.nats.user, "bridge")
+    self.assertIsNone(config.nats.password)
+    self.assertIsNone(config.nats.token)
 
 
 class NumericBoundsTest(ConfigTestCase):
@@ -463,6 +533,8 @@ class InterpolationTest(ConfigTestCase):
   def test_invalid_reference_name_fails(self) -> None:
     message = self.load_failure(self.write_config(_MINIMAL_TOML.replace("bot@example.com", "${2BAD}@example.com")))
     self.assertIn("invalid environment variable reference", message)
+    self.assertIn("xmpp.jid", message)
+    self.assertNotIn("2BAD", message)
 
 
 class ImmutabilityTest(ConfigTestCase):
