@@ -124,7 +124,11 @@ its own stream/bootstrap gate, and remote peer behavior remains asynchronous.
 
 When more than one non-ready condition exists, a latched terminal reason takes precedence over transient reasons. Before
 the first confirmed boundary, `AWAITING_FIRST_STREAM` takes precedence over `NATS_UNAVAILABLE`; after that boundary,
-`NATS_UNAVAILABLE` identifies the transient dependency loss. `degradedReason` is null only in the ready state.
+`NATS_UNAVAILABLE` identifies the transient dependency loss. Required RPC subscription installation belongs to the same
+readiness condition as NATS transport and stream validation, so an installation gap reports `NATS_UNAVAILABLE` even while
+the transport stays connected. `SHUTTING_DOWN` takes precedence over the transient reasons but not over a latched terminal
+reason, and among simultaneous terminal latches `INGESTION_DELIVERY_FAILURE` is reported before `STARTUP_FAILURE`.
+`degradedReason` is null only in the ready state.
 
 A bounded number of publication timeouts does not itself define terminal failure. If the NATS client also reports its
 transport unavailable, the `NATS_UNAVAILABLE` row applies until reconnection. Exhausting the configured publication retry
