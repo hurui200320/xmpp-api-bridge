@@ -34,9 +34,15 @@ code, look for bugs from the following perspectives:
   (`tests/`). A change that would push a file past the cap must refactor it first: split by cohesive responsibility
   into named modules. Grab-bag files (`utils.py`, `helpers.py`, `common.py`) are forbidden. They just relocate the
   problem.
-- HTTP layer (FastAPI): FastAPI's default handler maps `RequestValidationError` to HTTP 422, but the schema requires
-  request validation failures as `400 BAD_REQUEST` in the standard error envelope. Register a global
-  `RequestValidationError` handler that overrides the framework default.
+- NATS wire boundary: all RPC payloads are UTF-8 JSON validated against `docs/nats-schema.yaml`. Malformed JSON,
+  schema violations, and field-combination failures receive the standard `status=ERROR` / `BAD_REQUEST` reply defined
+  in `30-NATS-RPC.md`; parser or validation exceptions must never escape without a typed reply after a request has been
+  accepted for processing. Reject any command lacking a NATS reply inbox before validation or XMPP side effects.
+  Core NATS transport failures remain transport errors rather than synthetic API replies.
+- Probe HTTP layer: only `docs/40-Health-Probe.md` defines operational HTTP behavior. The implementation uses
+  `asyncio.start_server` for bounded `GET /health` and `GET /ready` handling, not FastAPI/Uvicorn or business routes.
+  Do not grow this listener into a general JSON/XML API, add keep-alive, or return internal diagnostics. Liveness never
+  depends on NATS, XMPP, JetStream retention, or downstream consumers.
 - Prefer the solution that fail fast and cause no silent data loss. If loss is unavoidable, we must fail loudly.
 
 ## Internal architecture invariants
@@ -45,22 +51,31 @@ These constraints come from the design discussion (see Reference) and must hold 
 Until the corresponding code exists, this section is their home; afterwards the code and its comments are the
 single source of truth and this section only points at the relevant modules.
 
-- Single event loop: `slixmpp` and `uvicorn` must run on the same `asyncio` event loop in one process (startup
-  order: SQLite init → slixmpp connect → `await uvicorn.Server(config).serve()`). Never operate slixmpp objects
-  from another thread or a second loop.
-- SQLite: one database file. Every connection sets `PRAGMA journal_mode = WAL`, `synchronous = FULL`,
-  `foreign_keys = ON`, `busy_timeout = 5000`. OMEMO Storage `_store`/`_delete` calls commit immediately. Inbound
-  OMEMO messages follow the atomic order: decrypt → build update JSON → persist into `updates` with COMMIT →
-  wake long-poll waiters (Double Ratchet forward secrecy makes re-fetching impossible, so skipping the commit
-  loses the message forever).
+- Single event loop: `slixmpp`, `nats-py`, and the minimal HTTP probe listener must run on the same `asyncio` event loop
+  in one process. Startup order: event loop and `asyncio.start_server` probe listener → local OMEMO storage init and
+  lock → NATS connect and stream validation → slixmpp connect → drive long-lived client tasks. The early probe state
+  and later transitions follow `docs/40-Health-Probe.md`. Never operate slixmpp objects from another thread or a second
+  loop. Filesystem helpers offloaded to a worker thread must not receive live slixmpp objects.
+- Durable inbound events: there is no local message history, polling cursor, or event SQLite database. Every accepted
+  message, presence, and connection event uses the ordered path in `20-NATS-Producer.md`: build complete immutable JSON
+  → publish serially with stable `eventId` / `Nats-Msg-Id` → await JetStream `PubAck` → for a stanza-backed event,
+  mark its source XMPP stanza handled. A missing confirmation leaves the result uncertain; retry only the same identity,
+  never skip silently, and never acknowledge the XMPP stanza early.
+- OMEMO persistence: only the OMEMO storage package touches its state files. Storage `_store`/`_delete` calls must be
+  durable before returning: encoded key path, temporary-file write and `fsync`, atomic replacement or deletion, then
+  parent-directory `fsync`. The state directory has restrictive permissions and a mandatory exclusive process lock.
+  Inbound OMEMO order is decrypt → build event JSON → await `PubAck` → acknowledge XMPP. Double Ratchet advancement
+  makes recovering that crash boundary a Phase 5 requirement rather than an ordinary JetStream deduplication problem;
+  the recovery contract lives in `docs/99-TODO.md`.
 - Single homes: all runtime configuration lives in `src/xmpp_api_bridge/config.py` (the module docstring
-  defines the environment-access policy); all DDL lives in one database module. No other module reads
-  environment variables or executes schema statements.
-- Single-account exclusivity: the bridge owns exactly one bot JID and never shares it with another client.
+  defines the environment-access policy). All OMEMO key encoding and state-file operations live in the OMEMO storage
+  package. No other module reads environment variables, manipulates OMEMO files, or creates a second persistence path.
+- Single-account exclusivity: the bridge owns exactly one bot JID and never shares it with another client. The one
+  logical downstream boundary in `00-Intro.md` does not authorize a second bridge or an independent second bot.
   Every startup overwrites the account's PEP device lists so only the current device remains: any other device on the
   account counts as stale, because the bridge is the account's only legitimate client. This converges the published
-  list to the local OMEMO state after a database loss, a crash during recovery, or a restored backup. Never restore
-  an outdated SQLite backup over a running OMEMO database.
+  list to the local OMEMO state after state loss, a crash during recovery, or a restored backup. Never restore an
+  outdated storage-directory snapshot over a running OMEMO state directory.
 - Media handling: stream into bounded temporary files under the configured temp dir and delete them in `finally`;
   no long-term file store.
 - XML parsing: all inbound/outbound XML parsing in bridge code uses `defusedxml`; `xml.etree.ElementTree` must not
@@ -80,33 +95,31 @@ underscore-prefixed names and package-internal entry points.
   program (via frozen models). A component MUST receive the specific config section it needs (e.g. `XmppConfig`),
   never the whole parsed tree (`BridgeConfig`) and never values re-read from the environment (environment access is
   pinned to `config.py`, see the `Single homes` invariant above).
-- Repository-gated database access: every read and write of stored data goes through a repository class
-  or the OMEMO storage. No module outside the `db` package may import `sqlite3`/`aiosqlite` or touch the raw
-  connection. Adding a table, column or query means extending the owning repository's public methods. Schema
-  statements (DDL) are covered separately by the `Single homes` invariant above.
-- Exposed db surface: outside the `db` package, data access goes through the repository classes (and the OMEMO
-  storage) and atomic multi-statement blocks through `Database.transaction()`. `Database`'s statement methods
-  (`execute`, `execute_insert`, `fetch_one`, `fetch_all`) and the raw `connection` property are package-internal,
-  reserved for the repositories and the OMEMO storage; calling them from outside the package, or handing them to
-  another module so it can run its own SQL, bypasses the repositories and is a violation. Apart from the composition
-  root's opening and wiring role (see the "Constructor wiring" bullet below), a component outside the `db` package may
-  therefore hold a `Database` reference only to open transactions around repository calls.
+- Storage-gated OMEMO state: every read, write, deletion, lock operation, and recovery inspection of local OMEMO
+  state goes through the owning storage package. Other packages use the typed OMEMO storage interface; they never
+  open state files directly. No repository or local event store is introduced for JetStream data.
 - XMPP access through the wrapper: only the `xmpp/` wrapper package imports slixmpp (and slixmpp-omemo) and holds
-  the live client. Business logic, dispatch and HTTP routes receive the wrapper's typed methods and plain value
-  objects; they must never import slixmpp or operate client objects directly (this is the seam the type-checking
-  and mock-hygiene rules below already assume).
-- Constructor wiring: only the composition root (`main.py`) opens the `Database` and constructs repositories and
-  the slixmpp client. Every other component receives its collaborators through constructor parameters, never by
-  acquiring them itself.
+  the live client. Business logic, event production, and RPC handling receive the wrapper's typed methods and plain
+  value objects; they must never import slixmpp or operate client objects directly.
+- NATS access through the wrapper: only the `nats_io/` wrapper package imports `nats-py` and holds the NATS client,
+  JetStream context, event publish method, and RPC subscriptions. XMPP and business code receive typed events and
+  methods rather than `nats.aio.Msg` objects, raw subject strings, or JetStream API dictionaries.
+- Minimal probe ownership: only the `probe/` package parses bounded HTTP requests and writes probe responses. It reads
+  one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
+  OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
+- Constructor wiring: only the composition root (`main.py`) creates the probe listener, opens and locks the local
+  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and slixmpp client. Every other
+  component receives its collaborators through constructor parameters, never by acquiring them itself.
 - Underscore means internal: a leading underscore marks names that belong to their module or class
   (`self._connection`, module-private helpers). Other modules MUST NOT import or call them; sharing at package
   level happens only through the public names a module exposes. Package-internal names that stay public carry no
   underscore; each one is declared in the owning module's or class's docstring and listed for its package in this
-  section (e.g. `Database`'s statement methods). When a module reaches for an underscore-prefixed name, the owning
-  package is missing a public method; add the method instead of reaching in. The added method performs the operation
-  itself and must never hand out the underlying resource (a connection, cursor, or raw row tuple) to the caller.
-- Value objects over raw rows: repositories return named record classes (e.g. `UpdateRecord`, `RoomRecord`), so callers
-  never decode SQLite tuples themselves.
+  section. When a module reaches for an underscore-prefixed name, the owning package is missing a public method; add
+  the method instead of reaching in. The added method performs the operation itself and must never hand out the
+  underlying resource (a socket, file descriptor, client connection, cursor, or raw payload) to the caller.
+- Value objects over transport payloads: the `xmpp/` and `nats_io/` wrappers return named record classes so callers
+  never decode stanza implementation objects, NATS messages, JetStream API dictionaries, or JSON-compatible raw values
+  a second time. Local OMEMO storage returns the library's declared storage value types rather than raw files.
 
 ## Type checking — pyright, strict mode
 
@@ -117,15 +130,16 @@ resolve from `.venv`, so run `uv sync` once after cloning or after dependency ch
   (`tuple[bytes, int, tuple[int, int]]`) rather than bare `Any`.
 - Functions that always exit or raise (e.g. `fail()`) must be annotated `-> NoReturn` so callers get control-flow
   narrowing (possibly-unbound variables after an `except` branch, unreachable returns, etc.).
-- `Any` is acceptable only at the JSON boundary (values coming from `json.loads`) and at the argparse `Namespace`
-  boundary; do not let it leak into XMPP/HTTP layer signatures.
+- `Any` is acceptable only at the JSON boundary (values coming from `json.loads`), schema-defined codec extension
+  values, and the argparse `Namespace` boundary; do not let it leak into XMPP, NATS, or probe-layer signatures.
 - Gotcha: `isinstance(x, list)` narrows an `Any` value to `list[Unknown]` under strict mode, which then fails
   `reportUnknownArgumentType` on `len()`/subscripts. Prefer defensive unpacking (`code, data = payload` in a
   `try/except`) or `typing.cast("list[Any]", ...)` over chained isinstance checks.
 - Do not silence diagnostics with `# pyright: ignore` unless we must. When using `# pyright: ignore`, a comment
   is required to explain why; restructure the code instead when possible.
-- slixmpp / slixmpp-omemo are not fully typed. Confine the calls strict pyright cannot infer to thin wrapper
-  functions inside the `xmpp/` layer; do not scatter `# pyright: ignore` through HTTP routes or business logic.
+- slixmpp / slixmpp-omemo and some `nats-py` payloads are not fully typed. Confine calls strict pyright cannot
+  infer to thin wrapper functions inside `xmpp/` or `nats_io/`; do not scatter `# pyright: ignore` through event
+  production, RPC handling, or business logic.
 
 ## Lint & format — ruff
 
@@ -148,7 +162,7 @@ From this directory:
 ```bash
 uv sync                              # keep .venv / uv.lock in sync
 uvx reuse@6.2.0 lint                 # license compliance (REUSE.toml declares the repo defaults)
-uv run openapi-spec-validator docs/openapi-schema.yaml   # valid OpenAPI 3.1 schema
+uv run python -m unittest discover -s tests -p 'test_nats_schema.py'   # NATS payload schema gate (metaschema + $ref integrity)
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
@@ -157,9 +171,11 @@ uv run coverage report               # enforce the 95% unit coverage gate
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
 
-The OpenAPI schema validation runs before the code checks in CI as well: `docs/openapi-schema.yaml` is part of the
-design source of truth (see Reference), so an invalid schema must fail before lint, type checking or tests. The validator
-comes from the `dev` dependency group, so `uv.lock` pins its exact version.
+The NATS payload schema gate (`tests/test_nats_schema.py`) runs before the code checks in CI as well:
+`docs/nats-schema.yaml` is part of the design source of truth (see Reference), so an invalid schema must fail before
+lint, type checking or tests. The module checks metaschema validity and that every `$ref`/`$dynamicRef` in the document
+resolves; instance validation resolves references lazily, so reference integrity needs this explicit walk. The
+`jsonschema` validator comes from the `dev` dependency group, so `uv.lock` pins its exact version.
 
 The `reuse` invocation above is pinned to the exact version CI runs (`.github/workflows/tests.yml`). `REUSE.toml`
 declares the repository's default licenses: a new file must either carry a valid SPDX header or be covered by a
@@ -170,10 +186,10 @@ The discover command also runs the integration tests in `tests/integration/`, wh
 `docker compose` is unavailable. The same stack serves manual development; see `tests/xmpp_server/README.md` for
 accounts, ports and client setup.
 
-CI runs three separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
-`tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py` pattern. A new test module
-placed elsewhere under `tests/` runs under local full-suite discovery but would be skipped by CI unless a discovery
-step covers it.
+CI runs four separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
+`tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py` and `test_nats_schema.py`
+patterns. A new test module placed elsewhere under `tests/` runs under local full-suite discovery but would be skipped
+by CI unless a discovery step covers it.
 
 During development iterations, run only the unit tests (they never touch docker):
 
@@ -183,23 +199,30 @@ uv run python -m unittest discover -s tests/unit
 
 The full suite above must still run before finishing any change.
 
-HTTP route tests use the same `unittest` stack, not pytest (do not add it):
-`unittest.IsolatedAsyncioTestCase` driving the ASGI app directly with
-`httpx.AsyncClient(transport=httpx.ASGITransport(app=...))`.
+NATS and probe contract tests use the same `unittest` stack, not pytest (do not add it):
+`unittest.IsolatedAsyncioTestCase` drives the real bridge components in process. Unit tests may substitute the declared
+NATS wrapper seam where a broker cannot run hermetically; integration tests use real sockets, the real NATS server, and
+JetStream.
 
-Once routes exist, a contract alignment test must compare the `(path, method)` set exposed by `app.openapi()` against
-`docs/openapi-schema.yaml` exactly (both directions: no implemented-but-undocumented route, no
-documented-but-unimplemented path). This is what turns "the implementation must match the schema" (see Reference) into
-a CI gate, since `openapi-spec-validator` only checks the YAML's validity.
+Once handlers exist, contract tests must cover every RPC subject in `30-NATS-RPC.md` and every event kind in
+`20-NATS-Producer.md`. Every request, event, and reply is validated against the corresponding definition in
+`docs/nats-schema.yaml`. The registered RPC set must have no implemented-but-undocumented operation and no
+documented-but-unimplemented operation, so the implementation cannot drift from the documents while the schema still
+passes metaschema validation. Probe tests exercise `/health` and `/ready` through actual TCP clients for every state in
+`40-Health-Probe.md`, plus malformed methods/paths, bounded header input, early startup, graceful shutdown, and the rule
+that responses never expose internal diagnostics.
 
-Two lightweight gates go into the same test module (or the suite generally):
+Four lightweight gates go into the same test module (or the suite generally):
 
-- Auth coverage: a static assertion that every registered route except public endpoints (e.g.: `GET /health` and
-  `GET /ready`) carries the auth dependency, so a forgotten `Depends(require_auth)` fails the suite instead of shipping
-  an open route.
-- Validation-envelope check: a unit test posting an invalid body (e.g. malformed JSON) to a JSON endpoint must receive
-  the `400 BAD_REQUEST` standard envelope, never FastAPI's default `422` (see the HTTP layer rule in Code quality and
-  style rules).
+- ACL coverage: integration tests verify the documented publish/subscribe permissions and prove that downstream
+  credentials cannot publish forged bridge events or invoke another bridge's subjects.
+- Validation-envelope check: malformed JSON and schema-invalid requests receive `status=ERROR` with `BAD_REQUEST`,
+  never an uncaught parser failure, missing reply, or synthetic transport error.
+- Event durability check: before `PubAck`, the source XMPP stanza is not marked handled; publication retry reuses
+  `Nats-Msg-Id=<eventId>` and concurrent work cannot reorder unified message/presence/connection events.
+- Probe dependency-isolation check: with a live probe listener, NATS/XMPP failure produces the exact documented probe
+  results without restarting or calling those clients from liveness handling; definitive ingestion failure remains
+  latched until a new process.
 
 ### Coverage gates
 
@@ -213,14 +236,15 @@ can report 100% while the integration suite exercises nothing against the real s
 - Integration gate: measured on the `tests/integration` run alone, with its own threshold, to be calibrated from the
   first integration suite that exercises bridge code. The wiring (the threshold and the omit pattern, in the `Run
   integration tests with coverage` and `Enforce integration coverage threshold` steps) lives in
-  `.github/workflows/tests.yml`. Its counted scope is the
-  whole XMPP-related logic: the XMPP layer, message parsing, OMEMO, media handling (XEP-0363), dispatch and long-poll,
-  and the HTTP routes. These modules are never omit-able. In particular, OMEMO must always be exercised against the
-  real server and client, because mocking the crypto layer can produce perfect line coverage while the security
-  properties are never validated. Only non-XMPP infrastructure may be omitted from the integration report, for example:
-  `config`, `main.py`, and `db` module. The omit list declares what integration tests must own, not what they may not
-  touch. Because the database module is omitted from the integration gate, the atomic inbound-OMEMO order invariant
-  (see `Internal architecture invariants`) is a unit-test responsibility.
+  `.github/workflows/tests.yml`. Its counted scope is the whole XMPP-related logic: the XMPP layer, message parsing,
+  OMEMO and its local storage, media handling (XEP-0363), event publication, NATS RPC handling, and the minimal HTTP
+  probe layer. These modules are
+  never omit-able. In particular, OMEMO and JetStream must be exercised against real collaborators, because mocked
+  crypto or broker delivery can produce perfect line coverage without validating the required security and durability
+  properties. Only non-XMPP infrastructure may be omitted from the integration report, for example `config` and
+  `main.py`. The omit list declares what integration tests must own, not what they may not touch. The unit suite also
+  owns deterministic filesystem crash cases using real temporary directories; integration tests own end-to-end
+  `PubAck` / XMPP acknowledgement ordering against the real NATS and XMPP servers.
 
 Until the first code and its tests land, both gates fail, and that is the expected pre-first-slice state: the unit run
 discovers no tests (`unittest` exits with status 5) and coverage collects no data while nothing imports
@@ -247,13 +271,13 @@ at a dependency seam declared by the module under test, and only when the real c
 In review, every `mock.patch` target must be classifiable as a declared dependency of the module under test: never mock
 the module under test itself, nothing below the seam being replaced, and no collaborator of a collaborator.
 
-- Allowed mock targets: the slixmpp client object (when testing the thin `xmpp/` wrapper layer) or the wrapper
-  module (when testing business logic above it); outbound third-party HTTP, preferring `httpx.MockTransport` or a
-  local test server so the real redirect/DNS policy code runs; wall-clock or monotonic time; environment
-  variables via `mock.patch.dict`.
-- Never mock: the database (use real SQLite in a temporary directory), the filesystem (use real temporary
-  directories), and the OMEMO/crypto layer (slixmpp-omemo runs for real in-process; tests that need a live
-  server belong to the integration suite).
+- Allowed mock targets: the slixmpp client object (when testing the thin `xmpp/` wrapper layer), the `nats-py`
+  client object (when testing the thin `nats_io/` wrapper), or either wrapper module when testing business logic
+  above its declared seam; outbound third-party HTTP, preferring `httpx.MockTransport` or a local test server so
+  the real redirect/DNS policy code runs; wall-clock or monotonic time; environment variables via `mock.patch.dict`.
+- Never mock: the filesystem (use real temporary directories), the OMEMO/crypto layer (slixmpp-omemo runs for real
+  in-process), or NATS/Prosody in integration tests. Unit broker mocks must preserve the documented `PubAck`,
+  timeout, redelivery, and connection-failure semantics rather than silently dropping events.
 - Every direct mock construction must pin a spec (`create_autospec` / `MagicMock(spec=...)`); `create=True` and
   unspec'd constructions are forbidden. Spec'd mocks fail at patch time when the attribute does not exist and at
   call time when signatures drift, so mock drift surfaces loudly instead of passing silently. The static gate in
@@ -264,12 +288,12 @@ the module under test itself, nothing below the seam being replaced, and no coll
 
 ### Test isolation
 
-- Unit tests share nothing: each test writes its SQLite database and any other files into its own temporary
-  directory (`tempfile`), never a fixed path.
-- The local Prosody stack is shared across integration tests, so PEP device lists, MUC memberships and MAM
-  archives accumulate between cases. Tests that need clean XMPP state must not depend on the persistent state of
-  the fixed accounts: register ephemeral accounts (`register-user.sh` / `prosodyctl register`) and create MUC
-  rooms with random names (e.g. a per-test uuid prefix) instead of reusing long-lived state.
+- Unit tests share nothing: each test writes OMEMO state and any other files into its own temporary directory
+  (`tempfile`), never a fixed path.
+- The local Prosody and NATS servers are shared across integration tests, so PEP device lists, MUC memberships,
+  MAM archives, JetStream streams, and consumers accumulate between cases. Tests use ephemeral XMPP accounts
+  (`register-user.sh` / `prosodyctl register`) and per-test UUID prefixes for MUC rooms, bridge IDs, event streams,
+  and consumers instead of reusing long-lived protocol or broker state.
 
 When touching `pyproject.toml`, also run `uv build` to catch packaging problems early.
 

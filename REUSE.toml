@@ -9,7 +9,7 @@ path = ["**"]
 SPDX-FileCopyrightText = "2026 Rui Hu <hurui200320@skyblond.info>"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
-# Design documents and API schema is published separately under Apache-2.0 so that
+# Design documents and the NATS payload schema are published separately under Apache-2.0 so that
 # 1. downstream client and SDK authors are not bound by the AGPL
 # 2. people can perform clean-room rebuild solely based on design docs
 [[annotations]]

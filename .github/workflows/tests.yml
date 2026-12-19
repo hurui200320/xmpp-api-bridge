@@ -1,4 +1,5 @@
-# Checks from AGENTS.md: OpenAPI schema validation, lint (ruff check + format),
+# Checks from AGENTS.md: the NATS payload schema gate (tests/test_nats_schema.py),
+# lint (ruff check + format),
 # typecheck (pyright strict), the two coverage gates (95% unit branch coverage
 # and the integration gate, both defined in pyproject.toml / the workflow, see
 # AGENTS.md "Coverage gates"), the mock hygiene gate, and a packaging build.
@@ -64,11 +65,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      # docs/openapi-schema.yaml is the design source of truth (see AGENTS.md),
-      # so reject an invalid contract before the code checks. The validator
+      # docs/nats-schema.yaml is the wire-structure source of truth (see
+      # AGENTS.md), so reject an invalid schema before the code checks. The
+      # gate is the tests/test_nats_schema.py module: metaschema validity plus
+      # resolvability of every $ref, which instance validation alone cannot
+      # guarantee because jsonschema resolves references lazily. The validator
       # comes from the dev dependency group; uv.lock pins its exact version.
-      - name: Validate OpenAPI schema
-        run: uv run openapi-spec-validator docs/openapi-schema.yaml
+      - name: Validate NATS payload schema
+        run: uv run python -m unittest discover -s tests -p 'test_nats_schema.py'
 
       - name: Lint
         run: uv run ruff check .
@@ -102,19 +106,19 @@ jobs:
 
       # The integration coverage gate (AGENTS.md, "Coverage gates"): measured
       # on the integration run alone. The counted scope is the XMPP-related
-      # logic; config.py, main.py and the database module (db/sqlite.py) are
-      # non-XMPP infrastructure owned by the unit gate and are omitted here.
+      # logic; config.py and main.py are non-XMPP infrastructure owned by the
+      # unit gate and are omitted here.
       # The 55 threshold is a placeholder: no integration test imports bridge
       # code yet, coverage collects no data, and the step fails with
       # "No data to report." (expected; see AGENTS.md, "Coverage gates").
       # Calibrate the threshold from real integration coverage together with
-      # the HTTP wiring step. -t tests keeps the relative imports of the
+      # the NATS wiring step. -t tests keeps the relative imports of the
       # integration package resolvable.
       - name: Run integration tests with coverage
         run: uv run coverage run --data-file=.coverage.integration -m unittest discover -s tests/integration -t tests
 
       - name: Enforce integration coverage threshold
-        run: uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py,*/db/sqlite.py' --fail-under=55
+        run: uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55
 
       # Unit tests already ran under the unit gate and integration tests under
       # the integration gate; this targeted discovery runs only the mock

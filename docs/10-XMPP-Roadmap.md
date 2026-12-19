@@ -17,7 +17,7 @@ because it targets full-featured human clients and servers:
 | Deviation | Specific Examples | Impact on Bridge |
 | :--- | :--- | :--- |
 | **Omits modern chat features** | XEP-0444 (Reactions), XEP-0461 (Replies), XEP-0424 (Retraction), XEP-0333 (Displayed Markers), XEP-0421 (Occupant IDs), and XEP-0384 (OMEMO) are absent from XEP-0479 required profiles. | Following XEP-0479 alone omits capabilities expected by modern chat clients. |
-| **Includes human-UI / mobile / web overhead** | Jingle P2P file transfer (XEP-0234/0261), legacy avatar conversion (XEP-0398/0153), mobile Push Notifications (XEP-0357), Web BOSH (XEP-0124/0206), and Private XML Storage (XEP-0049). | Low value for a server-side HTTP bridge; explicitly excluded from scope. |
+| **Includes human-UI / mobile / web overhead** | Jingle P2P file transfer (XEP-0234/0261), legacy avatar conversion (XEP-0398/0153), mobile Push Notifications (XEP-0357), Web BOSH (XEP-0124/0206), and Private XML Storage (XEP-0049). | Low value for a server-side XMPP client wrapper; explicitly excluded from scope. |
 
 Feature selection therefore pairs the Core/IM skeleton from XEP-0479 with practical support matrices of mainstream
 clients (Conversations, Gajim, Dino, Monal, and Converse.js).
@@ -200,12 +200,12 @@ Adopt **"liberal inbound parsing, ecosystem-baseline outbound defaults, and name
   - Controlled deployments where all peers support OMEMO 2 benefit from starting with `urn:xmpp:omemo:2` plus XEP-0420
     (SCE), which encrypts extensions in addition to `<body>`.
   - Regardless of which version is implemented first, scoping cryptographic storage and provider interfaces by
-    `(bareJid, deviceId, namespace)` allows dual-stack support to be added later without migrating the database schema
-    or breaking the HTTP API.
+    `(bareJid, deviceId, namespace)` allows dual-stack support to be added later without migrating unrelated local state
+    or breaking the NATS event/RPC contract.
 
 ## Key Protocol Semantics and Edge Cases
 
-The following XMPP behaviors directly shape how the bridge handles stanzas and exposes data to HTTP consumers:
+The following XMPP behaviors directly shape how the bridge handles stanzas and exposes events and operations over NATS:
 
 1. **Multiple message IDs and scope rules**: A single `<message>` can carry `<message id="...">`, `<origin-id
    id="..."/>`, and one or more `<stanza-id id="..." by="..."/>`. MUC servers routinely rewrite `<message id>`, so
@@ -226,8 +226,10 @@ The following XMPP behaviors directly shape how the bridge handles stanzas and e
    storage for ordinary available/unavailable presence comparable to chat messages. Initial presence and server probes
    obtain current contact state (RFC 6121 §4.2-4.3), while XEP-0045 §7.2.2 supplies a complete initial MUC room roster
    delimited by self-presence status `110`. Roster state has its own authoritative synchronization and versioning rules
-   in RFC 6121 §2.2 and §2.6. The HTTP API should provide the full history of presences of current Stream so clients
-   can replay and build the synchronization if needed (for example, for some XEPs the bridge do not support and parse).
+   in RFC 6121 §2.2 and §2.6. The bridge MUST publish every accepted current-stream presence with complete raw XML so
+   the logical downstream can build and persist its synchronization state, including extensions the bridge does not
+   parse. Replay durability belongs to the selected JetStream retention policy and downstream consumer, as defined in
+   [20-NATS-Producer.md](20-NATS-Producer.md); it is not a separate bridge history guarantee.
 7. **Presence delta negotiation requires its full state machine**: Deferred XEP-0311 and XEP-0436 demonstrate
    versioned/session-based MUC presence deltas. Both define a full-state reset when the server cannot supply a
    continuous delta. The bridge MUST NOT opt into these mechanisms merely because it can carry their XML. Unknown

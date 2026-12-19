@@ -1,25 +1,21 @@
 [project]
 name = "xmpp-api-bridge"
 version = "0.1.0"
-description = "HTTP API bridge for XMPP: send messages and poll updates through a plain HTTP interface"
+description = "Single-account XMPP client wrapper using NATS JetStream events and Core NATS RPC"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 authors = [{ name = "hurui200320" }]
 requires-python = ">=3.14"
 dependencies = [
     "slixmpp>=1.18",
-    "fastapi>=0.168",
     "pydantic>=2",
-    "uvicorn[standard]>=0.56",
-    "aiosqlite>=0.22",
     "slixmpp-omemo>=2.2.0",
-    # multipart/form-data request parsing for the media endpoints (roadmap
-    # phase 4); unused by the JSON-only API until then.
-    "python-multipart>=0.0.34",
+    # XEP-0363 remote upload/download; operational probes use stdlib asyncio instead.
     "httpx>=0.29.0",
     "cryptography>=51.0.1",
     "defusedxml>=0.7.1",
     "pydantic-settings>=2.16.4",
+    "nats-py>=2.17.0",
 ]
 
 [project.urls]
@@ -38,7 +34,7 @@ packages = ["src/xmpp_api_bridge"]
 [dependency-groups]
 dev = [
     "coverage>=7.18.0",
-    "openapi-spec-validator>=0.9.0",
+    "jsonschema>=4.26.0",
     "pyright[nodejs]>=1.1.414",
     "pyyaml>=6.0.4",
     "ruff>=0.17.7",

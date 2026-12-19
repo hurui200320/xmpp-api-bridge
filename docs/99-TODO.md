@@ -1,149 +1,149 @@
 # TODO
 
-This file records deliberately deferred tasks and their prerequisites. Items that are already scheduled in the protocol
-phases in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md) are not duplicated here.
+This file records deliberately deferred bridge work and its prerequisites. Items already scheduled in
+[10-XMPP-Roadmap.md](10-XMPP-Roadmap.md) are not duplicated here. NATS stream retention, archival, downstream snapshots,
+and additional fan-out are deployment or logical-downstream responsibilities rather than deferred bridge features; the
+ownership contract lives in [20-NATS-Producer.md](20-NATS-Producer.md).
 
 ## Downstream-Handled Asynchronous Inbound IQ
 
-The base API handles protocol IQ internally and exposes synchronous outbound IQ only. It deliberately returns an XMPP
-error for unsupported inbound IQ `get`/`set` requests. No current phase requires downstream HTTP consumers to answer a
-custom inbound IQ.
+The base API answers protocol IQ inside the XMPP layer and exposes synchronous outbound IQ through `iq.send`. Unsupported
+inbound IQ `get` and `set` receive an appropriate XMPP error. No current phase requires the logical downstream to answer
+a custom inbound IQ.
 
-If such a requirement arises, first define and document the complete request lifecycle before adding endpoints:
+If that requirement arises, first define and document the complete request lifecycle before adding a NATS operation or
+event type:
 
 - persistent request identity independent of the remote stanza ID;
 - routing by IQ payload namespace/name without taking over bridge-owned protocols;
 - configurable deadlines and automatic XMPP error responses;
-- an atomic one-response decision, including races between HTTP replies and timeout handling;
-- behavior for temporary disconnect, successful XEP-0198 resumption, and fresh-stream invalidation;
-- recovery of still-pending requests independently of the event-log cursor;
+- an atomic one-response decision, including races between downstream replies and timeout handling;
+- behavior during temporary disconnect, successful XEP-0198 resumption, and fresh-stream invalidation;
+- recovery of still-pending requests across bridge and downstream restarts without relying on ordinary consumer replay;
 - duplicate delivery and application-level retry semantics for IQ `set`;
-- separation between accepting an HTTP response, handing it to XMPP, and transport acknowledgement.
+- separation between accepting a downstream response, handing it to XMPP, and transport acknowledgement;
+- a dedicated request/response channel if the ordinary at-least-once event stream cannot provide the required lifecycle.
 
-The prior synchronous outbound IQ API is not a substitute for this lifecycle, and the deferred feature must not be
-implemented by simply placing unanswered IQ requests on the ordinary event stream.
+The synchronous outbound `iq.send` API is not a substitute for this lifecycle, and the feature MUST NOT be implemented by
+placing unanswered IQ requests on the ordinary event stream.
 
-## Optional Presence Snapshot QoL
+## Deferred IQ Identifier Registry Bounding
 
-The base API intentionally omits a bridge-maintained presence snapshot. Clients paginate from `start=stream`, replay
-the complete current-stream raw presence history, and persist their derived state together with the returned cursor.
-This avoids a second representation of presence and an atomic snapshot/cursor protocol before startup replay cost has
-been measured.
+A stream-scoped used-identifier registry cannot evict completed or timed-out tombstones without allowing identifier reuse
+and unsafe late-response correlation. The base design therefore retains every identifier used during one logical XMPP
+stream.
 
-If replay latency or response volume becomes a practical problem, a later snapshot feature may provide a derived
-in-memory projection. Its design must define:
+When the registry needs a capacity bound, first define and document the complete mechanism rather than silently evicting
+entries:
 
-- an atomic snapshot position that guarantees every concurrent event is either included in the snapshot or returned
-  strictly after the snapshot cursor;
-- explicit separation between the snapshot cursor (which skips earlier message history) and the stream bootstrap
-  position used for full raw-presence replay;
-- rebuilding after XEP-0198 resumption, invalidation on a fresh stream, and staleness during disconnection;
-- preservation of complete raw stanzas and unknown extensions rather than only fields decoded by the bridge;
-- per-room MUC synchronization state and self-presence `110` boundaries;
-- the distinction between catching up with the local log and the absence of a global completion marker for ordinary
-  federated IM presence probes.
+- the configured identifier capacity and an estimate of its memory budget;
+- deterministic `IQ_ID_REGISTRY_EXHAUSTED` rejection of new internal or downstream requests once capacity is reached;
+- distinction between rejecting a new request, failing existing pending requests, and deliberately reconnecting with a
+  fresh XMPP stream;
+- recovery of pending Core NATS RPC waiters during any controlled reconnect;
+- operator-visible readiness and status reporting if exhaustion makes the stream unusable;
+- preservation of every no-reuse guarantee in [30-NATS-RPC.md, IQ Handling](30-NATS-RPC.md#iq-handling).
 
-The snapshot must remain a derived QoL view. It must not weaken current-stream presence retention or replace the unified
-event log as the replay source of truth.
+JetStream retention or capacity controls cannot bound this in-memory XMPP correlation registry.
 
-## Deferred Resource Bounding: Stream Rotation and Storage Limits
+## Phase 2: MUC NATS Payload Surface
 
-The current design assumes effectively unbounded durable storage. Presence and connection-lifecycle records of the
-current stream are retained in full without a time-to-live or a replay-record limit, the used-identifier IQ registry is
-unbounded with non-evicting tombstones, and no aggregate durable byte budget exists. The base API therefore has no
-mechanism that rejects, rotates, or degrades because of accumulated volume; the `retainedCurrentStreamReplayRecords`
-status field exposes the growth for monitoring.
+The protocol work for MUC is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 2. This entry defers only the
+NATS payload design for that phase. Until Phase 2, the base contract models no decoded MUC state: the bridge never joins
+a room, `PresenceStanza` has no `muc` projection, and an inbound groupchat stanza remains an ordinary observation whose
+payload stays visible as raw XML.
 
-When real bounds become necessary, first define and document the complete mechanism set before implementing any part:
+Restore and finalize the following decisions in [20-NATS-Producer.md](20-NATS-Producer.md),
+[30-NATS-RPC.md](30-NATS-RPC.md), and [nats-schema.yaml](nats-schema.yaml) when implementing Phase 2:
 
-- an aggregate durable event-log byte budget with a deterministic admission gate: admission headroom for the maximum
-  persisted event size, XMPP rejection behavior while gated, and a dynamic `EVENT_STORAGE_LIMIT_EXCEEDED` degraded
-  state that keeps historical event reads available;
-- startup and running replay-record limits for current-stream presence and connection-lifecycle records, including
-  abandoning XEP-0198 resumption when the candidate stream already exceeds the startup limit;
-- the controlled rotation lifecycle: atomic rotation claim, one final `DISCONNECTED` in the old epoch, the outbound
-  admission drain rule before transport close, closing without resumption, and the `RECONNECTED_FRESH` boundary with
-  superseded-stream TTL recalculation;
-- rotation backoff, consecutive-rotation counting with a stable-stream reset interval, a maximum consecutive-rotation
-  count, and the durable `STREAM_ROTATION_LIMIT_EXCEEDED` latch that survives restart and is cleared only by an explicit
-  operator change to an applicable limit;
-- a bounded IQ identifier registry capacity and its overflow policy. Because tombstones are never evicted within a
-  stream, a full registry is terminal for that stream without rotation;
-- restoration of the `STREAM_ROTATING` error code, the `/ready` conditions contributed by these mechanisms, and the
-  corresponding `degradedReason` values.
+- the `muc` projection on inbound presence: muc#user item affiliation, role, real-JID visibility, nick, actor, reason,
+  and XEP-0045 status codes, with self-presence detected by status code `110`;
+- the `mucJoin` request field for typed presence, including history bounds and the rule that joining uses `AVAILABLE`
+  directed presence addressed to the desired occupant Full JID while leaving uses `UNAVAILABLE` addressed to the current
+  occupant JID;
+- transfer of `http://jabber.org/protocol/muc` element `x` from rejected typed-presence extension to the owned `mucJoin`
+  channel;
+- the fact that XEP-0410 MUC Self-Ping uses built-in XEP-0199 ping and XEP-0030 discovery paths;
+- MUC self-echo and lifecycle exposure through factual identifiers, self-presence `110`, raw status codes, and stream
+  epochs, with echo filtering and automatic rejoin remaining explicit operator policies;
+- separation of initial-presence policy from automatic MUC rejoin policy;
+- logical-downstream reconstruction of room and occupant state from events, including self-presence `110` boundaries
+  and fresh-stream invalidation. Durable derived state and acknowledgement timing remain governed by
+  [20-NATS-Producer.md](20-NATS-Producer.md).
 
-## Phase 2: MUC HTTP API Surface
+Protocol-level MUC facts remain defined in [10-XMPP-Roadmap.md, Key Protocol Semantics and Edge
+Cases](10-XMPP-Roadmap.md#key-protocol-semantics-and-edge-cases). The `MessageType` schema retains `GROUPCHAT` across
+this deferral because it represents factual wire normalization, not an already implemented MUC projection.
 
-The protocol work for MUC is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 2; this entry defers only the
-HTTP API design for that phase, not the protocol work itself. Until Phase 2, the base API models no decoded MUC state:
-the bridge never joins a room, the presence schema carries no `muc` projection, and an inbound groupchat-typed stanza
-remains an ordinary observation whose payload stays visible as raw XML. The following API design decisions were removed
-from [20-API-Style.md](20-API-Style.md) in the Phase 1 scope reduction; restore them to that document and to
-[openapi-schema.yaml](openapi-schema.yaml) when implementing Phase 2:
+## Phase 3: Modern IM Extension NATS Payload Surface
 
-- the `muc` projection on inbound presence events: the muc#user item (affiliation, role, real JID visibility, nick,
-  actor, reason) and the XEP-0045 status-code list, with self-presence detected through status code `110`;
-- the `mucJoin` request field for typed presence, including its history bounds and its validity rule: join only through
-  AVAILABLE directed presence whose `to` address is the desired occupant Full JID, and leave through UNAVAILABLE
-  addressed to the current occupant JID. It becomes the accepted typed channel for the reserved `x` in
-  `http://jabber.org/protocol/muc`, which typed presence rejects with HTTP 400 until then;
-- the note that XEP-0410 MUC Self-Ping relies on the built-in XEP-0199 ping and XEP-0030 discovery reply paths;
-- MUC self-echo and lifecycle exposure: factual identifiers, self-presence `110`, raw status codes, and connection
-  epochs, with automatic echo filtering and automatic rejoin remaining toggleable policies per [00-Intro.md](00-Intro.md);
-- the rule that the initial-presence bootstrap policy does not imply automatic MUC rejoin; MUC membership and rejoin
-  policy are separate concerns from `initialPresenceMode`;
-- client-side MUC state reconstruction from the event log: room/occupant identity, role, affiliation, status codes, and
-  raw stanza data, with initial MUC room membership delimited by self-presence status `110`, and fresh-stream
-  invalidation applying to derived MUC state exactly as it applies to presence state.
+The protocol work for modern interactions is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 3. The Phase 1
+scope retains only the rule that an inbound message is dispatched by its present payloads. Finalize these decisions in
+the producer/RPC documents and schema when implementing Phase 3:
 
-Protocol-level MUC facts (room-assigned `stanza-id` preference, self-echo identification, transient membership) are
-defined in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Key Protocol Semantics, and are not duplicated here. The message
-`type` enum in [openapi-schema.yaml](openapi-schema.yaml) retains the `GROUPCHAT` value across this deferral because it
-is factual wire-attribute normalization, not a Phase 2 feature.
+- chat states, delivery receipts, displayed markers, reactions, corrections, and retractions can share a stanza with a
+  body or occur without one, and all remain observations inside `MessageEvent`;
+- reactions expose the sender's complete current emoji set for the target message rather than an invented incremental
+  delta from a private bridge cache;
+- XEP-0428 fallback ranges remain structured extension data, and convenience fallback-stripping behavior must be
+  explicitly configurable by the operator.
 
-## Phase 3: Modern IM Extension API Surface
+## Deferred Phase 4 Media RPC Contract
 
-The protocol work for modern chat interactions is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 3; this
-entry defers only the HTTP API design for those extensions, not the protocol work itself. The Phase 1 scope reduction
-removed the following decisions from [20-API-Style.md](20-API-Style.md), which retains only the general rule that a
-message stanza is dispatched by its present payloads:
+XEP-0363 upload/download remains an HTTP client operation used by the XMPP protocol; removing the HTTP service facade
+does not remove those remote HTTP transfers. Before implementing Phase 4, define the NATS representation for:
 
-- polymorphic message semantics: chat states, delivery receipts, displayed markers, reactions, corrections, and
-  retractions may share a stanza with a body or occur without one, and all of them remain observations inside one
-  MessageEvent instead of becoming separate endpoints or event kinds;
-- reactions (XEP-0444) represent the sender's complete current emoji set for a target message; the bridge does not
-  maintain a private reaction cache and does not synthesize add/remove deltas;
-- XEP-0428 fallback indication ranges remain structured extension data, and any convenience stripping of fallback text
-  from `<body>` must be explicitly toggleable.
+- upload/download request and response metadata;
+- bounded binary transfer that does not place arbitrarily large files inside a JetStream event or Core NATS JSON reply;
+- temporary-file ownership, streaming, lifetime, cleanup, and cancellation between the logical downstream and bridge;
+- encrypted media under XEP-0454 and its successors without silent plaintext fallback;
+- request timeouts and distinction among XMPP slot acquisition, remote HTTP transfer, and outbound stanza admission.
 
-When implementing Phase 3, restore these decisions to [20-API-Style.md](20-API-Style.md) together with the typed fields
-and event projections each extension requires.
+The base JSON event/RPC schemas carry no media-specific binary fields until that contract exists.
 
 ## Deferred API-Level End-to-End Encryption Boundary
 
 The protocol work for end-to-end encryption is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 5. This
-entry defers only the HTTP wire-contract design for that phase, not the protocol work itself. Every phase before
-Phase 5 is plaintext, so the base API currently carries no encryption fields: the outbound message and presence APIs
-accept no encryption input, and inbound events expose no encryption metadata.
+entry defers only the NATS payload and recovery-contract design. Every earlier phase is plaintext, so the base API has
+no encryption fields.
 
-Interim behavior follows from the existing rules and requires no crypto-specific mechanism. Inbound encrypted stanzas
-are ordinary observations: their complete raw XML is retained and exposed through the event's raw extension data, and
-`bodies` is empty because no decodable `body` child exists. Retention, admission, and event-ordering rules treat
-encrypted stanzas exactly like any other stanza.
+Before Phase 5, inbound encrypted stanzas are ordinary observations. Their complete raw XML is published, `bodies` is
+empty when no decodable body child exists, and no plaintext is inferred from an outer fallback.
 
-Before implementing Phase 5, first define and document the complete wire contract, including:
+Before implementing Phase 5, define and document all of the following:
 
-- the inbound `EncryptionInfo` object: the `PLAINTEXT`, `DECRYPTED`, and `UNDECRYPTABLE` status states, the detected
-  mechanism namespace, stable failure codes (such as UNSUPPORTED_ENCRYPTION, UNTRUSTED_DEVICE, SESSION_NOT_FOUND,
-  INVALID_ENCRYPTED_PAYLOAD, and DECRYPTION_FAILED), and sender device, fingerprint, and trust metadata;
-- the outbound `EncryptionIntent` field: the exact requested mechanism with no fallback list and no silent downgrade to
-  plaintext, fail-closed trust and unsupported-mechanism handling, rejection of a mechanism that cannot faithfully
-  encode every requested body and language variant, and the accompanying error response;
-- inbound emission rules: an accepted observation MUST still be committed and emitted when decryption is unsupported,
-  refused by trust policy, or unsuccessful, labeled `UNDECRYPTABLE` with empty typed `bodies`; ciphertext and outer
-  fallback text remain only in raw protocol data and MUST NOT be emitted as decoded plaintext;
-- ordering: decrypted content is committed to the event log before long-poll consumers are woken, because Double
-  Ratchet advancement can make the original ciphertext impossible to fetch and decrypt again later, and asynchronous
-  decryption MUST NOT reorder emitted events;
-- reserved-element ownership: the elements that a selected encryption pipeline creates or replaces on typed sends,
-  which the typed endpoints must reject in `extensions` while the raw-stanza endpoint keeps passing through.
+- inbound `EncryptionInfo` payload with `PLAINTEXT`, `DECRYPTED`, and `UNDECRYPTABLE` states, detected mechanism
+  namespace, stable failure codes, sender device, fingerprint, and trust metadata;
+- outbound `EncryptionIntent` in the RPC request with an exact requested mechanism, no silent downgrade or fallback
+  list, fail-closed trust handling, and rejection when the mechanism cannot faithfully encode every requested body and
+  language variant;
+- inbound emission when decryption is unsupported, refused by trust policy, or unsuccessful: publish the accepted
+  observation as `UNDECRYPTABLE`, retain ciphertext and outer fallback only in raw protocol data, and never expose those
+  bytes as decoded plaintext;
+- ownership of encryption-generated children by typed-send schemas, while retaining `stanza.send` as the controlled raw
+  path;
+- immediate per-key durable behavior of the local OMEMO storage backend, including atomic replacement, filesystem
+  durability, exclusive access, restrictive permissions, backup, and corruption detection;
+- inbound ordering: decrypt and advance OMEMO state, build the complete event, publish it in the single ordered path,
+  and receive `PubAck` before marking the XMPP stanza handled. Decryption and publication on independent tasks MUST NOT
+  reorder events;
+- a crash-detectable recovery record that distinguishes decryption started from event publication confirmed. On restart,
+  an incomplete record MUST fail loudly rather than silently continuing after plaintext has become unrecoverable;
+- if recovery must proceed without operator reconciliation, a mechanism that restores the exact pre-decryption ratchet
+  state or durably preserves the decrypted payload across the publication boundary. Replaying ciphertext against an
+  already advanced Double Ratchet is not a valid general recovery mechanism.
+
+## Deferred Deployment and Integration-Test Infrastructure
+
+The repository currently contains no bridge implementation, so no runtime packaging or broker fixtures exist yet. The
+behavioral contracts they must obey are already fixed by [20-NATS-Producer.md](20-NATS-Producer.md) and
+[40-Health-Probe.md](40-Health-Probe.md), and [00-Intro.md](00-Intro.md) Milestone 3 schedules the production
+deployment work. When implementation begins, create and document:
+
+- the bridge's Dockerfile and its compose service, including base image, runtime user, and a container healthcheck
+  against the probe routes as directed by
+  [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use);
+- the NATS service of the `tests/xmpp_server/` integration stack: NATS Server 2.15 with JetStream enabled, per the
+  reference deployment in [20-NATS-Producer.md](20-NATS-Producer.md), including ports, credentials, and the matching
+  `tests/xmpp_server/README.md` documentation;
+- per-test event stream and consumer fixtures that follow the test-isolation rules in `AGENTS.md`.

@@ -1,0 +1,628 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: urn:xmpp-api-bridge:nats-schema:1
+title: XMPP API Bridge NATS payloads
+description: >-
+  JSON-compatible wire payloads for the bridge's JetStream events and Core NATS RPC operations. Subject names and
+  behavioral state machines live in 20-NATS-Producer.md and 30-NATS-RPC.md. The RpcReply result uses one of the
+  operation-specific success schemas referenced by that RPC contract. All typed objects reject unknown fields unless a
+  property explicitly permits arbitrary content, such as ApiError.details or a codec value. Composite event schemas use
+  unevaluatedProperties=false to apply the same rule across allOf composition. Additive wire changes require a reviewed
+  schema revision rather than silently sending undeclared fields.
+
+$defs:
+  Jid:
+    type: string
+    minLength: 1
+    description: >-
+      XMPP address string. Outbound requests are normalized according to RFC 7622 before routing or comparison. Inbound
+      wire values remain as received unless a field explicitly documents normalization.
+
+  BridgeId:
+    type: string
+    minLength: 1
+    pattern: '^[A-Za-z0-9_-]+$'
+    description: Opaque deployment identifier occupying one NATS subject token; never a raw JID.
+
+  EmptyObject:
+    type: object
+    additionalProperties: false
+
+  LocalizedText:
+    type: object
+    additionalProperties: false
+    required: [text, lang]
+    properties:
+      text:
+        type: string
+        description: Complete element character data, including empty text on inbound stanzas.
+      lang:
+        type: [string, "null"]
+        minLength: 1
+        description: Effective inherited XML language, or null when no language applies.
+
+  MessageBody:
+    $ref: '#/$defs/LocalizedText'
+    description: One complete XMPP body. Arrays preserve stanza order and every language variant.
+
+  StanzaId:
+    type: object
+    additionalProperties: false
+    required: [id, by]
+    properties:
+      id:
+        type: string
+        minLength: 1
+      by:
+        $ref: '#/$defs/Jid'
+    description: XEP-0359 stanza-id. Uniqueness is scoped by by.
+
+  Delay:
+    type: object
+    additionalProperties: false
+    required: [stamp, from, reason]
+    properties:
+      stamp:
+        type: string
+        format: date-time
+      from:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+      reason:
+        type: [string, "null"]
+        description: Optional character data, not a trusted routing fact.
+    description: Original XEP-0203 delivery information, distinct from EventBase.receivedAt.
+
+  XmlExtension:
+    type: object
+    additionalProperties: false
+    required: [namespace, name, rawXml]
+    anyOf:
+      - required: [value]
+      - properties:
+          rawXml:
+            type: string
+    properties:
+      namespace:
+        type: string
+        description: XML namespace URI preserved verbatim.
+      name:
+        type: string
+        description: Local element name.
+      value:
+        description: >-
+          Optional codec-specific JSON value of any shape. An explicit null value also satisfies the decoded-value
+          branch.
+      rawXml:
+        type: [string, "null"]
+        minLength: 1
+        description: >-
+          Complete raw element XML when no decoded value faithfully represents it or when no codec exists. Unknown
+          elements always have complete raw XML.
+    description: >-
+      One XML child. Arrays preserve order and repeated namespaces. Every extension has a decoded value or non-empty
+      raw XML so decoding cannot erase unsupported protocol content.
+
+  OutboundXmlExtension:
+    type: object
+    additionalProperties: false
+    required: [rawXml]
+    properties:
+      rawXml:
+        type: string
+        minLength: 1
+        description: >-
+          Exactly one complete XML child including its applicable namespace. Shared parser restrictions and reserved
+          element rules are defined in 30-NATS-RPC.md.
+
+  MessageType:
+    type: string
+    enum: [CHAT, GROUPCHAT, NORMAL, HEADLINE, ERROR]
+    description: >-
+      Normalized inbound type. Absent or invalid wire values are treated as NORMAL under RFC 6121 section 5.2.2; raw
+      XML preserves the original attribute.
+
+  MessageStanza:
+    type: object
+    additionalProperties: false
+    required: [id, originId, from, to, type, bodies, stanzaIds, delay, extensions]
+    properties:
+      id:
+        type: [string, "null"]
+        description: Root stanza id as received, without assuming global uniqueness.
+      originId:
+        type: [string, "null"]
+        description: XEP-0359 origin-id as received.
+      from:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+        description: >-
+          Received sender, or null when omitted. RFC 6120 supplies the bridge account's bare JID implicitly in that
+          case.
+      to:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+      type:
+        $ref: '#/$defs/MessageType'
+      bodies:
+        type: array
+        items:
+          $ref: '#/$defs/MessageBody'
+        description: >-
+          Every decoded body in stanza order, including language variants and empty text. An empty array represents an
+          extension-only message.
+      stanzaIds:
+        type: array
+        items:
+          $ref: '#/$defs/StanzaId'
+      delay:
+        anyOf:
+          - $ref: '#/$defs/Delay'
+          - type: "null"
+      extensions:
+        type: array
+        items:
+          $ref: '#/$defs/XmlExtension'
+
+  PresenceType:
+    type: string
+    enum: [AVAILABLE, UNAVAILABLE, SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE, UNSUBSCRIBED, ERROR]
+    description: >-
+      Normalized inbound presence type. An absent wire type maps to AVAILABLE under RFC 6121 section 4.7.1; an invalid
+      or unexpected wire type value, including a misdelivered probe, maps to AVAILABLE under the same rule, because the
+      typed projection has no other representable state. Raw XML preserves the original attribute.
+
+  PresenceStanza:
+    type: object
+    additionalProperties: false
+    required: [id, from, to, type, show, statuses, priority, extensions]
+    properties:
+      id:
+        type: [string, "null"]
+      from:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+        description: >-
+          Received sender, or null when omitted. RFC 6120 supplies the bridge account's bare JID implicitly in that
+          case.
+      to:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+      type:
+        $ref: '#/$defs/PresenceType'
+      show:
+        type: [string, "null"]
+        enum: [CHAT, AWAY, XA, DND, null]
+      statuses:
+        type: array
+        items:
+          $ref: '#/$defs/LocalizedText'
+        description: Every status child in stanza order, including all language variants and empty texts.
+      priority:
+        type: [integer, "null"]
+        minimum: -128
+        maximum: 127
+      extensions:
+        type: array
+        items:
+          $ref: '#/$defs/XmlExtension'
+
+  EventBase:
+    type: object
+    required: [eventId, streamEpoch, receivedAt, rawXml]
+    properties:
+      eventId:
+        type: string
+        minLength: 1
+        description: >-
+          Stable bridge-generated identity for the emitted observation and its Nats-Msg-Id publish retries. It is not a
+          universal XMPP stanza identifier.
+      streamEpoch:
+        type: string
+        format: uuid
+        description: Logical XMPP stream identity, retained across successful XEP-0198 resumption.
+      receivedAt:
+        type: string
+        format: date-time
+        description: Bridge-local observation time, not a remote message timestamp.
+      rawXml:
+        type: [string, "null"]
+        description: Complete accepted stanza for message/presence events and null for connection events.
+
+  MessageEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [kind, message, rawXml]
+        properties:
+          kind:
+            const: MESSAGE
+          rawXml:
+            type: string
+            minLength: 1
+          message:
+            $ref: '#/$defs/MessageStanza'
+    unevaluatedProperties: false
+
+  PresenceEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [kind, presence, rawXml]
+        properties:
+          kind:
+            const: PRESENCE
+          rawXml:
+            type: string
+            minLength: 1
+          presence:
+            $ref: '#/$defs/PresenceStanza'
+    unevaluatedProperties: false
+
+  ConnectionState:
+    type: string
+    enum: [CONNECTED, RESUMED, RECONNECTED_FRESH, DISCONNECTED]
+
+  ConnectionEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [kind, connection, rawXml]
+        properties:
+          kind:
+            const: CONNECTION
+          rawXml:
+            type: "null"
+          connection:
+            type: object
+            additionalProperties: false
+            required: [state, reason]
+            properties:
+              state:
+                $ref: '#/$defs/ConnectionState'
+              reason:
+                type: [string, "null"]
+    unevaluatedProperties: false
+
+  Event:
+    oneOf:
+      - $ref: '#/$defs/MessageEvent'
+      - $ref: '#/$defs/PresenceEvent'
+      - $ref: '#/$defs/ConnectionEvent'
+
+  ApiError:
+    type: object
+    additionalProperties: false
+    required: [code, message, details]
+    properties:
+      code:
+        type: string
+        minLength: 1
+        description: Stable machine-readable error code. The base values are listed in 30-NATS-RPC.md.
+      message:
+        type: string
+      details:
+        type: [object, "null"]
+        additionalProperties: true
+        description: Operation-specific structured context, including IQ id/streamEpoch reconciliation fields.
+
+  RpcReply:
+    oneOf:
+      - type: object
+        additionalProperties: false
+        required: [status, result]
+        properties:
+          status:
+            const: OK
+          result:
+            description: Operation-specific successful result schema listed in 30-NATS-RPC.md.
+      - type: object
+        additionalProperties: false
+        required: [status, error]
+        properties:
+          status:
+            const: ERROR
+          error:
+            $ref: '#/$defs/ApiError'
+    description: >-
+      Bridge-generated response envelope. Core NATS no-responder, connection, and client-timeout errors occur without
+      this payload. A remote IQ error is a completed exchange with status OK, not this envelope's ERROR variant.
+
+  SendMessageRequest:
+    type: object
+    additionalProperties: false
+    required: [to, bodies, extensions]
+    properties:
+      to:
+        $ref: '#/$defs/Jid'
+        description: >-
+          Required explicit destination. Addressing rules and the raw-stanza alternative for to-less messages are
+          defined in 30-NATS-RPC.md.
+      type:
+        type: string
+        enum: [CHAT, GROUPCHAT, NORMAL, HEADLINE]
+        default: CHAT
+      id:
+        type: [string, "null"]
+        minLength: 1
+        description: Optional stanza id. The bridge generates one when omitted or null.
+      originId:
+        type: [string, "null"]
+        minLength: 1
+        description: Optional XEP-0359 origin-id. The bridge emits exactly one for every typed message.
+      bodies:
+        type: array
+        items:
+          $ref: '#/$defs/MessageBody'
+        description: >-
+          Every body in array order with explicit xml:lang when non-null. Multiple bodies require distinct non-null
+          language tags under case-insensitive BCP 47 comparison.
+      extensions:
+        type: array
+        items:
+          $ref: '#/$defs/OutboundXmlExtension'
+    description: >-
+      An extension-free request requires at least one non-empty body. Empty text is valid when an unreserved extension
+      is present. Field-combination validation is defined in 30-NATS-RPC.md.
+
+  SendPresenceRequest:
+    type: object
+    additionalProperties: false
+    required: [type, extensions]
+    properties:
+      to:
+        $ref: '#/$defs/Jid'
+      type:
+        type: string
+        enum: [AVAILABLE, UNAVAILABLE, SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE, UNSUBSCRIBED]
+      show:
+        type: [string, "null"]
+        enum: [CHAT, AWAY, XA, DND, null]
+      statuses:
+        type: array
+        items:
+          $ref: '#/$defs/LocalizedText'
+        description: >-
+          Status children in array order. Multiple statuses require distinct non-null language tags under
+          case-insensitive BCP 47 comparison.
+      priority:
+        type: [integer, "null"]
+        minimum: -128
+        maximum: 127
+      extensions:
+        type: array
+        items:
+          $ref: '#/$defs/OutboundXmlExtension'
+    description: >-
+      show and priority are valid only for AVAILABLE. to is required for directed and subscription presence. Extension
+      ownership and field combinations are defined in 30-NATS-RPC.md.
+
+  RawStanzaRequest:
+    type: object
+    additionalProperties: false
+    required: [xml]
+    properties:
+      xml:
+        type: string
+        minLength: 1
+        description: Exactly one complete outbound message or presence stanza; IQ roots are rejected.
+
+  SendAccepted:
+    type: object
+    additionalProperties: false
+    required: [acceptedAt, streamEpoch, rootStanzaId, originId]
+    properties:
+      acceptedAt:
+        type: string
+        format: date-time
+        description: Time when the identified stream's ordered outbound path admitted the stanza.
+      streamEpoch:
+        type: string
+        format: uuid
+      rootStanzaId:
+        type: [string, "null"]
+        description: >-
+          Root stanza id attribute, or null when a raw packet legitimately omits it. This is not a server-scoped
+          XEP-0359 stanza-id from MessageStanza.stanzaIds.
+      originId:
+        type: [string, "null"]
+        description: >-
+          Message origin-id. Non-null for every typed message and null for presence or a raw-stanza message that lacks
+          an origin-id.
+    description: Outbound path admission only; not a recipient or archive acknowledgement.
+
+  SendIqRequest:
+    type: object
+    additionalProperties: false
+    required: [type, payloadXml]
+    properties:
+      to:
+        $ref: '#/$defs/Jid'
+      type:
+        type: string
+        enum: [GET, SET]
+      id:
+        type: [string, "null"]
+        minLength: 1
+        description: Optional caller-supplied wire identifier, generated by the bridge when omitted or null.
+      payloadXml:
+        type: string
+        minLength: 1
+        description: Exactly one complete XML payload child including its namespace.
+      timeoutSeconds:
+        type: integer
+        minimum: 1
+        maximum: 120
+        default: 15
+
+  RosterRequest:
+    type: object
+    additionalProperties: false
+    properties:
+      timeoutSeconds:
+        type: integer
+        minimum: 1
+        maximum: 120
+        default: 15
+
+  StanzaError:
+    type: object
+    additionalProperties: false
+    required: [errorType, by, condition, text, applicationXml]
+    properties:
+      errorType:
+        type: string
+        enum: [AUTH, CANCEL, CONTINUE, MODIFY, WAIT]
+      by:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+        description: RFC 6120 error-generator address from by, or null when absent.
+      condition:
+        type: string
+        description: Defined-condition local name such as feature-not-implemented or service-unavailable.
+      text:
+        type: [string, "null"]
+      applicationXml:
+        type: array
+        items:
+          $ref: '#/$defs/XmlExtension'
+        description: Application-specific child elements below error, in stanza order.
+
+  IqResponse:
+    type: object
+    additionalProperties: false
+    required: [id, type, from, to, payloadXml, error]
+    properties:
+      id:
+        type: string
+        minLength: 1
+        description: Effective matched client-supplied or bridge-generated identifier.
+      type:
+        type: string
+        enum: [RESULT, ERROR]
+      from:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+      to:
+        anyOf:
+          - $ref: '#/$defs/Jid'
+          - type: "null"
+      payloadXml:
+        type: [string, "null"]
+        description: Zero/one result payload child or the original payload echoed by an error where supplied.
+      error:
+        anyOf:
+          - $ref: '#/$defs/StanzaError'
+          - type: "null"
+    allOf:
+      - if:
+          properties:
+            type:
+              const: ERROR
+          required: [type]
+        then:
+          properties:
+            error:
+              $ref: '#/$defs/StanzaError'
+      - if:
+          properties:
+            type:
+              const: RESULT
+          required: [type]
+        then:
+          properties:
+            error:
+              type: "null"
+    description: >-
+      Completed matching XMPP exchange. Remote IQ type ERROR is still a successful RpcReply result and describes the
+      peer's protocol response.
+
+  RosterItem:
+    type: object
+    additionalProperties: false
+    required: [jid, name, subscription, ask, approved, groups]
+    properties:
+      jid:
+        $ref: '#/$defs/Jid'
+      name:
+        type: [string, "null"]
+      subscription:
+        type: string
+        enum: [NONE, TO, FROM, BOTH]
+      ask:
+        type: [string, "null"]
+        enum: [SUBSCRIBE, null]
+      approved:
+        type: boolean
+        description: RFC 6121 pre-approval flag; absent wire attribute normalizes to false.
+      groups:
+        type: array
+        uniqueItems: true
+        items:
+          type: string
+
+  Roster:
+    type: object
+    additionalProperties: false
+    required: [version, items]
+    properties:
+      version:
+        type: [string, "null"]
+        description: Opaque RFC 6121 roster version when supplied by the server.
+      items:
+        type: array
+        items:
+          $ref: '#/$defs/RosterItem'
+
+  BridgeStatus:
+    type: object
+    additionalProperties: false
+    required: [state, degradedReason, streamEpoch, xmppState, initialPresenceMode]
+    properties:
+      state:
+        type: string
+        enum: [READY, DEGRADED]
+        description: Same readiness decision exposed by HTTP /ready; see 40-Health-Probe.md.
+      degradedReason:
+        type: [string, "null"]
+        description: >-
+          Primary stable cause while DEGRADED. Base values include AWAITING_FIRST_STREAM, NATS_UNAVAILABLE,
+          INGESTION_DELIVERY_FAILURE, STARTUP_FAILURE, and SHUTTING_DOWN. HTTP probes deliberately omit this detail.
+      streamEpoch:
+        type: [string, "null"]
+        format: uuid
+        description: Current logical XMPP stream, or null before its first boundary receives PubAck.
+      xmppState:
+        type: string
+        enum: [CONNECTED, DISCONNECTED, RECONNECTING]
+        description: Current transport state. RESUMED is reported as a connection event, not this persistent field.
+      initialPresenceMode:
+        type: string
+        enum: [BRIDGE, CLIENT]
+        description: Effective fresh-stream initial presence policy.
+    allOf:
+      - if:
+          properties:
+            state:
+              const: DEGRADED
+          required: [state]
+        then:
+          properties:
+            degradedReason:
+              type: string
+              minLength: 1
+      - if:
+          properties:
+            state:
+              const: READY
+          required: [state]
+        then:
+          properties:
+            degradedReason:
+              type: "null"
