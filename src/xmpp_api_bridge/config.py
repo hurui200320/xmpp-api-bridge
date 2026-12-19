@@ -1,0 +1,384 @@
+"""Process configuration: the single environment-access boundary.
+
+Environment-access policy
+=========================
+
+This module is the only production module that reads environment variables (AGENTS.md, "Single homes"). It reads:
+
+- ``XAB_CONFIG``: the filesystem path of the TOML configuration file. The variable is required and has no fallback
+  path; an unset variable, a missing file, or an unreadable file fails startup.
+- every variable that the configuration file references as ``${NAME}`` (see "Variable references").
+
+No other module reads ``os.environ``; components receive frozen configuration sections through constructor
+parameters.
+
+Variable references
+===================
+
+Every string value in the file, including string elements inside arrays, may contain ``${NAME}`` references to
+environment variables. Expansion is single-pass and non-recursive: a substituted value is never scanned again, so a
+variable whose value contains ``${OTHER}`` keeps that text literally. ``$${NAME}`` escapes a literal ``${NAME}``, a
+lone ``$`` is literal, and an unterminated ``${`` is a configuration error. A reference to a variable that is not
+set fails startup naming the variable and the TOML key path. Parser errors never echo input values, so no secret
+value can leak into a message.
+
+TOML types and coercion
+=======================
+
+Keys mirror the Python field names of the frozen value objects below. Non-string TOML leaves (integer, float,
+boolean, datetime) are taken literally; string leaves are expanded first and then coerced by pydantic's regular
+rules, so ``listen_port = "${PROBE_PORT}"`` with ``PROBE_PORT=8080`` parses as the integer ``8080``.
+
+Configuration surface
+=====================
+
+- top level: ``bridge_id`` (required, must match ``[A-Za-z0-9_-]+``) and ``initial_presence_mode`` (required,
+  ``BRIDGE`` or ``CLIENT`` per 30-NATS-RPC.md);
+- ``[xmpp]``: ``jid`` (required), ``password`` (required), ``tls_mode`` (``STARTTLS`` default, ``DIRECT_TLS``,
+  or ``DISABLED``);
+- ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs), ``expected_stream`` (required, must
+  match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token`` (a token excludes user/password
+  authentication; a password requires a user);
+- ``[storage]``: ``state_dir`` (required absolute path of the OMEMO state directory);
+- ``[probe]``: ``listen_address`` (required IP literal, hostnames rejected to avoid a startup DNS dependency),
+  ``listen_port`` (required, 1..65535), ``max_request_bytes`` (default 8192), ``max_header_count`` (default 64),
+  ``read_timeout_seconds`` (default 5.0), ``max_pending_connections`` (default 64);
+- ``[publication]``: ``max_attempts`` (default 10) and ``timeout_seconds`` (default 5.0). The defaults are
+  provisional first-deployment values and must stay compatible with the stream duplicate-window guidance in
+  20-NATS-Producer.md;
+- ``[xml.inbound]``: ``max_stanza_bytes`` (default 262144), ``max_depth`` (32), ``max_attributes`` (128),
+  ``max_extensions`` (128);
+- ``[xml.outbound]``: ``max_request_bytes`` (default 524288), ``max_xml_bytes`` (262144), ``max_depth`` (32),
+  ``max_attributes`` (128), ``max_extensions`` (128).
+
+``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted section uses its
+documented defaults. ``config.example.toml`` at the repository root lists every key with placeholders or
+recommended values.
+
+Secret handling
+===============
+
+``xmpp.password``, ``nats.password``, and ``nats.token`` are ``SecretStr`` values: their repr is masked and parser
+errors never contain input values. Prefer ``${NAME}`` references over literal secrets in the file.
+
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
+``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
+``BridgeConfig``, ``ConfigurationError``, and ``load_config``.
+"""
+
+import ipaddress
+import logging
+import os
+import re
+import tomllib
+from collections.abc import Mapping
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+
+_ENV_FILE_VARIABLE = "XAB_CONFIG"
+
+# Subject-token charset from 20-NATS-Producer.md: a bridgeId occupies exactly one NATS subject token.
+_BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+# The expected stream name is an opaque identifier; the bridge deliberately reuses the same conservative charset.
+_STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+# Light RFC 7622 syntax check only; PRECIS normalization stays with the XMPP layer at connect time.
+_JID_PATTERN = re.compile(r"[^@/\s]+@[^@/\s]+(?:/[^@/\s]+)?")
+_REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_WHITESPACE_PATTERN = re.compile(r"\s")
+# RFC 7622 limits each JID part to 1023 bytes.
+_JID_PART_LIMIT = 1023
+
+# Budget ceilings: bytes stay far below any NATS payload limit that stream validation compares against at startup,
+# depth guards parser recursion, and count ceilings keep pathological configurations out while staying generous.
+_MAX_XML_BYTES = 65_536 * 1024
+_MAX_XML_DEPTH = 1024
+_MAX_XML_COUNT = 65_536
+_MAX_PROBE_REQUEST_BYTES = 1_048_576
+_MAX_PROBE_HEADER_COUNT = 512
+_MAX_PROBE_PENDING_CONNECTIONS = 65_535
+_MAX_PUBLICATION_ATTEMPTS = 100
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class ConfigurationError(Exception):
+  """Configuration cannot be parsed or validated; messages never contain secret or other input values."""
+
+
+class TlsMode(StrEnum):
+  """XMPP transport TLS selection. DISABLED is an explicit operator opt-out that startup warns about loudly."""
+
+  STARTTLS = "STARTTLS"
+  DIRECT_TLS = "DIRECT_TLS"
+  DISABLED = "DISABLED"
+
+
+class InitialPresenceMode(StrEnum):
+  """Who sends the first available presence after each fresh, non-resumed XMPP stream (30-NATS-RPC.md)."""
+
+  BRIDGE = "BRIDGE"
+  CLIENT = "CLIENT"
+
+
+class _FrozenModel(BaseModel):
+  """Base class of every configuration value object: instances never mutate after construction."""
+
+  model_config = ConfigDict(frozen=True)
+
+
+class XmppConfig(_FrozenModel):
+  """XMPP account authentication and transport security."""
+
+  jid: str
+  password: SecretStr = Field(min_length=1)
+  tls_mode: TlsMode = TlsMode.STARTTLS
+
+  @field_validator("jid")
+  @classmethod
+  def _validate_jid(cls, value: str) -> str:
+    match = _JID_PATTERN.fullmatch(value)
+    if match is None:
+      raise ValueError("jid must be localpart@domainpart or localpart@domainpart/resourcepart without whitespace")
+    localpart, _, remainder = value.partition("@")
+    domainpart, _, resourcepart = remainder.partition("/")
+    if any(len(part.encode()) > _JID_PART_LIMIT for part in (localpart, domainpart, resourcepart)):
+      raise ValueError(f"each JID part must be at most {_JID_PART_LIMIT} bytes")
+    return value
+
+
+class NatsConfig(_FrozenModel):
+  """NATS connection, credentials, and the expected event stream."""
+
+  servers: tuple[str, ...]
+  user: str | None = Field(default=None, min_length=1)
+  password: SecretStr | None = Field(default=None, min_length=1)
+  token: SecretStr | None = Field(default=None, min_length=1)
+  expected_stream: str
+
+  @field_validator("servers")
+  @classmethod
+  def _validate_servers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+    if not value:
+      raise ValueError("at least one NATS server URL is required")
+    for url in value:
+      if _WHITESPACE_PATTERN.search(url):
+        raise ValueError(f"NATS server URL must not contain whitespace: {_redact_url(url)}")
+      parts = urlsplit(url)
+      if parts.scheme not in ("nats", "tls") or not parts.hostname:
+        raise ValueError(f"NATS server URL must use nats:// or tls:// with a host: {_redact_url(url)}")
+      try:
+        # Accessing .port parses and range-checks it; urlsplit raises ValueError for an invalid port.
+        _ = parts.port
+      except ValueError:
+        raise ValueError(f"NATS server URL has an invalid port: {_redact_url(url)}") from None
+    return value
+
+  @field_validator("expected_stream")
+  @classmethod
+  def _validate_expected_stream(cls, value: str) -> str:
+    if _STREAM_NAME_PATTERN.fullmatch(value) is None:
+      raise ValueError("expected_stream must match [A-Za-z0-9_-]+")
+    return value
+
+  @model_validator(mode="after")
+  def _validate_credential_combination(self) -> NatsConfig:
+    if self.token is not None and (self.user is not None or self.password is not None):
+      raise ValueError("nats token authentication excludes user/password authentication")
+    if self.password is not None and self.user is None:
+      raise ValueError("nats password requires user")
+    return self
+
+
+class StorageConfig(_FrozenModel):
+  """Local persistent OMEMO state location."""
+
+  state_dir: str
+
+  @field_validator("state_dir")
+  @classmethod
+  def _validate_state_dir(cls, value: str) -> str:
+    if not value:
+      raise ValueError("state_dir must not be empty")
+    if "\0" in value:
+      raise ValueError("state_dir must not contain NUL bytes")
+    if not Path(value).is_absolute():
+      raise ValueError("state_dir must be an absolute path")
+    return value
+
+
+class ProbeConfig(_FrozenModel):
+  """Minimal HTTP probe listener address and bounded-request settings (40-Health-Probe.md)."""
+
+  listen_address: str
+  listen_port: int = Field(ge=1, le=65535)
+  max_request_bytes: int = Field(default=8192, ge=1, le=_MAX_PROBE_REQUEST_BYTES)
+  max_header_count: int = Field(default=64, ge=1, le=_MAX_PROBE_HEADER_COUNT)
+  read_timeout_seconds: float = Field(default=5.0, gt=0, le=3600)
+  max_pending_connections: int = Field(default=64, ge=1, le=_MAX_PROBE_PENDING_CONNECTIONS)
+
+  @field_validator("listen_address")
+  @classmethod
+  def _validate_listen_address(cls, value: str) -> str:
+    try:
+      ipaddress.ip_address(value)
+    except ValueError:
+      raise ValueError("listen_address must be an IP address literal (IPv4 or IPv6), not a hostname") from None
+    return value
+
+
+class PublicationRetryConfig(_FrozenModel):
+  """Bounded JetStream publish retry budget; every retry reuses the event's Nats-Msg-Id (20-NATS-Producer.md)."""
+
+  max_attempts: int = Field(default=10, ge=1, le=_MAX_PUBLICATION_ATTEMPTS)
+  timeout_seconds: float = Field(default=5.0, gt=0, le=600)
+
+
+class InboundXmlBudgets(_FrozenModel):
+  """Per-stanza inbound admission limits (20-NATS-Producer.md, Inbound XML Admission)."""
+
+  max_stanza_bytes: int = Field(default=262_144, ge=1, le=_MAX_XML_BYTES)
+  max_depth: int = Field(default=32, ge=1, le=_MAX_XML_DEPTH)
+  max_attributes: int = Field(default=128, ge=1, le=_MAX_XML_COUNT)
+  max_extensions: int = Field(default=128, ge=1, le=_MAX_XML_COUNT)
+
+
+class OutboundXmlBudgets(_FrozenModel):
+  """Per-request outbound XML limits (30-NATS-RPC.md, Shared Raw XML Validation and Security)."""
+
+  max_request_bytes: int = Field(default=524_288, ge=1, le=_MAX_XML_BYTES)
+  max_xml_bytes: int = Field(default=262_144, ge=1, le=_MAX_XML_BYTES)
+  max_depth: int = Field(default=32, ge=1, le=_MAX_XML_DEPTH)
+  max_attributes: int = Field(default=128, ge=1, le=_MAX_XML_COUNT)
+  max_extensions: int = Field(default=128, ge=1, le=_MAX_XML_COUNT)
+
+
+class XmlBudgets(_FrozenModel):
+  """Inbound and outbound XML budgets."""
+
+  inbound: InboundXmlBudgets = Field(default_factory=InboundXmlBudgets)
+  outbound: OutboundXmlBudgets = Field(default_factory=OutboundXmlBudgets)
+
+
+class BridgeConfig(_FrozenModel):
+  """Complete process configuration. Components receive the per-component sections, never this object."""
+
+  bridge_id: str
+  initial_presence_mode: InitialPresenceMode
+  xmpp: XmppConfig
+  nats: NatsConfig
+  storage: StorageConfig
+  probe: ProbeConfig
+  publication: PublicationRetryConfig = Field(default_factory=PublicationRetryConfig)
+  xml: XmlBudgets = Field(default_factory=XmlBudgets)
+
+  @field_validator("bridge_id")
+  @classmethod
+  def _validate_bridge_id(cls, value: str) -> str:
+    if _BRIDGE_ID_PATTERN.fullmatch(value) is None:
+      raise ValueError("bridge_id must match [A-Za-z0-9_-]+")
+    return value
+
+
+def _redact_url(url: str) -> str:
+  """Mask userinfo so an error can name the offending URL without leaking embedded credentials."""
+  return re.sub(r"(//)[^@/]*(@)", r"\1***\2", url)
+
+
+def _format_validation_errors(exc: ValidationError) -> str:
+  """Render validation failures as field paths plus reasons; deliberately omits offending input values."""
+  lines = [f"- {'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()]
+  return "configuration validation failed:\n" + "\n".join(lines)
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+  """Read the TOML file; every failure becomes a ConfigurationError that never echoes file content."""
+  try:
+    with path.open("rb") as handle:
+      return tomllib.load(handle)
+  except FileNotFoundError as exc:
+    raise ConfigurationError(f"configuration file not found: {path}") from exc
+  except tomllib.TOMLDecodeError as exc:
+    raise ConfigurationError(f"configuration file is not valid TOML: {path}: {exc}") from exc
+  except OSError as exc:
+    raise ConfigurationError(f"configuration file cannot be read: {path}: {exc.strerror}") from exc
+
+
+def _join_path(prefix: str, key: str) -> str:
+  """Build a dotted TOML key path for error messages; an empty prefix means a top-level key."""
+  return f"{prefix}.{key}" if prefix else key
+
+
+def _expand_string(text: str, env: Mapping[str, str], path: str) -> str:
+  """Expand ${NAME} references in one string value; the module docstring defines the exact rules."""
+  pieces: list[str] = []
+  index = 0
+  while index < len(text):
+    dollar = text.find("$", index)
+    if dollar == -1:
+      pieces.append(text[index:])
+      break
+    pieces.append(text[index:dollar])
+    if text.startswith("$${", dollar):
+      pieces.append("${")
+      index = dollar + 3
+    elif text.startswith("${", dollar):
+      end = text.find("}", dollar + 2)
+      if end == -1:
+        raise ConfigurationError(f"unterminated ${{NAME}} reference in configuration value at {path}")
+      name = text[dollar + 2 : end]
+      if _REFERENCE_NAME_PATTERN.fullmatch(name) is None:
+        raise ConfigurationError(f"invalid environment variable reference ${{{name}}} at {path}")
+      if name not in env:
+        raise ConfigurationError(f"environment variable {name} referenced at {path} is not set")
+      # The substituted value is appended as-is and never rescanned: expansion stays single-pass.
+      pieces.append(env[name])
+      index = end + 1
+    else:
+      pieces.append("$")
+      index = dollar + 1
+  return "".join(pieces)
+
+
+def _expand_value(node: Any, env: Mapping[str, str], path: str) -> Any:
+  """Recursively expand references in every string leaf, tracking the TOML key path for errors."""
+  if isinstance(node, str):
+    return _expand_string(node, env, path)
+  if isinstance(node, dict):
+    entries = cast("dict[Any, Any]", node)
+    return {str(key): _expand_value(item, env, _join_path(path, str(key))) for key, item in entries.items()}
+  if isinstance(node, list):
+    items = cast("list[Any]", node)
+    return [_expand_value(item, env, f"{path}[{index}]") for index, item in enumerate(items)]
+  return node
+
+
+def load_config(environ: Mapping[str, str] | None = None) -> BridgeConfig:
+  """Parse the process configuration and return the frozen value objects.
+
+  Reads ``XAB_CONFIG`` from ``os.environ`` (or the given mapping, which tests use for hermetic runs) pointing at
+  the TOML file, expands ``${NAME}`` references against the same mapping, and validates the result. Raises
+  ``ConfigurationError`` with actionable, value-free messages on any failure.
+  """
+  env = os.environ if environ is None else environ
+  file_path = env.get(_ENV_FILE_VARIABLE)
+  if not file_path:
+    raise ConfigurationError(f"{_ENV_FILE_VARIABLE} must be set to the path of the TOML configuration file")
+  raw = _load_toml(Path(file_path))
+  expanded = _expand_value(raw, env, "")
+  try:
+    config = BridgeConfig.model_validate(expanded)
+  except ValidationError as exc:
+    # from None keeps pydantic's original exception out of any traceback: its repr echoes input values, which
+    # would leak secrets when the ConfigurationError goes unhandled. The message below already carries every
+    # error's field path and reason, so chaining adds nothing for the operator.
+    raise ConfigurationError(_format_validation_errors(exc)) from None
+  if config.xmpp.tls_mode is TlsMode.DISABLED:
+    _LOGGER.warning(
+      "XMPP transport TLS is DISABLED by configuration: credentials and stanza plaintext cross the network "
+      "unencrypted. This mode is for isolated deployments only and is strongly discouraged (see docs/00-Intro.md)."
+    )
+  return config
