@@ -67,6 +67,11 @@ those callers MUST account for the effective deployment contract.
 - **Standard C2S client identity**: the bridge connects to any XMPP server as a standard Client-to-Server (C2S) client
   (`bot@example.com/resource`), not as a privileged external server component (XEP-0114). XEP-0114 requires server
   administrator configuration and restricts client-oriented capabilities such as OMEMO.
+- **Mandatory transport TLS with an explicit operator opt-out**: XMPP client-to-server transport is TLS-protected by
+  default (STARTTLS, or direct TLS per XEP-0368). An operator MAY explicitly disable transport TLS for an isolated
+  deployment that protects the path by other means, but this is strongly discouraged: account credentials and stanza
+  plaintext then cross the network unencrypted. The bridge emits a clear warning at startup whenever it runs with
+  transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are
