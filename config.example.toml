@@ -1,0 +1,79 @@
+# xmpp-api-bridge configuration template.
+#
+# Copy this file, rename it (for example config.toml), fill in the values, and start the bridge with
+# XAB_CONFIG=/path/to/config.toml. The process reads exactly this one file; XAB_CONFIG is required and there is
+# no fallback path.
+#
+# Every string value may reference an environment variable as ${NAME} (single-pass, non-recursive; $${NAME}
+# escapes a literal ${NAME}). A reference to an unset variable fails startup. Secrets should stay in the
+# environment through such references; never commit a filled-in copy of this file.
+
+# Opaque deployment identifier occupying exactly one NATS subject token; must match [A-Za-z0-9_-]+.
+# The placeholder is deliberately invalid so an unfilled copy fails loudly.
+bridge_id = "CHANGE.ME"
+
+# Who sends the first available presence after each fresh, non-resumed XMPP stream:
+#   BRIDGE - the bridge sends it after roster bootstrap, then opens the send gate;
+#   CLIENT - the downstream sends it via presence.send. There is no default; choose explicitly.
+initial_presence_mode = "CHANGE-ME"
+
+[xmpp]
+# Account JID; the resource part is optional (the server assigns one during resource binding).
+# The placeholder is deliberately invalid so an unfilled copy fails loudly.
+jid = "CHANGE-ME"
+# Recommended: keep the password in the environment instead of this file.
+password = "${XAB_XMPP_PASSWORD}"
+# STARTTLS (default), DIRECT_TLS (XEP-0368 direct TLS), or DISABLED.
+# DISABLED is for isolated deployments only and is strongly discouraged (see docs/00-Intro.md); the bridge
+# warns at startup whenever it runs that way.
+# tls_mode = "STARTTLS"
+
+[nats]
+# One or more NATS server URLs using nats:// or tls://.
+servers = ["nats://127.0.0.1:4222"]
+# Name of the JetStream stream that must already exist and capture xmpp.v1.event.<bridge_id>.> .
+# The placeholder is deliberately invalid so an unfilled copy fails loudly.
+expected_stream = "CHANGE.ME"
+# Optional credentials: either a token alone, or user plus password. Leave all three unset for anonymous access.
+# The [nats] section is passed to nats-py as-is: the bridge does not second-guess it, so verify the configured
+# combination against the nats-py documentation (server URL components and credential combinations).
+# user = "bridge"
+# password = "${XAB_NATS_PASSWORD}"
+# token = "${XAB_NATS_TOKEN}"
+
+[storage]
+# Absolute path of the OMEMO state directory owned exclusively by this bridge process.
+# The placeholder is deliberately relative so an unfilled copy fails loudly.
+state_dir = "CHANGE-ME"
+
+[probe]
+# The listener is unauthenticated; keep it on an interface your orchestrator can reach and nothing else can.
+# The placeholder is deliberately invalid so an unfilled copy fails loudly.
+listen_address = "CHANGE-ME"
+listen_port = 0
+# The bounds below have safe defaults; uncomment to override.
+# max_request_bytes = 8192
+# max_header_count = 64
+# read_timeout_seconds = 5.0
+# max_pending_connections = 64
+
+[publication]
+# Bounded JetStream publish retry budget; every retry reuses the event's Nats-Msg-Id.
+# max_attempts = 10
+# timeout_seconds = 5.0
+
+[xml.inbound]
+# Per-stanza inbound admission limits (bytes, nesting depth, attribute and extension counts).
+# max_stanza_bytes = 262144
+# max_depth = 32
+# max_attributes = 128
+# max_extensions = 128
+
+[xml.outbound]
+# Per-request limits for RPC XML submissions (aggregate request bytes, per-element bytes, depth, attributes,
+# extensions).
+# max_request_bytes = 524288
+# max_xml_bytes = 262144
+# max_depth = 32
+# max_attributes = 128
+# max_extensions = 128

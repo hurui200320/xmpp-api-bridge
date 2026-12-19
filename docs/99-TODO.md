@@ -147,3 +147,15 @@ deployment work. When implementation begins, create and document:
   reference deployment in [20-NATS-Producer.md](20-NATS-Producer.md), including ports, credentials, and the matching
   `tests/xmpp_server/README.md` documentation;
 - per-test event stream and consumer fixtures that follow the test-isolation rules in `AGENTS.md`.
+
+## Integration Coverage No-Data Escape Hatch
+
+The `Enforce integration coverage threshold` step in `.github/workflows/tests.yml` currently passes with a warning
+when coverage reports "No data to report." (coverage exit 1), because no integration-counted module exists yet; the
+interim behavior is described in AGENTS.md, "Coverage gates". This escape hatch is transitional only.
+
+As soon as the first integration test exercises integration-counted bridge code and produces coverage data, remove
+the exit-1 branch from that step so the gate fails unconditionally on missing data, and update the AGENTS.md
+paragraph. Until then, a broken integration suite can pass CI silently: a collection or import error, or tests
+failing before any counted module is imported, leaves coverage without data, and the escape hatch turns what must
+be a loud gate failure into a warning.
