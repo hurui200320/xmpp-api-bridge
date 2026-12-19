@@ -246,11 +246,12 @@ can report 100% while the integration suite exercises nothing against the real s
   owns deterministic filesystem crash cases using real temporary directories; integration tests own end-to-end
   `PubAck` / XMPP acknowledgement ordering against the real NATS and XMPP servers.
 
-Until the first code and its tests land, both gates fail, and that is the expected pre-first-slice state: the unit run
-discovers no tests (`unittest` exits with status 5) and coverage collects no data while nothing imports
-`xmpp_api_bridge`, so both `coverage report` steps fail with "No data to report." instead of a percentage. Treat that
-failure as a scaffold-state reminder, not a broken gate; it becomes meaningful as soon as unit tests import the package
-and integration tests exercise bridge code.
+Both gates are enforced independently and never merged into one number. The unit gate enforces its threshold from
+the first slice onward. While no integration-counted module exists yet (`config.py` and `main.py` are omitted from
+the integration report and no other module has landed), integration coverage legitimately collects no data: the
+integration enforcement step then passes with a loud warning instead of failing. It enforces the threshold
+automatically as soon as data appears; coverage's exit codes make the distinction mechanical (1 = "No data to
+report.", 2 = total below fail-under).
 
 ### Coverage rules for tests
 

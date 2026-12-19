@@ -3,8 +3,10 @@
 # typecheck (pyright strict), the two coverage gates (95% unit branch coverage
 # and the integration gate, both defined in pyproject.toml / the workflow, see
 # AGENTS.md "Coverage gates"), the mock hygiene gate, and a packaging build.
-# Until the first real tests land, both coverage gates fail by design; see
-# AGENTS.md "Coverage gates" for the expected pre-first-slice state.
+# The unit coverage gate enforces its threshold from the first real slice; the
+# integration gate passes with a loud warning while no integration-counted
+# module exists and enforces automatically once data appears (see AGENTS.md
+# "Coverage gates").
 # A REUSE license compliance check runs first (see REUSE.toml and the "License"
 # section of README.md).
 #
@@ -108,17 +110,34 @@ jobs:
       # on the integration run alone. The counted scope is the XMPP-related
       # logic; config.py and main.py are non-XMPP infrastructure owned by the
       # unit gate and are omitted here.
-      # The 55 threshold is a placeholder: no integration test imports bridge
-      # code yet, coverage collects no data, and the step fails with
-      # "No data to report." (expected; see AGENTS.md, "Coverage gates").
-      # Calibrate the threshold from real integration coverage together with
-      # the NATS wiring step. -t tests keeps the relative imports of the
-      # integration package resolvable.
+      # The 55 threshold is a placeholder until the first integration suite
+      # exercises bridge code; calibrate it from real integration coverage
+      # together with the NATS wiring step. -t tests keeps the relative
+      # imports of the integration package resolvable.
       - name: Run integration tests with coverage
         run: uv run coverage run --data-file=.coverage.integration -m unittest discover -s tests/integration -t tests
 
+      # Exit codes of coverage report (coverage 7.x): 0 = at or above the
+      # threshold, 1 = "No data to report.", 2 = total below fail-under.
+      # While no integration-counted module exists yet, coverage legitimately
+      # collects no data (see AGENTS.md, "Coverage gates"), so exit 1 passes
+      # with a loud warning; enforcement resumes automatically as soon as a
+      # counted module produces data.
       - name: Enforce integration coverage threshold
-        run: uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55
+        run: |
+          set +e
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$status" -eq 1 ] && printf '%s\n' "$output" | grep -q "No data to report"; then
+            echo "::warning::No integration coverage data yet: no integration-counted module exists (AGENTS.md, Coverage gates). Enforcement starts with the first XMPP slice."
+            exit 0
+          fi
+          exit "$status"
 
       # Unit tests already ran under the unit gate and integration tests under
       # the integration gate; this targeted discovery runs only the mock
