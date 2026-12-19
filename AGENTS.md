@@ -286,6 +286,7 @@ When touching `pyproject.toml`, also run `uv build` to catch packaging problems 
 - DO NOT touch main git worktree for making changes. ALWAYS use/reuse worktree and feature branch to implement changes.
   Prefer the worktree support from the harness, instead of creating worktree and change directory by yourself.
   - Read-only operations are always fine, no need to create worktree for read-only git operations.
+  - Always commit your changes to the feature branch. User cannot review your uncommitted changes from main worktree.
 - Before implementing any code, first check the reference documents and dependencies. If those have internal conflicts
   and/or don't agree with each other, stop and ask user to clearify, or suggest how to tweak the docs to match the
   dependencies/code/protocol. ONLY start implementing after all reference materials and user instructions matches.
