@@ -579,6 +579,17 @@ class SecretHandlingTest(ConfigTestCase):
         self.assertNotIn(marker, rendered)
     self.assertIn("**********", repr(config.xmpp))
 
+  def test_repr_redacts_userinfo_in_server_urls(self) -> None:
+    toml = _MINIMAL_TOML.replace(
+      'servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://bridge:sekret@127.0.0.1:4222"]'
+    )
+    config = load_config(self.write_config(toml))
+    # The stored value keeps the userinfo for nats-py; every repr renders the URL through _redact_url instead.
+    self.assertEqual(config.nats.servers, ("nats://bridge:sekret@127.0.0.1:4222",))
+    for rendered in (repr(config), str(config), repr(config.nats), repr(config.nats.servers)):
+      self.assertIn("nats://127.0.0.1:4222", rendered)
+      self.assertNotIn("bridge:sekret", rendered)
+
   def test_validation_failure_does_not_echo_secrets(self) -> None:
     toml = _FULL_TOML.replace('bridge_id = "bridge-1"', 'bridge_id = "bad id"')
     message = self.load_failure(self.write_config(toml))

@@ -60,7 +60,9 @@ Secret handling
 ===============
 
 ``xmpp.password``, ``nats.password``, and ``nats.token`` are ``SecretStr`` values: their repr is masked and parser
-errors never contain input values. Prefer ``${NAME}`` references over literal secrets in the file.
+errors never contain input values. Server URLs may carry credentials as ``user:password`` userinfo for nats-py;
+stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
+any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
 Public API: ``TlsMode``, ``InitialPresenceMode``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
 ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
@@ -161,6 +163,8 @@ class NatsConfig(_FrozenModel):
   bridge never replicates nats-py's connection semantics. The operator is responsible for a
   setting combination that nats-py honors; see the nats-py documentation for how it interprets
   server URLs and credential combinations.
+
+  Stored server URLs redact their own repr; see the module docstring's "Secret handling" section.
   """
 
   servers: tuple[str, ...]
@@ -194,7 +198,8 @@ class NatsConfig(_FrozenModel):
         _ = parts.port
       except ValueError:
         raise ValueError(f"NATS server URL has an invalid port: {_redact_url(url)}") from None
-    return value
+    # Wrap the validated URLs so every repr of the configuration stays credential-free (see _RedactedServerUrl).
+    return tuple(_RedactedServerUrl(url) for url in value)
 
   @field_validator("expected_stream")
   @classmethod
@@ -303,10 +308,11 @@ class BridgeConfig(_FrozenModel):
 
 
 def _redact_url(url: str) -> str:
-  """Render a server URL for error messages from its routing components only.
+  """Render a server URL for diagnostic output from its routing components only.
 
-  The URL is parsed into components and rebuilt from scheme, host, and port, so userinfo, path,
-  query, and fragment content never reach an error message whatever they contain. A routing
+  Used by NatsConfig validation errors and by the repr of the stored `_RedactedServerUrl` values. The URL is
+  parsed into components and rebuilt from scheme, host, and port, so userinfo, path,
+  query, and fragment content never reach a diagnostic message or a repr whatever they contain. A routing
   component that fails to parse (for example a non-numeric or out-of-range port) degrades to a
   placeholder instead of echoing its raw text, and a URL that cannot be parsed at all degrades to
   its scheme plus a placeholder.
@@ -331,6 +337,15 @@ def _redact_url(url: str) -> str:
     return f"{scheme}://{host_text}:<invalid>"
   port_text = "" if port is None else f":{port}"
   return f"{scheme}://{host_text}{port_text}"
+
+
+class _RedactedServerUrl(str):
+  """Stored server URL whose repr renders through _redact_url, keeping embedded credentials out of reprs."""
+
+  __slots__ = ()
+
+  def __repr__(self) -> str:
+    return _redact_url(str(self))
 
 
 def _format_validation_errors(exc: ValidationError) -> str:
