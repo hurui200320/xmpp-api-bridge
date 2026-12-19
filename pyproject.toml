@@ -1,0 +1,58 @@
+[project]
+name = "xmpp-api-bridge"
+version = "0.1.0"
+description = "HTTP API bridge for XMPP: send messages and poll updates through a plain HTTP interface"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "hurui200320" }]
+requires-python = ">=3.14"
+dependencies = [
+    "slixmpp>=1.18",
+    "fastapi>=0.168",
+    "pydantic>=2",
+    "uvicorn[standard]>=0.56",
+    "aiosqlite>=0.22",
+    "slixmpp-omemo>=2.2.0",
+    # multipart/form-data request parsing for the media endpoints (roadmap
+    # phase 4); unused by the JSON-only API until then.
+    "python-multipart>=0.0.34",
+    "httpx>=0.29.0",
+    "cryptography>=51.0.1",
+    "defusedxml>=0.7.1",
+    "pydantic-settings>=2.16.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/hurui200320/xmpp-api-bridge"
+
+[project.scripts]
+xmpp-api-bridge = "xmpp_api_bridge.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xmpp_api_bridge"]
+
+[dependency-groups]
+dev = [
+    "coverage>=7.18.0",
+    "openapi-spec-validator>=0.9.0",
+    "pyright[nodejs]>=1.1.414",
+    "pyyaml>=6.0.4",
+    "ruff>=0.17.7",
+]
+
+# Coverage configuration; the gate scope and rationale live in the "Coverage gates" section of AGENTS.md.
+[tool.coverage.run]
+source_pkgs = ["xmpp_api_bridge"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+# Two decimals so a failing total (e.g. 94.9%) never displays as "95%".
+precision = 2
+# The module entry point only executes outside the test harness.
+exclude_also = ["if __name__ == .__main__.:"]

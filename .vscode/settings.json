@@ -1,0 +1,6 @@
+{
+  // The built-in venv manager routes environment creation and package installs
+  // through uv when it is available, which is what this repo requires.
+  "python-envs.defaultEnvManager": "ms-python.python:venv",
+  "python-envs.defaultPackageManager": "ms-python.python:uv"
+}

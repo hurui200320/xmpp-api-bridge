@@ -1,0 +1,31 @@
+# Local test XMPP server (xmpp.test) for development and integration tests.
+# Start with ./up.sh, stop with ./down.sh; see README.md.
+#
+# Ports are bound to 127.0.0.1 only: the server is unreachable from the network.
+
+name: xmppbridge-test
+
+services:
+  prosody:
+    image: prosodyim/prosody:13.0
+    container_name: xmppbridge-test-prosody
+    ports:
+      # client connections (STARTTLS)
+      - "127.0.0.1:5222:5222"
+      # client connections (direct TLS)
+      - "127.0.0.1:5223:5223"
+      # HTTP services (debugging only; generated URLs never point here)
+      - "127.0.0.1:5280:5280"
+      # HTTPS services: file share upload/download (slot URLs), websocket
+      - "127.0.0.1:5281:5281"
+
+    volumes:
+      # Full standalone config; the image's env template is not used.
+      - ./prosody.cfg.lua:/etc/prosody/prosody.cfg.lua:ro
+      # Local CA + per-hostname certificates from generate-certs.sh
+      - ./certs:/etc/prosody/certs:ro
+      # Accounts, archives, uploaded files (ephemeral 3-day retention server-side)
+      - prosody-data:/var/lib/prosody
+
+volumes:
+  prosody-data:

@@ -1,0 +1,127 @@
+# Checks from AGENTS.md: OpenAPI schema validation, lint (ruff check + format),
+# typecheck (pyright strict), the two coverage gates (95% unit branch coverage
+# and the integration gate, both defined in pyproject.toml / the workflow, see
+# AGENTS.md "Coverage gates"), the mock hygiene gate, and a packaging build.
+# Until the first real tests land, both coverage gates fail by design; see
+# AGENTS.md "Coverage gates" for the expected pre-first-slice state.
+# A REUSE license compliance check runs first (see REUSE.toml and the "License"
+# section of README.md).
+#
+# Triggers are limited to master: pushes to feature branches run nothing, and
+# PRs opened against master carry the check instead.
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+# A force-push or PR update supersedes the previous run instead of queueing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The workflow never uses the GITHUB_TOKEN; grant read-only explicitly instead
+# of inheriting the repository default.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Integration tests start a Prosody docker stack; cap the job so a hung
+    # container cannot burn runner minutes.
+    timeout-minutes: 15
+    steps:
+      # Third-party actions are pinned by commit SHA instead of a tag so a
+      # moved tag cannot change what CI executes; the trailing comment records
+      # which release each SHA resolves to.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing uses git credentials (see the permissions note above).
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # Keep in sync with the uv version used locally.
+          version: "0.13.6"
+          enable-cache: true
+
+      # License coverage before anything else: uvx provides an isolated reuse
+      # install, so no project dependencies are needed and a violation fails
+      # the run before the slower checks start. The version is pinned so a new
+      # reuse release cannot silently change what CI enforces; keep in sync
+      # with the version used locally.
+      - name: Check license compliance
+        run: uvx reuse@6.2.0 lint
+
+      # uv reads .python-version (3.14) and provisions the interpreter itself;
+      # no actions/setup-python needed. --locked fails on a stale uv.lock
+      # instead of re-resolving it here.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # docs/openapi-schema.yaml is the design source of truth (see AGENTS.md),
+      # so reject an invalid contract before the code checks. The validator
+      # comes from the dev dependency group; uv.lock pins its exact version.
+      - name: Validate OpenAPI schema
+        run: uv run openapi-spec-validator docs/openapi-schema.yaml
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Typecheck
+        # pyrightconfig.json selects strict mode and resolves imports from .venv.
+        run: uv run pyright
+
+      # The unit coverage gate: source scope, branch mode and the 95% threshold
+      # live in [tool.coverage.run] / [tool.coverage.report] of pyproject.toml.
+      # Fails with "no tests ran" / "No data to report." until the first unit
+      # tests exist (expected; see AGENTS.md, "Coverage gates").
+      - name: Run unit tests with coverage
+        run: uv run coverage run -m unittest discover -s tests/unit
+
+      - name: Enforce coverage threshold
+        run: uv run coverage report
+
+      # The integration tests bring up the docker compose stack in
+      # tests/xmpp_server/ themselves (see tests/integration/xmpp_server.py)
+      # but skip silently when docker is unavailable (docker_compose_available
+      # there); these checks mirror its conditions so a runner image change
+      # fails loudly instead of quietly dropping integration coverage.
+      - name: Verify docker
+        run: |
+          docker info
+          docker compose version
+
+      # The integration coverage gate (AGENTS.md, "Coverage gates"): measured
+      # on the integration run alone. The counted scope is the XMPP-related
+      # logic; config.py, main.py and the database module (db/sqlite.py) are
+      # non-XMPP infrastructure owned by the unit gate and are omitted here.
+      # The 55 threshold is a placeholder: no integration test imports bridge
+      # code yet, coverage collects no data, and the step fails with
+      # "No data to report." (expected; see AGENTS.md, "Coverage gates").
+      # Calibrate the threshold from real integration coverage together with
+      # the HTTP wiring step. -t tests keeps the relative imports of the
+      # integration package resolvable.
+      - name: Run integration tests with coverage
+        run: uv run coverage run --data-file=.coverage.integration -m unittest discover -s tests/integration -t tests
+
+      - name: Enforce integration coverage threshold
+        run: uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py,*/db/sqlite.py' --fail-under=55
+
+      # Unit tests already ran under the unit gate and integration tests under
+      # the integration gate; this targeted discovery runs only the mock
+      # hygiene static gate, which lives outside both coverage-scoped suites
+      # (see AGENTS.md, "Mock hygiene").
+      - name: Run mock hygiene gate
+        run: uv run python -m unittest discover -s tests -p 'test_mock_hygiene.py'
+
+      - name: Build
+        run: uv build
