@@ -98,15 +98,18 @@ _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 # RFC 7622 limits each JID part to 1023 bytes.
 _JID_PART_LIMIT = 1023
 
-# Budget ceilings: bytes stay far below any NATS payload limit that stream validation compares against at startup,
-# depth guards parser recursion, and count ceilings keep pathological configurations out while staying generous.
+# Budget ceilings. Byte ceilings bound operator error only: a value at a ceiling can exceed a NATS or JetStream
+# payload limit, so startup stream validation (20-NATS-Producer.md) is the enforcement point for that compatibility.
+# Depth ceilings guard parser recursion; count ceilings keep pathological configurations out while staying generous.
 _MAX_XML_BYTES = 65_536 * 1024
 _MAX_XML_DEPTH = 1024
 _MAX_XML_COUNT = 65_536
 _MAX_PROBE_REQUEST_BYTES = 1_048_576
 _MAX_PROBE_HEADER_COUNT = 512
 _MAX_PROBE_PENDING_CONNECTIONS = 65_535
+_MAX_PROBE_READ_TIMEOUT_SECONDS = 3600.0
 _MAX_PUBLICATION_ATTEMPTS = 100
+_MAX_PUBLICATION_TIMEOUT_SECONDS = 600.0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -242,7 +245,7 @@ class ProbeConfig(_FrozenModel):
   listen_port: int = Field(ge=1, le=65535)
   max_request_bytes: int = Field(default=8192, ge=1, le=_MAX_PROBE_REQUEST_BYTES)
   max_header_count: int = Field(default=64, ge=1, le=_MAX_PROBE_HEADER_COUNT)
-  read_timeout_seconds: float = Field(default=5.0, gt=0, le=3600)
+  read_timeout_seconds: float = Field(default=5.0, gt=0, le=_MAX_PROBE_READ_TIMEOUT_SECONDS)
   max_pending_connections: int = Field(default=64, ge=1, le=_MAX_PROBE_PENDING_CONNECTIONS)
 
   @field_validator("listen_address")
@@ -259,7 +262,7 @@ class PublicationRetryConfig(_FrozenModel):
   """Bounded JetStream publish retry budget; every retry reuses the event's Nats-Msg-Id (20-NATS-Producer.md)."""
 
   max_attempts: int = Field(default=10, ge=1, le=_MAX_PUBLICATION_ATTEMPTS)
-  timeout_seconds: float = Field(default=5.0, gt=0, le=600)
+  timeout_seconds: float = Field(default=5.0, gt=0, le=_MAX_PUBLICATION_TIMEOUT_SECONDS)
 
 
 class InboundXmlBudgets(_FrozenModel):
