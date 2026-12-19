@@ -6,7 +6,7 @@ Environment-access policy
 This module is the only production module that reads environment variables (AGENTS.md, "Single homes"). It reads:
 
 - ``XAB_CONFIG``: the filesystem path of the TOML configuration file. The variable is required and has no fallback
-  path; an unset variable, a missing file, or an unreadable file fails startup.
+  path; an unset variable, a missing file, an unreadable file, or a file that is not valid UTF-8 fails startup.
 - every variable that the configuration file references as ``${NAME}`` (see "Variable references").
 
 No other module reads ``os.environ``; components receive frozen configuration sections through constructor
@@ -36,9 +36,9 @@ Configuration surface
   ``BRIDGE`` or ``CLIENT`` per 30-NATS-RPC.md);
 - ``[xmpp]``: ``jid`` (required), ``password`` (required), ``tls_mode`` (``STARTTLS`` default, ``DIRECT_TLS``,
   or ``DISABLED``);
-- ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs), ``expected_stream`` (required, must
-  match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token`` (a token excludes user/password
-  authentication; a password requires a user);
+- ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
+  ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
+  (a token excludes user/password authentication; a password requires a user);
 - ``[storage]``: ``state_dir`` (required absolute path of the OMEMO state directory);
 - ``[probe]``: ``listen_address`` (required IP literal, hostnames rejected to avoid a startup DNS dependency),
   ``listen_port`` (required, 1..65535), ``max_request_bytes`` (default 8192), ``max_header_count`` (default 64),
@@ -52,8 +52,8 @@ Configuration surface
   ``max_attributes`` (128), ``max_extensions`` (128).
 
 ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted section uses its
-documented defaults. ``config.example.toml`` at the repository root lists every key with placeholders or
-recommended values.
+documented defaults, and unknown keys at any level fail validation (there are no ignored keys).
+``config.example.toml`` at the repository root lists every key with placeholders or recommended values.
 
 Secret handling
 ===============
@@ -125,9 +125,9 @@ class InitialPresenceMode(StrEnum):
 
 
 class _FrozenModel(BaseModel):
-  """Base class of every configuration value object: instances never mutate after construction."""
+  """Base class of every configuration value object: instances never mutate and unknown keys never pass."""
 
-  model_config = ConfigDict(frozen=True)
+  model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 class XmppConfig(_FrozenModel):
@@ -170,6 +170,10 @@ class NatsConfig(_FrozenModel):
       parts = urlsplit(url)
       if parts.scheme not in ("nats", "tls") or not parts.hostname:
         raise ValueError(f"NATS server URL must use nats:// or tls:// with a host: {_redact_url(url)}")
+      if parts.query or parts.fragment:
+        # nats-py gives query and fragment components no meaning; this error deliberately omits the URL because
+        # the rejected component may carry a secret that _redact_url would otherwise have to mask.
+        raise ValueError("NATS server URL must not contain a query or fragment")
       try:
         # Accessing .port parses and range-checks it; urlsplit raises ValueError for an invalid port.
         _ = parts.port
@@ -284,13 +288,19 @@ class BridgeConfig(_FrozenModel):
 
 
 def _redact_url(url: str) -> str:
-  """Mask userinfo so an error can name the offending URL without leaking embedded credentials."""
-  return re.sub(r"(//)[^@/]*(@)", r"\1***\2", url)
+  """Mask userinfo and query or fragment content so an error can name the offending URL without leaking credentials."""
+  masked_userinfo = re.sub(r"(//)[^@/]*(@)", r"\1***\2", url)
+  return re.sub(r"([?#]).*$", r"\1***", masked_userinfo, count=1)
 
 
 def _format_validation_errors(exc: ValidationError) -> str:
   """Render validation failures as field paths plus reasons; deliberately omits offending input values."""
-  lines = [f"- {'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()]
+  lines: list[str] = []
+  for error in exc.errors():
+    # Model-level errors (for example the NATS credential combination) carry an empty loc and name their section
+    # inside the reason text, so they render without a path instead of a broken "- : reason" line.
+    loc = ".".join(str(part) for part in error["loc"])
+    lines.append(f"- {loc}: {error['msg']}" if loc else f"- {error['msg']}")
   return "configuration validation failed:\n" + "\n".join(lines)
 
 
@@ -303,6 +313,10 @@ def _load_toml(path: Path) -> dict[str, Any]:
     raise ConfigurationError(f"configuration file not found: {path}") from exc
   except tomllib.TOMLDecodeError as exc:
     raise ConfigurationError(f"configuration file is not valid TOML: {path}: {exc}") from exc
+  except UnicodeDecodeError as exc:
+    # tomllib decodes the file itself, so a non-UTF-8 file (for example saved as UTF-16) would otherwise escape as
+    # a raw UnicodeDecodeError; the codec message names only a byte offset, never file content.
+    raise ConfigurationError(f"configuration file is not valid UTF-8: {path}: {exc}") from exc
   except OSError as exc:
     raise ConfigurationError(f"configuration file cannot be read: {path}: {exc.strerror}") from exc
 

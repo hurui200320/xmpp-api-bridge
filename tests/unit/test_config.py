@@ -197,6 +197,12 @@ class XabConfigHandlingTest(ConfigTestCase):
     self.assertIn("not valid TOML", message)
     self.assertNotIn("unclosed", message)
 
+  def test_non_utf8_file_fails(self) -> None:
+    path = Path(self._temporary.name) / "config.toml"
+    path.write_bytes(b'bridge_id = "\xff\xfe"\n')
+    message = self.load_failure({"XAB_CONFIG": str(path), **_FULL_ENV})
+    self.assertIn("not valid UTF-8", message)
+
 
 class MalformedValuesTest(ConfigTestCase):
   def assert_rejected(self, old: str, new: str, needle: str) -> None:
@@ -256,6 +262,24 @@ class MalformedValuesTest(ConfigTestCase):
     self.assertIn("***", message)
     self.assertNotIn("u:p", message)
 
+  def test_server_url_with_query_or_fragment(self) -> None:
+    for url in ("nats://host?token=sekret", "nats://host#fragment"):
+      with self.subTest(url=url):
+        self.assert_rejected('servers = ["nats://127.0.0.1:4222"]', f'servers = ["{url}"]', "query or fragment")
+
+  def test_server_url_query_rejection_does_not_echo_url(self) -> None:
+    toml = _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://host?password=sekret"]')
+    message = self.load_failure(self.write_config(toml))
+    self.assertIn("must not contain a query or fragment", message)
+    self.assertNotIn("sekret", message)
+    self.assertNotIn("nats://host", message)
+
+  def test_server_url_error_masks_query_content(self) -> None:
+    toml = _MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["nats://my host?password=sekret"]')
+    message = self.load_failure(self.write_config(toml))
+    self.assertIn("must not contain whitespace", message)
+    self.assertNotIn("sekret", message)
+
   def test_nats_password_without_user(self) -> None:
     message = self.load_failure(
       self.write_config(
@@ -305,6 +329,26 @@ class MalformedValuesTest(ConfigTestCase):
       'jid = "bot@example.com"\ntls_mode = "PLAINTEXT"',
       "tls_mode",
     )
+
+  def test_unknown_top_level_key_fails(self) -> None:
+    self.assert_rejected('bridge_id = "bridge-1"', 'bridge_id = "bridge-1"\nunknown_top = 1', "unknown_top")
+
+  def test_unknown_section_key_fails(self) -> None:
+    self.assert_rejected(
+      "listen_port = 8080",
+      "listen_port = 8080\nunknown_probe_key = 1",
+      "probe.unknown_probe_key",
+    )
+
+  def test_missing_required_key_names_field_path(self) -> None:
+    for old, new, needle in (
+      ('initial_presence_mode = "BRIDGE"\n', "", "initial_presence_mode"),
+      ('[storage]\nstate_dir = "/var/lib/xmpp-api-bridge/state"\n\n[probe]', "[probe]", "storage"),
+    ):
+      with self.subTest(needle=needle):
+        message = self.load_failure(self.write_config(_MINIMAL_TOML.replace(old, new)))
+        self.assertIn(needle, message)
+        self.assertIn("required", message)
 
 
 class NumericBoundsTest(ConfigTestCase):
