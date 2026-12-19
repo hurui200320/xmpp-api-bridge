@@ -1,0 +1,522 @@
+"""Unit tests for the configuration boundary (src/xmpp_api_bridge/config.py).
+
+Every test is hermetic: the loader receives an explicit environment mapping, and TOML files are written into the
+test's own temporary directory, so neither the real environment nor a shared filesystem path can influence a
+result. The ``os.environ`` default path is exercised once through ``mock.patch.dict`` (an allowed seam per
+AGENTS.md, "Mock hygiene"). Assertions on failure messages double as leak checks: secret values must never
+appear in parser output.
+"""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from pydantic import SecretStr, ValidationError
+
+from xmpp_api_bridge.config import (
+  BridgeConfig,
+  ConfigurationError,
+  InitialPresenceMode,
+  StorageConfig,
+  TlsMode,
+  load_config,
+)
+
+_MINIMAL_TOML = """\
+bridge_id = "bridge-1"
+initial_presence_mode = "BRIDGE"
+
+[xmpp]
+jid = "bot@example.com"
+password = "${XAB_TEST_PASSWORD}"
+
+[nats]
+servers = ["nats://127.0.0.1:4222"]
+expected_stream = "XMPP_EVENTS"
+
+[storage]
+state_dir = "/var/lib/xmpp-api-bridge/state"
+
+[probe]
+listen_address = "127.0.0.1"
+listen_port = 8080
+"""
+
+_FULL_TOML = """\
+bridge_id = "bridge-1"
+initial_presence_mode = "CLIENT"
+
+[xmpp]
+jid = "bot@example.com/bridge"
+password = "${XAB_TEST_PASSWORD}"
+tls_mode = "DIRECT_TLS"
+
+[nats]
+servers = ["nats://127.0.0.1:4222", "${XAB_TEST_SERVER}"]
+user = "bridge"
+password = "${XAB_TEST_NATS_PASSWORD}"
+expected_stream = "XMPP_EVENTS"
+
+[storage]
+state_dir = "/var/lib/xmpp-api-bridge/state"
+
+[probe]
+listen_address = "127.0.0.1"
+listen_port = "${XAB_TEST_PORT}"
+max_request_bytes = 4096
+max_header_count = 32
+read_timeout_seconds = 2.5
+max_pending_connections = 16
+
+[publication]
+max_attempts = 3
+timeout_seconds = 1.5
+
+[xml.inbound]
+max_stanza_bytes = 1024
+max_depth = 8
+max_attributes = 16
+max_extensions = 16
+
+[xml.outbound]
+max_request_bytes = 2048
+max_xml_bytes = 1024
+max_depth = 8
+max_attributes = 16
+max_extensions = 16
+"""
+
+_FULL_ENV = {
+  "XAB_TEST_PASSWORD": "xmpp-secret",
+  "XAB_TEST_SERVER": "tls://nats2.example.test:4222",
+  "XAB_TEST_NATS_PASSWORD": "nats-secret",
+  "XAB_TEST_PORT": "8080",
+}
+
+_SECRET_MARKERS = ("xmpp-secret", "nats-secret")
+# Parser messages must not echo any substituted environment value; repr only masks the secret-bearing fields.
+_ENV_VALUE_MARKERS = (*_SECRET_MARKERS, "tls://nats2.example.test:4222")
+
+
+class ConfigTestCase(unittest.TestCase):
+  """Shared fixture: one temporary directory per test plus TOML/environment helpers."""
+
+  def setUp(self) -> None:
+    self._temporary = tempfile.TemporaryDirectory()
+    self.addCleanup(self._temporary.cleanup)
+
+  def write_config(self, text: str) -> dict[str, str]:
+    """Write a configuration file into this test's temporary directory and return a matching environment."""
+    path = Path(self._temporary.name) / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    return {"XAB_CONFIG": str(path), **_FULL_ENV}
+
+  def load_failure(self, environ: dict[str, str]) -> str:
+    """Load a configuration that must fail and return the ConfigurationError message."""
+    with self.assertRaises(ConfigurationError) as caught:
+      load_config(environ)
+    return str(caught.exception)
+
+
+class ValidConfigTest(ConfigTestCase):
+  def test_full_config_parses_every_section(self) -> None:
+    config = load_config(self.write_config(_FULL_TOML))
+    self.assertIsInstance(config, BridgeConfig)
+    self.assertEqual(config.bridge_id, "bridge-1")
+    self.assertIs(config.initial_presence_mode, InitialPresenceMode.CLIENT)
+    self.assertEqual(config.xmpp.jid, "bot@example.com/bridge")
+    self.assertIsInstance(config.xmpp.password, SecretStr)
+    self.assertEqual(config.xmpp.password.get_secret_value(), "xmpp-secret")
+    self.assertIs(config.xmpp.tls_mode, TlsMode.DIRECT_TLS)
+    self.assertEqual(config.nats.servers, ("nats://127.0.0.1:4222", "tls://nats2.example.test:4222"))
+    self.assertEqual(config.nats.user, "bridge")
+    nats_password = config.nats.password
+    assert nats_password is not None  # narrows the optional field for the secret-value assertion below
+    self.assertEqual(nats_password.get_secret_value(), "nats-secret")
+    self.assertEqual(config.nats.expected_stream, "XMPP_EVENTS")
+    self.assertEqual(config.storage.state_dir, "/var/lib/xmpp-api-bridge/state")
+    self.assertEqual(config.probe.listen_address, "127.0.0.1")
+    self.assertEqual(config.probe.listen_port, 8080)
+    self.assertEqual(config.probe.max_request_bytes, 4096)
+    self.assertEqual(config.probe.max_header_count, 32)
+    self.assertEqual(config.probe.read_timeout_seconds, 2.5)
+    self.assertEqual(config.probe.max_pending_connections, 16)
+    self.assertEqual(config.publication.max_attempts, 3)
+    self.assertEqual(config.publication.timeout_seconds, 1.5)
+    self.assertEqual(config.xml.inbound.max_stanza_bytes, 1024)
+    self.assertEqual(config.xml.inbound.max_depth, 8)
+    self.assertEqual(config.xml.outbound.max_request_bytes, 2048)
+    self.assertEqual(config.xml.outbound.max_xml_bytes, 1024)
+
+  def test_minimal_config_applies_documented_defaults(self) -> None:
+    config = load_config(self.write_config(_MINIMAL_TOML))
+    self.assertIs(config.initial_presence_mode, InitialPresenceMode.BRIDGE)
+    self.assertIs(config.xmpp.tls_mode, TlsMode.STARTTLS)
+    self.assertEqual(config.probe.max_request_bytes, 8192)
+    self.assertEqual(config.probe.max_header_count, 64)
+    self.assertEqual(config.probe.read_timeout_seconds, 5.0)
+    self.assertEqual(config.probe.max_pending_connections, 64)
+    self.assertEqual(config.publication.max_attempts, 10)
+    self.assertEqual(config.publication.timeout_seconds, 5.0)
+    self.assertEqual(config.xml.inbound.max_stanza_bytes, 262_144)
+    self.assertEqual(config.xml.inbound.max_depth, 32)
+    self.assertEqual(config.xml.inbound.max_attributes, 128)
+    self.assertEqual(config.xml.inbound.max_extensions, 128)
+    self.assertEqual(config.xml.outbound.max_request_bytes, 524_288)
+    self.assertEqual(config.xml.outbound.max_xml_bytes, 262_144)
+
+
+class XabConfigHandlingTest(ConfigTestCase):
+  def test_unset_variable_fails(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    del environ["XAB_CONFIG"]
+    self.assertIn("XAB_CONFIG", self.load_failure(environ))
+
+  def test_empty_variable_fails(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    environ["XAB_CONFIG"] = ""
+    self.assertIn("XAB_CONFIG", self.load_failure(environ))
+
+  def test_missing_file_fails(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    absent = str(Path(self._temporary.name) / "absent.toml")
+    environ["XAB_CONFIG"] = absent
+    message = self.load_failure(environ)
+    self.assertIn("not found", message)
+    self.assertIn(absent, message)
+
+  def test_directory_path_fails(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    environ["XAB_CONFIG"] = self._temporary.name
+    self.assertIn("Is a directory", self.load_failure(environ))
+
+  def test_invalid_toml_fails_without_echoing_content(self) -> None:
+    message = self.load_failure(self.write_config('bridge_id = "unclosed'))
+    self.assertIn("not valid TOML", message)
+    self.assertNotIn("unclosed", message)
+
+
+class MalformedValuesTest(ConfigTestCase):
+  def assert_rejected(self, old: str, new: str, needle: str) -> None:
+    message = self.load_failure(self.write_config(_MINIMAL_TOML.replace(old, new)))
+    self.assertIn(needle, message)
+
+  def test_jid_without_domain(self) -> None:
+    self.assert_rejected('jid = "bot@example.com"', 'jid = "no-at-sign"', "jid must be")
+
+  def test_jid_part_over_1023_bytes(self) -> None:
+    oversized = "a" * 1024
+    self.assert_rejected('jid = "bot@example.com"', f'jid = "{oversized}@example.com"', "1023 bytes")
+
+  def test_expected_stream_charset(self) -> None:
+    self.assert_rejected(
+      'expected_stream = "XMPP_EVENTS"',
+      'expected_stream = "E.V"',
+      "expected_stream must match",
+    )
+
+  def test_empty_server_list(self) -> None:
+    self.assert_rejected('servers = ["nats://127.0.0.1:4222"]', "servers = []", "at least one")
+
+  def test_server_url_with_whitespace(self) -> None:
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["nats://my host"]',
+      "must not contain whitespace",
+    )
+
+  def test_server_url_with_unknown_scheme(self) -> None:
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["http://host:4222"]',
+      "must use nats:// or tls://",
+    )
+
+  def test_server_url_without_host(self) -> None:
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["nats://"]',
+      "must use nats:// or tls://",
+    )
+
+  def test_server_url_with_invalid_port(self) -> None:
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["nats://host:99999"]',
+      "invalid port",
+    )
+
+  def test_server_url_error_redacts_embedded_credentials(self) -> None:
+    message = self.load_failure(
+      self.write_config(_MINIMAL_TOML.replace('servers = ["nats://127.0.0.1:4222"]', 'servers = ["http://u:p@host"]'))
+    )
+    self.assertIn("must use nats:// or tls://", message)
+    self.assertIn("***", message)
+    self.assertNotIn("u:p", message)
+
+  def test_nats_password_without_user(self) -> None:
+    message = self.load_failure(
+      self.write_config(
+        _MINIMAL_TOML.replace(
+          'expected_stream = "XMPP_EVENTS"',
+          'expected_stream = "XMPP_EVENTS"\npassword = "${XAB_TEST_NATS_PASSWORD}"',
+        )
+      )
+    )
+    self.assertIn("password requires user", message)
+
+  def test_nats_token_with_user(self) -> None:
+    message = self.load_failure(
+      self.write_config(_MINIMAL_TOML.replace("[storage]", 'user = "bridge"\ntoken = "t"\n[storage]'))
+    )
+    self.assertIn("excludes", message)
+
+  def test_empty_password_reference(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    environ["XAB_TEST_PASSWORD"] = ""
+    message = self.load_failure(environ)
+    self.assertIn("xmpp.password", message)
+
+  def test_state_dir_must_be_absolute(self) -> None:
+    self.assert_rejected(
+      'state_dir = "/var/lib/xmpp-api-bridge/state"',
+      'state_dir = "relative/state"',
+      "absolute",
+    )
+
+  def test_state_dir_must_not_be_empty(self) -> None:
+    self.assert_rejected('state_dir = "/var/lib/xmpp-api-bridge/state"', 'state_dir = ""', "must not be empty")
+
+  def test_listen_address_rejects_hostnames(self) -> None:
+    self.assert_rejected('listen_address = "127.0.0.1"', 'listen_address = "localhost"', "IP address literal")
+
+  def test_invalid_initial_presence_mode(self) -> None:
+    self.assert_rejected(
+      'initial_presence_mode = "BRIDGE"',
+      'initial_presence_mode = "SOMETIMES"',
+      "initial_presence_mode",
+    )
+
+  def test_tls_mode_rejects_unknown_value(self) -> None:
+    self.assert_rejected(
+      'jid = "bot@example.com"',
+      'jid = "bot@example.com"\ntls_mode = "PLAINTEXT"',
+      "tls_mode",
+    )
+
+
+class NumericBoundsTest(ConfigTestCase):
+  def assert_rejected(self, insertion: str, needle: str) -> None:
+    message = self.load_failure(self.write_config(_MINIMAL_TOML.replace("listen_port = 8080", insertion)))
+    self.assertIn(needle, message)
+
+  def test_listen_port_bounds(self) -> None:
+    for value, valid in (("1", True), ("65535", True), ("0", False), ("65536", False), ("-1", False)):
+      with self.subTest(value=value):
+        toml = _MINIMAL_TOML.replace("listen_port = 8080", f"listen_port = {value}")
+        if valid:
+          self.assertEqual(load_config(self.write_config(toml)).probe.listen_port, int(value))
+        else:
+          self.assertIn("listen_port", self.load_failure(self.write_config(toml)))
+
+  def test_publication_bounds(self) -> None:
+    for insertion, needle in (
+      ("\n[publication]\nmax_attempts = 0", "max_attempts"),
+      ("\n[publication]\nmax_attempts = 101", "max_attempts"),
+      ("\n[publication]\ntimeout_seconds = 0", "timeout_seconds"),
+      ("\n[publication]\ntimeout_seconds = 601", "timeout_seconds"),
+    ):
+      with self.subTest(insertion=insertion):
+        self.assert_rejected(insertion, needle)
+
+  def test_publication_upper_bound_is_accepted(self) -> None:
+    toml = _MINIMAL_TOML.replace("listen_port = 8080", "listen_port = 8080\n\n[publication]\nmax_attempts = 100")
+    self.assertEqual(load_config(self.write_config(toml)).publication.max_attempts, 100)
+
+  def test_probe_bounds(self) -> None:
+    for insertion, needle in (
+      ("\nmax_request_bytes = 0", "max_request_bytes"),
+      ("\nmax_header_count = 0", "max_header_count"),
+      ("\nread_timeout_seconds = 0", "read_timeout_seconds"),
+      ("\nread_timeout_seconds = 3601", "read_timeout_seconds"),
+      ("\nmax_pending_connections = 0", "max_pending_connections"),
+    ):
+      with self.subTest(insertion=insertion):
+        self.assert_rejected(insertion, needle)
+
+  def test_xml_budget_bounds(self) -> None:
+    for insertion, needle in (
+      ("\n[xml.inbound]\nmax_stanza_bytes = 0", "max_stanza_bytes"),
+      ("\n[xml.inbound]\nmax_depth = 0", "max_depth"),
+      ("\n[xml.inbound]\nmax_attributes = 0", "max_attributes"),
+      ("\n[xml.inbound]\nmax_extensions = 0", "max_extensions"),
+      ("\n[xml.outbound]\nmax_xml_bytes = 0", "max_xml_bytes"),
+      ("\n[xml.outbound]\nmax_request_bytes = 67108865", "max_request_bytes"),
+    ):
+      with self.subTest(insertion=insertion):
+        self.assert_rejected(insertion, needle)
+
+
+class BridgeIdTest(ConfigTestCase):
+  def test_valid_bridge_ids(self) -> None:
+    for bridge_id in ("a", "A-b_9", "bridge_1-X"):
+      with self.subTest(bridge_id=bridge_id):
+        toml = _MINIMAL_TOML.replace('bridge_id = "bridge-1"', f'bridge_id = "{bridge_id}"')
+        self.assertEqual(load_config(self.write_config(toml)).bridge_id, bridge_id)
+
+  def test_invalid_bridge_ids(self) -> None:
+    for bridge_id in ("", "has space", "dot.name", "größer", "subj>ect", "slash/ed"):
+      with self.subTest(bridge_id=bridge_id):
+        toml = _MINIMAL_TOML.replace('bridge_id = "bridge-1"', f'bridge_id = "{bridge_id}"')
+        self.assertIn("bridge_id must match", self.load_failure(self.write_config(toml)))
+
+
+class InterpolationTest(ConfigTestCase):
+  def test_reference_in_array_element_is_expanded(self) -> None:
+    config = load_config(self.write_config(_FULL_TOML))
+    self.assertEqual(config.nats.servers[1], "tls://nats2.example.test:4222")
+
+  def test_numeric_field_coerces_from_expanded_string(self) -> None:
+    config = load_config(self.write_config(_FULL_TOML))
+    self.assertEqual(config.probe.listen_port, 8080)
+    self.assertIsInstance(config.probe.listen_port, int)
+
+  def test_unset_reference_names_variable_and_key_path(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    del environ["XAB_TEST_PASSWORD"]
+    message = self.load_failure(environ)
+    self.assertIn("XAB_TEST_PASSWORD", message)
+    self.assertIn("xmpp.password", message)
+
+  def test_unset_reference_does_not_echo_other_values(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    del environ["XAB_TEST_PASSWORD"]
+    message = self.load_failure(environ)
+    for marker in _ENV_VALUE_MARKERS:
+      self.assertNotIn(marker, message)
+
+  def test_double_dollar_escape_yields_literal(self) -> None:
+    toml = _MINIMAL_TOML.replace("bot@example.com", "$${LIT}@example.com")
+    self.assertEqual(load_config(self.write_config(toml)).xmpp.jid, "${LIT}@example.com")
+
+  def test_lone_dollar_is_literal(self) -> None:
+    toml = _MINIMAL_TOML.replace("bot@example.com", "u$ser@example.com")
+    self.assertEqual(load_config(self.write_config(toml)).xmpp.jid, "u$ser@example.com")
+
+  def test_expansion_is_non_recursive(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML.replace("bot@example.com", "${XAB_TEST_JID}"))
+    environ["XAB_TEST_JID"] = "${XAB_TEST_OTHER}@example.com"
+    environ["XAB_TEST_OTHER"] = "bot"
+    self.assertEqual(load_config(environ).xmpp.jid, "${XAB_TEST_OTHER}@example.com")
+
+  def test_unterminated_reference_fails(self) -> None:
+    message = self.load_failure(self.write_config(_MINIMAL_TOML.replace("bot@example.com", "bot@example${OOPS")))
+    self.assertIn("unterminated", message)
+    self.assertIn("xmpp.jid", message)
+
+  def test_invalid_reference_name_fails(self) -> None:
+    message = self.load_failure(self.write_config(_MINIMAL_TOML.replace("bot@example.com", "${2BAD}@example.com")))
+    self.assertIn("invalid environment variable reference", message)
+
+
+class ImmutabilityTest(ConfigTestCase):
+  def setUp(self) -> None:
+    super().setUp()
+    self.config = load_config(self.write_config(_MINIMAL_TOML))
+
+  def test_top_level_assignment_is_rejected(self) -> None:
+    with self.assertRaises(ValidationError):
+      self.config.bridge_id = "other"
+
+  def test_section_assignment_is_rejected(self) -> None:
+    with self.assertRaises(ValidationError):
+      self.config.xmpp.tls_mode = TlsMode.DISABLED
+
+  def test_sequence_fields_are_tuples(self) -> None:
+    self.assertIsInstance(self.config.nats.servers, tuple)
+
+
+class RepeatedCallsTest(ConfigTestCase):
+  def test_repeated_calls_are_equal_but_independent(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    first = load_config(environ)
+    second = load_config(environ)
+    self.assertEqual(first, second)
+    self.assertIsNot(first, second)
+    self.assertIsNot(first.xmpp, second.xmpp)
+    self.assertIsNot(first.nats, second.nats)
+
+  def test_changed_environment_changes_result(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    self.assertEqual(load_config(environ).xmpp.password.get_secret_value(), "xmpp-secret")
+    changed = load_config({**environ, "XAB_TEST_PASSWORD": "other-secret"})
+    self.assertEqual(changed.xmpp.password.get_secret_value(), "other-secret")
+
+
+class SecretHandlingTest(ConfigTestCase):
+  def test_repr_and_str_mask_secrets(self) -> None:
+    config = load_config(self.write_config(_FULL_TOML))
+    for rendered in (repr(config), str(config), repr(config.xmpp), repr(config.nats)):
+      for marker in _SECRET_MARKERS:
+        self.assertNotIn(marker, rendered)
+    self.assertIn("**********", repr(config.xmpp))
+
+  def test_validation_failure_does_not_echo_secrets(self) -> None:
+    toml = _FULL_TOML.replace('bridge_id = "bridge-1"', 'bridge_id = "bad id"')
+    message = self.load_failure(self.write_config(toml))
+    for marker in _SECRET_MARKERS:
+      self.assertNotIn(marker, message)
+
+  def test_validation_error_chain_is_suppressed(self) -> None:
+    toml = _FULL_TOML.replace('bridge_id = "bridge-1"', 'bridge_id = "bad id"')
+    with self.assertRaises(ConfigurationError) as caught:
+      load_config(self.write_config(toml))
+    # The pydantic exception repr echoes input values, so the chain must stay hidden from tracebacks.
+    self.assertIsNone(caught.exception.__cause__)
+    self.assertTrue(caught.exception.__suppress_context__)
+
+
+class TlsPolicyTest(ConfigTestCase):
+  def test_disabled_mode_warns(self) -> None:
+    toml = _MINIMAL_TOML.replace('jid = "bot@example.com"', 'jid = "bot@example.com"\ntls_mode = "DISABLED"')
+    with self.assertLogs("xmpp_api_bridge.config", level="WARNING") as logs:
+      config = load_config(self.write_config(toml))
+    self.assertIs(config.xmpp.tls_mode, TlsMode.DISABLED)
+    self.assertIn("DISABLED", logs.output[0])
+
+  def test_default_starttls_does_not_warn(self) -> None:
+    with self.assertNoLogs("xmpp_api_bridge.config", level="WARNING"):
+      config = load_config(self.write_config(_MINIMAL_TOML))
+    self.assertIs(config.xmpp.tls_mode, TlsMode.STARTTLS)
+
+  def test_direct_tls_does_not_warn(self) -> None:
+    toml = _MINIMAL_TOML.replace('jid = "bot@example.com"', 'jid = "bot@example.com"\ntls_mode = "DIRECT_TLS"')
+    with self.assertNoLogs("xmpp_api_bridge.config", level="WARNING"):
+      config = load_config(self.write_config(toml))
+    self.assertIs(config.xmpp.tls_mode, TlsMode.DIRECT_TLS)
+
+
+class OsEnvironDefaultTest(ConfigTestCase):
+  def test_load_config_reads_os_environ_by_default(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    with mock.patch.dict(os.environ, environ, clear=True):
+      config = load_config()
+    self.assertEqual(config.bridge_id, "bridge-1")
+    self.assertEqual(config.xmpp.password.get_secret_value(), "xmpp-secret")
+
+
+class DirectModelTest(ConfigTestCase):
+  """Section models are public API: components construct them directly, so validators must hold there too."""
+
+  def test_state_dir_rejects_nul_bytes(self) -> None:
+    with self.assertRaises(ValidationError):
+      StorageConfig(state_dir="a\0b")
+
+  def test_state_dir_accepts_absolute_path(self) -> None:
+    self.assertEqual(StorageConfig(state_dir="/var/lib/state").state_dir, "/var/lib/state")
+
+
+if __name__ == "__main__":
+  unittest.main()
