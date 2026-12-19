@@ -88,8 +88,8 @@ jobs:
 
       # The unit coverage gate: source scope, branch mode and the 95% threshold
       # live in [tool.coverage.run] / [tool.coverage.report] of pyproject.toml.
-      # Fails with "no tests ran" / "No data to report." until the first unit
-      # tests exist (expected; see AGENTS.md, "Coverage gates").
+      # Fails when unit branch coverage drops below the threshold (see
+      # AGENTS.md, "Coverage gates").
       - name: Run unit tests with coverage
         run: uv run coverage run -m unittest discover -s tests/unit
 

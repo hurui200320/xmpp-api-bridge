@@ -18,9 +18,10 @@ Variable references
 Every string value in the file, including string elements inside arrays, may contain ``${NAME}`` references to
 environment variables. Expansion is single-pass and non-recursive: a substituted value is never scanned again, so a
 variable whose value contains ``${OTHER}`` keeps that text literally. ``$${NAME}`` escapes a literal ``${NAME}``, a
-lone ``$`` is literal, and an unterminated ``${`` is a configuration error. A reference to a variable that is not
-set fails startup naming the variable and the TOML key path. Parser errors never echo substituted values or other
-file content, so no secret value can leak into a message.
+lone ``$`` is literal, and an unterminated ``${`` is a configuration error. Scanning is strictly left to right and
+the ``$${`` escape is tested before the ``${`` reference, so ``$$${NAME}`` renders as the literal text
+``$${NAME}``. A reference to a variable that is not set fails startup naming the variable and the TOML key path.
+Parser errors never echo substituted values or other file content, so no secret value can leak into a message.
 
 TOML types and coercion
 =======================
