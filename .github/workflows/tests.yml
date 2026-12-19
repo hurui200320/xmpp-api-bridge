@@ -121,8 +121,10 @@ jobs:
       # threshold, 1 = "No data to report.", 2 = total below fail-under.
       # While no integration-counted module exists yet, coverage legitimately
       # collects no data (see AGENTS.md, "Coverage gates"), so exit 1 passes
-      # with a loud warning; enforcement resumes automatically as soon as a
-      # counted module produces data.
+      # with a loud warning. The escape hatch is transitional: remove it once
+      # the first integration test produces coverage data (docs/99-TODO.md,
+      # "Integration Coverage No-Data Escape Hatch"), because a suite error
+      # that collects no data must fail the gate again.
       - name: Enforce integration coverage threshold
         run: |
           set +e
@@ -134,7 +136,7 @@ jobs:
             exit 0
           fi
           if [ "$status" -eq 1 ] && printf '%s\n' "$output" | grep -q "No data to report"; then
-            echo "::warning::No integration coverage data yet: no integration-counted module exists (AGENTS.md, Coverage gates). Enforcement starts with the first XMPP slice."
+            echo "::warning::No integration coverage data yet: no integration-counted module exists (AGENTS.md, Coverage gates). This transitional escape hatch must be removed once integration tests produce data (docs/99-TODO.md)."
             exit 0
           fi
           exit "$status"
