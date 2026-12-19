@@ -192,6 +192,11 @@ class XabConfigHandlingTest(ConfigTestCase):
     environ["XAB_CONFIG"] = self._temporary.name
     self.assertIn("Is a directory", self.load_failure(environ))
 
+  def test_nul_byte_path_fails_as_configuration_error(self) -> None:
+    environ = self.write_config(_MINIMAL_TOML)
+    environ["XAB_CONFIG"] = f"{environ['XAB_CONFIG']}\0suffix"
+    self.assertIn("path is not usable", self.load_failure(environ))
+
   def test_invalid_toml_fails_without_echoing_content(self) -> None:
     message = self.load_failure(self.write_config('bridge_id = "unclosed'))
     self.assertIn("not valid TOML", message)

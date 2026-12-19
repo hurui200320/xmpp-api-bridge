@@ -372,6 +372,11 @@ def _load_toml(path: Path) -> dict[str, Any]:
     # tomllib decodes the file itself, so a non-UTF-8 file (for example saved as UTF-16) would otherwise escape as
     # a raw UnicodeDecodeError; the codec message names only a byte offset, never file content.
     raise ConfigurationError(f"configuration file is not valid UTF-8: {path}: {exc}") from exc
+  except ValueError as exc:
+    # A path with embedded NUL bytes (or other path-syntax violations) raises ValueError instead of OSError;
+    # os.environ values can never contain NUL, so this only guards direct callers of load_config. The codec and
+    # TOML errors above are ValueError subclasses and are matched by their earlier clauses.
+    raise ConfigurationError(f"configuration file path is not usable: {path}") from exc
   except OSError as exc:
     raise ConfigurationError(f"configuration file cannot be read: {path}: {exc.strerror}") from exc
 
