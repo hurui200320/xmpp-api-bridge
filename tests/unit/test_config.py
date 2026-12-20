@@ -457,6 +457,9 @@ class NumericBoundsTest(ConfigTestCase):
   def test_probe_bounds(self) -> None:
     for insertion, needle in (
       ("\nmax_request_bytes = 0", "max_request_bytes"),
+      # Below the floor the CRLFCRLF terminator cannot fit inside the head-read stream limit, so every
+      # probe would be answered 400 (config.py, _MIN_PROBE_REQUEST_BYTES).
+      ("\nmax_request_bytes = 63", "max_request_bytes"),
       ("\nmax_header_count = 0", "max_header_count"),
       ("\nread_timeout_seconds = 0", "read_timeout_seconds"),
       ("\nread_timeout_seconds = 3601", "read_timeout_seconds"),
@@ -464,6 +467,10 @@ class NumericBoundsTest(ConfigTestCase):
     ):
       with self.subTest(insertion=insertion):
         self.assert_rejected(insertion, needle)
+
+  def test_probe_request_bytes_floor_is_accepted(self) -> None:
+    toml = _MINIMAL_TOML.replace("listen_port = 8080", "listen_port = 8080\nmax_request_bytes = 64")
+    self.assertEqual(load_config(self.write_config(toml)).probe.max_request_bytes, 64)
 
   def test_xml_budget_bounds(self) -> None:
     for insertion, needle in (
