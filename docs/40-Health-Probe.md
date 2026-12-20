@@ -46,19 +46,33 @@ The server implements only enough HTTP/1.1 to handle bounded orchestrator GET re
 | `GET /health` | HTTP 200 with `{"status":"UP"}` | HTTP 503 with `{"status":"DOWN"}` |
 | `GET /ready` | HTTP 200 with `{"status":"READY"}` | HTTP 503 with `{"status":"NOT_READY"}` |
 
-Responses have `Content-Type: application/json`, `Cache-Control: no-store`, and `Connection: close`. The response bodies
+The 200 and 503 responses have `Content-Type: application/json`, `Cache-Control: no-store`, and `Connection: close`. The
+400, 404, and 405 responses have an empty body with `Content-Length: 0` and no `Content-Type`; the 405 response adds
+`Allow: GET`. Status lines always say HTTP/1.1, which both accepted request versions understand. The response bodies
 above are complete and expose no degraded reason, account identifier, stream name, timestamps, configuration, or internal
 exception.
 
 The transport rules are deliberately narrower than a general HTTP server:
 
 - Each connection handles one request and closes afterwards; keep-alive and request pipelining are not implemented.
+- Requests are evaluated in a fixed order: request-line shape (exactly three space-separated tokens), HTTP version,
+  method, literal route, then header rules. `HTTP/1.0` and `HTTP/1.1` are the only accepted versions; anything else,
+  including the HTTP/2 preface, is malformed and receives HTTP 400.
 - Any other method receives HTTP 405 with `Allow: GET`. Any other path receives HTTP 404. Neither response exposes state.
 - Query strings are not part of either supported route. Request bodies, `Transfer-Encoding`, and nonzero `Content-Length`
   are rejected without invoking application behavior.
+- Header names must be valid RFC 9110 tokens, and a header line containing a bare CR, LF, or NUL byte is malformed.
+  Duplicate and invalid `Content-Length` headers are rejected; `Content-Length: 0` is the only accepted framing. Values
+  are otherwise never interpreted: no header influences a probe decision, and no response echoes request content.
 - Request-line and header reads have configured byte, header-count, and time limits. Malformed or oversized input receives
   HTTP 400 when a response can be sent safely; a read timeout or incomplete request MAY instead close the connection.
-- The implementation bounds pending probe connections and applies backpressure rather than creating unbounded tasks.
+- After a response, the server half-closes its write side and discards remaining unread request bytes (declared bodies,
+  pipelined requests) until the peer closes or the connection deadline expires, so the final close never resets a client
+  that has not yet read its response. A connection that is closed without a response (read timeout, incomplete request,
+  admission rejection, handler failure) closes directly, because the client has nothing to lose.
+- The implementation bounds pending probe connections and applies backpressure rather than creating unbounded tasks:
+  excess connections above the configured bound are closed immediately without a response, and the kernel backlog uses
+  the same bound.
 - HTTP/2, WebSocket upgrades, content negotiation, compression, request JSON, and business routes are outside this server.
 
 Probe handling takes one consistent local state snapshot and writes its small response in the event loop. Response codes

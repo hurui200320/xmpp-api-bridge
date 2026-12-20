@@ -19,6 +19,12 @@ from dataclasses import dataclass
 
 from xmpp_api_bridge.config import ProbeConfig
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
+
+# White-box test module: the digit-bound boundary tests intentionally pin the module's internal constant
+# (AGENTS.md, "Module boundaries"), so importing its private name is deliberate here.
+from xmpp_api_bridge.probe.listener import (  # pyright: ignore[reportPrivateUsage]
+  _MAX_CONTENT_LENGTH_DIGITS,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+)
 from xmpp_api_bridge.runtime_status import (
   DegradedReason,
   RuntimeStatus,
@@ -371,6 +377,14 @@ class MalformedRequestTest(unittest.IsolatedAsyncioTestCase):
       b"GET /health HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
       b"GET /health HTTP/1.1\r\nContent-Length: +0\r\n\r\n",
       b"GET /health HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+      # One digit past the accepted Content-Length bound (the module's _MAX_CONTENT_LENGTH_DIGITS).
+      b"GET /health HTTP/1.1\r\nContent-Length: " + b"0" * (_MAX_CONTENT_LENGTH_DIGITS + 1) + b"\r\n\r\n",
+      # A digit string past Python's int() conversion limit must still be a clean 400, not a handler failure.
+      b"GET /health HTTP/1.1\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n",
+      # A bare CR, LF, or NUL inside a header line is malformed framing (docs/40-Health-Probe.md).
+      b"GET /health HTTP/1.1\r\nHost: probe\n smuggled: x\r\n\r\n",
+      b"GET /health HTTP/1.1\r\nX-A: a\rb\r\n\r\n",
+      b"GET /health HTTP/1.1\r\nX-A: a\x00b\r\n\r\n",
     ):
       with self.subTest(payload=payload):
         async with _serving_listener(_StaticProvider(_snapshot(None))) as listener:
@@ -379,6 +393,15 @@ class MalformedRequestTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_zero_content_length_is_accepted(self) -> None:
     payload = b"GET /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+    async with _serving_listener(_StaticProvider(_snapshot(None))) as listener:
+      raw = await _exchange(listener.bound_address[1], payload)
+    _assert_probe_response(
+      self, raw, status_line="HTTP/1.1 200 OK", body=b'{"status":"UP"}', content_type="application/json"
+    )
+
+  async def test_zero_content_length_at_the_digit_bound_is_accepted(self) -> None:
+    """Leading zeros up to the module's digit bound stay accepted, so the bound is a length cap, not a value cap."""
+    payload = b"GET /health HTTP/1.1\r\nContent-Length: " + b"0" * _MAX_CONTENT_LENGTH_DIGITS + b"\r\n\r\n"
     async with _serving_listener(_StaticProvider(_snapshot(None))) as listener:
       raw = await _exchange(listener.bound_address[1], payload)
     _assert_probe_response(

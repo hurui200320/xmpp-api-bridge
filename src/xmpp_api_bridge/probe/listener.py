@@ -14,24 +14,16 @@ Wire contract
 =============
 
 docs/40-Health-Probe.md is the design source of truth for the endpoints, JSON bodies, headers, and transport
-limits; this module implements exactly that and fixes the decisions the document leaves open:
+limits, including the finalized wire decisions (evaluation order, versions, header rules, error-response shapes,
+close protocol, and admission rejection); this module implements exactly that:
 
 - The request head is read until the CRLFCRLF terminator with the stream limit set to ``max_request_bytes``:
   an over-long or unterminated head surfaces as ``LimitOverrunError`` and is answered with 400, while a read
   timeout or a peer hangup closes the connection without a response (both outcomes are permitted by the
   document).
-- Requests are evaluated in a fixed order: request-line shape (exactly three space-separated tokens), HTTP
-  version (``HTTP/1.0`` and ``HTTP/1.1`` are accepted, anything else is malformed), method (anything but
-  exactly ``GET`` is 405 with ``Allow: GET``), path (only the two literal routes match; query strings,
-  trailing slashes, and any other spelling are 404), then header-level rules: a header line without a colon or
-  a valid token name, more than ``max_header_count`` header lines, any ``Transfer-Encoding``, a duplicate or
-  syntactically invalid ``Content-Length``, and a nonzero ``Content-Length`` are all answered with 400.
-  ``Content-Length: 0`` is accepted. Header names are validated as RFC 9110 tokens; values are otherwise
-  ignored because no header influences a probe decision and no response ever echoes request content.
-- 200 and 503 responses carry ``Content-Type: application/json`` with the documented JSON body; 400, 404, and
-  405 responses have an empty body with ``Content-Length: 0`` and no ``Content-Type``. Every response carries
-  ``Cache-Control: no-store`` and ``Connection: close``; the 405 response adds ``Allow: GET``. Status lines
-  always say HTTP/1.1, which both accepted request versions understand.
+- Requests are evaluated in the fixed order and with the header rules of docs/40-Health-Probe.md (Minimal HTTP
+  Contract): everything is a raw-byte comparison against the two literal routes and the two accepted versions,
+  with no decoding and no echo of request-derived content.
 - Each connection serves exactly one request; pipelined bytes are never interpreted. After the response is
   flushed, the write side is half-closed so the client reliably observes response-then-EOF, and any remaining
   unread request bytes (declared bodies, pipelined requests) are drained and discarded until the peer closes
@@ -78,6 +70,10 @@ _DRAIN_CHUNK_BYTES = 65_536
 _TOKEN_BYTES = frozenset(b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 _TRANSFER_ENCODING_HEADER = b"transfer-encoding"
 _CONTENT_LENGTH_HEADER = b"content-length"
+# Content-Length digit bound: zero is the only accepted value, so every plausible framing stays far below this,
+# and int() is never reached with an input past Python's integer-string conversion digit limit (which raises
+# ValueError).
+_MAX_CONTENT_LENGTH_DIGITS = 18
 # Optional whitespace around a field value (RFC 9110 section 5.6.3).
 _OWS = b" \t"
 
@@ -131,6 +127,11 @@ def _parse_request_head(head: bytes, *, max_header_count: int) -> bytes:
     raise _RequestRejected(_HTTP_BAD_REQUEST)
   content_length_seen = False
   for line in header_lines:
+    # A bare CR, LF, or NUL inside a header line is malformed framing, never a valid field (docs/40-Health-Probe.md,
+    # Minimal HTTP Contract): lines are split on CRLF, so a surviving CR or LF is an embedded line terminator and the
+    # name token rule below would only reject it when it lands in the name.
+    if b"\r" in line or b"\n" in line or b"\x00" in line:
+      raise _RequestRejected(_HTTP_BAD_REQUEST)
     name, separator, value = line.partition(b":")
     if not separator or not _is_token(name):
       raise _RequestRejected(_HTTP_BAD_REQUEST)
@@ -142,7 +143,7 @@ def _parse_request_head(head: bytes, *, max_header_count: int) -> bytes:
       digits = value.strip(_OWS)
       # Duplicates are rejected outright instead of comparing values: one accepted framing rule, no parsing
       # of attacker-controlled framing combinations.
-      if content_length_seen or not digits.isdigit() or int(digits) > 0:
+      if content_length_seen or not digits.isdigit() or len(digits) > _MAX_CONTENT_LENGTH_DIGITS or int(digits) > 0:
         raise _RequestRejected(_HTTP_BAD_REQUEST)
       content_length_seen = True
   return request_line[1]
