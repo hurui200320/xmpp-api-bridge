@@ -24,12 +24,14 @@ Envelope format
 ===============
 
 A value file contains one compact UTF-8 JSON object ``{"format": 1, "key": ..., "value": ...}``. Loading
-validates the exact field set, the format version, and the embedded key, and rejects NaN and Infinity
-literals; anything else — invalid UTF-8, invalid JSON, a wrong shape, an unknown format version, widened
-file permissions — raises ``OmemoStorageStateError`` rather than degrading into a missing key. Both
-serialization (``allow_nan=False``) and loading reject NaN and Infinity because JSON cannot represent them:
-a value that cannot be represented is a caller bug and fails loudly without writing anything, and a planted
-literal of that kind is corrupt state.
+validates the exact field set, the format version, and the embedded key, rejects NaN and Infinity
+literals, and rejects duplicate object keys anywhere in the document; anything else — invalid UTF-8, invalid
+JSON, a wrong shape, an unknown format version, widened file permissions — raises ``OmemoStorageStateError``
+rather than degrading into a missing key. Both serialization (``allow_nan=False``) and loading reject NaN and
+Infinity because JSON cannot represent them: a value that cannot be represented is a caller bug and fails
+loudly without writing anything, and a planted literal of that kind is corrupt state. Duplicate keys are
+rejected because parsing collapses them last-value-wins, which would hide a doubled field from the
+exact-field-set check.
 
 Durability contract
 ===================
@@ -153,6 +155,16 @@ def _reject_json_constant(constant: str) -> NoReturn:
   raise ValueError(f"{constant} literals are not representable in JSON")
 
 
+def _pairs_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+  """Reject duplicate object keys; ``json.loads`` otherwise collapses them last-value-wins (module docstring)."""
+  document: dict[str, Any] = {}
+  for entry_key, entry_value in pairs:
+    if entry_key in document:
+      raise ValueError(f"duplicate object key {entry_key!r}")
+    document[entry_key] = entry_value
+  return document
+
+
 def _parse_envelope(key: str, raw: bytes) -> JSONType:
   """Decode and validate one stored value envelope; every violation is a loud ``OmemoStorageStateError``."""
   try:
@@ -160,9 +172,10 @@ def _parse_envelope(key: str, raw: bytes) -> JSONType:
   except UnicodeDecodeError as exc:
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid UTF-8") from exc
   try:
-    document: Any = json.loads(text, parse_constant=_reject_json_constant)
+    document: Any = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_pairs_without_duplicates)
   except ValueError as exc:
-    # ValueError covers both json.JSONDecodeError and the NaN/Infinity rejection of _reject_json_constant.
+    # ValueError covers json.JSONDecodeError, the NaN/Infinity rejection of _reject_json_constant, and the
+    # duplicate-key rejection of _pairs_without_duplicates.
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid JSON") from exc
   if not isinstance(document, dict):
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not a value envelope")
@@ -207,10 +220,12 @@ def _ensure_state_directory(state_dir: Path) -> bool:
       f"cannot create the OMEMO state directory {state_dir} (parents must exist): {exc.strerror}"
     ) from exc
   else:
+    # Race-only: nothing between our own mkdir and this chmod can remove or break the directory, so only the
+    # OSError handler below is excluded from coverage; the chmod statement itself runs under the
+    # hostile-umask unit test.
     try:
-      # Race-only: nothing between our own mkdir and this chmod can remove or break the directory.
-      os.chmod(state_dir, _STATE_DIR_MODE)  # pragma: no cover - see comment above
-    except OSError as exc:  # pragma: no cover - see comment above
+      os.chmod(state_dir, _STATE_DIR_MODE)
+    except OSError as exc:  # pragma: no cover - race-only, see comment above
       raise OmemoStorageUnavailableError(
         f"cannot restrict the permissions of the OMEMO state directory {state_dir}: {exc.strerror}"
       ) from exc

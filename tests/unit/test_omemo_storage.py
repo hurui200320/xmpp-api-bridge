@@ -315,6 +315,14 @@ class CorruptStateTest(_StorageTestCase):
     self._write_raw("k", b'{"format": 1, "key": "k", "value": NaN}')
     await self._assert_load_rejected("k")
 
+  async def test_duplicate_object_keys_are_rejected(self) -> None:
+    # json.loads collapses duplicate keys last-value-wins, so the exact-field-set and embedded-key checks
+    # cannot see a doubled field; the parser hook rejects duplicates anywhere in the document instead.
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": 1, "format": 2}')
+    await self._assert_load_rejected("k")
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": {"nested": {"a": 1, "a": 2}}}')
+    await self._assert_load_rejected("k")
+
   async def test_missing_envelope_fields_are_rejected(self) -> None:
     self._write_raw("k", json.dumps({"format": 1, "key": "k"}).encode())
     await self._assert_load_rejected("k")
