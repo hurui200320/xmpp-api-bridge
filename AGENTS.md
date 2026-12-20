@@ -104,6 +104,10 @@ underscore-prefixed names and package-internal entry points.
 - NATS access through the wrapper: only the `nats_io/` wrapper package imports `nats-py` and holds the NATS client,
   JetStream context, event publish method, and RPC subscriptions. XMPP and business code receive typed events and
   methods rather than `nats.aio.Msg` objects, raw subject strings, or JetStream API dictionaries.
+- Single runtime-status home: readiness, liveness, degraded-reason precedence, and XMPP-activity tracking live only in
+  `src/xmpp_api_bridge/runtime_status.py` (the module docstring defines the transition rules and reason precedence).
+  Every component reports its own conditions through the owner's typed setters; consumers read `RuntimeStatusSnapshot`
+  values only, and the probe listener receives the read-only `RuntimeStatusProvider` interface.
 - Minimal probe ownership: only the `probe/` package parses bounded HTTP requests and writes probe responses. It reads
   one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
   OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
