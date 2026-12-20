@@ -1,0 +1,491 @@
+"""Unit tests for the durable OMEMO storage lifecycle (src/xmpp_api_bridge/omemo_storage/).
+
+Every test drives the real implementation against its own private real temporary directory (AGENTS.md, "Test
+isolation"); the filesystem is never replaced by a mock. Recording wrappers forward every call to the real
+syscall so the real filesystem still performs all work, and fault-injection wrappers only simulate failures a
+real filesystem cannot trigger hermetically (a failing rename, a failing fsync, a failing flock or chmod).
+Both kinds of ``mock.patch`` below target OS-level calls outside the AGENTS.md mock allow-list; each patch site
+carries its justification, and none of them replaces the real filesystem with a fake.
+
+Loads that must observe on-disk state after an out-of-band mutation reopen the storage first, because the
+library's base-class cache would otherwise serve the previous in-memory value without touching the disk.
+"""
+
+import asyncio
+import errno
+import json
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+from unittest import mock
+
+from omemo.storage import Maybe, StorageException
+from omemo.types import JSONType
+
+from xmpp_api_bridge.config import StorageConfig
+from xmpp_api_bridge.omemo_storage import (
+  OmemoStorage,
+  OmemoStorageError,
+  OmemoStorageStateError,
+  OmemoStorageUnavailableError,
+)
+
+# White-box test module: these tests intentionally exercise internals of the module under test
+# (AGENTS.md, "Module boundaries"), so importing its private names is deliberate here.
+from xmpp_api_bridge.omemo_storage.storage import (  # pyright: ignore[reportPrivateUsage]
+  _LOCK_FILE_NAME,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+  _TEMP_FILE_PREFIX,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+  _value_file_name,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+)
+
+
+def _assert_just[ValueT](test: unittest.TestCase, loaded: Maybe[ValueT], expected: ValueT) -> None:
+  test.assertTrue(loaded.is_just, f"expected a stored value, got {loaded!r}")
+  test.assertEqual(loaded.from_just(), expected)
+
+
+def _assert_nothing[ValueT](test: unittest.TestCase, loaded: Maybe[ValueT]) -> None:
+  test.assertTrue(loaded.is_nothing, f"expected no stored value, got {loaded!r}")
+
+
+class _OpenStorage:
+  """Async context manager that opens one storage instance and always closes it afterwards."""
+
+  def __init__(self, config: StorageConfig) -> None:
+    self._config = config
+    self._storage: OmemoStorage | None = None
+
+  async def __aenter__(self) -> OmemoStorage:
+    self._storage = await OmemoStorage.open(self._config)
+    return self._storage
+
+  async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+    if self._storage is not None:
+      await self._storage.close()
+      self._storage = None
+
+
+class _SyscallRecorder:
+  """Recording wrapper around a real syscall: appends a label to a shared event list, then calls through."""
+
+  def __init__(self, label: str, real: Callable[..., object], events: list[str]) -> None:
+    self._label = label
+    self._real = real
+    self._events = events
+    self.calls: list[tuple[object, ...]] = []
+
+  def __call__(self, *args: object) -> object:
+    self._events.append(self._label)
+    self.calls.append(args)
+    return self._real(*args)
+
+
+class _StorageTestCase(unittest.IsolatedAsyncioTestCase):
+  """Shared fixture: every test gets its own private temporary directory (AGENTS.md, "Test isolation")."""
+
+  def setUp(self) -> None:
+    self._temp = tempfile.TemporaryDirectory()
+    self.addCleanup(self._temp.cleanup)
+    self.state_dir = Path(self._temp.name) / "state"
+
+  def _config(self) -> StorageConfig:
+    return StorageConfig(state_dir=str(self.state_dir))
+
+
+class ExceptionContractTest(unittest.TestCase):
+  def test_every_storage_error_is_a_library_storage_exception(self) -> None:
+    # The library contract permits StorageException subclasses only, so slixmpp-omemo can handle every
+    # failure this implementation raises; check the MRO so the guard survives future refactors.
+    for error_type in (OmemoStorageError, OmemoStorageStateError, OmemoStorageUnavailableError):
+      self.assertIn(StorageException, error_type.__mro__, error_type.__name__)
+
+
+class RoundTripTest(_StorageTestCase):
+  async def test_json_value_round_trip(self) -> None:
+    value: JSONType = {"nested": [1, 2.5, True, None, "text", {"deep": []}]}
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("round/trip/key", value)
+      loaded = await storage.load("round/trip/key")
+    _assert_just(self, loaded, value)
+
+  async def test_bytes_round_trip(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store_bytes("bytes/key", b"\x00\x01\xffomemo")
+      loaded = await storage.load_bytes("bytes/key")
+    _assert_just(self, loaded, b"\x00\x01\xffomemo")
+
+  async def test_primitive_and_collection_helpers(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("own_device_id", 42)
+      device_id = await storage.load_primitive("own_device_id", int)
+      await storage.store("devices/example.com/list", [1, 2, 3])
+      devices = await storage.load_list("devices/example.com/list", int)
+    _assert_just(self, device_id, 42)
+    _assert_just(self, devices, [1, 2, 3])
+
+  async def test_missing_key_returns_nothing(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      _assert_nothing(self, await storage.load("missing/key"))
+
+  async def test_delete_removes_the_value_and_is_idempotent(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("gone/key", {"v": 1})
+      await storage.delete("gone/key")
+      _assert_nothing(self, await storage.load("gone/key"))
+      # Deleting a missing key is idempotent success, for a key that existed before and one that never did.
+      await storage.delete("gone/key")
+      await storage.delete("never/existed")
+
+  async def test_overwrite_replaces_the_committed_value(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("overwrite/key", {"v": 1})
+      await storage.store("overwrite/key", {"v": 2})
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("overwrite/key"), {"v": 2})
+
+  async def test_unicode_and_long_keys_round_trip(self) -> None:
+    # Library keys are arbitrary strings: unicode JIDs, base64 blobs, newlines, an empty key, and keys far
+    # beyond filename-length limits must all round trip through the digest encoding.
+    keys = [
+      "/trust/üñíçø∂é@例え.тест/dGVzdGtleQ==",
+      "/devices/长@域名.example/1234/active\nwith newline",
+      "/" + "x" * 2000,
+      "",
+    ]
+    async with _OpenStorage(self._config()) as storage:
+      for index, key in enumerate(keys):
+        await storage.store(key, {"index": index})
+    async with _OpenStorage(self._config()) as storage:
+      for index, key in enumerate(keys):
+        _assert_just(self, await storage.load(key), {"index": index})
+
+
+class LayoutAndPermissionsTest(_StorageTestCase):
+  async def test_state_directory_is_created_owner_only(self) -> None:
+    async with _OpenStorage(self._config()):
+      pass
+    self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
+
+  async def test_value_files_are_owner_only_regular_files(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+      file_stat = (self.state_dir / _value_file_name("k")).stat()
+    self.assertTrue(stat.S_ISREG(file_stat.st_mode))
+    self.assertEqual(stat.S_IMODE(file_stat.st_mode), 0o600)
+
+  async def test_lock_file_records_the_holding_pid(self) -> None:
+    async with _OpenStorage(self._config()):
+      lock_content = (self.state_dir / _LOCK_FILE_NAME).read_bytes()
+    # Diagnostic content only: ownership is kernel state (module docstring, "Exclusive lock").
+    self.assertEqual(lock_content, f"{os.getpid()}\n".encode())
+
+  async def test_stores_leave_no_temporary_files_behind(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("a", 1)
+      await storage.store("b", 2)
+    self.assertEqual(
+      {entry.name for entry in self.state_dir.iterdir()},
+      {_LOCK_FILE_NAME, _value_file_name("a"), _value_file_name("b")},
+    )
+
+  async def test_hostile_umask_cannot_weaken_the_created_modes(self) -> None:
+    # mkdir masks its mode with the process umask, which can strip the owner-execute bit; the implementation
+    # must force the exact modes anyway. The process-wide umask is restored before the test returns.
+    old_umask = os.umask(0o077)
+    try:
+      async with _OpenStorage(self._config()) as storage:
+        await storage.store("k", 1)
+    finally:
+      os.umask(old_umask)
+    self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
+    self.assertEqual(stat.S_IMODE((self.state_dir / _value_file_name("k")).stat().st_mode), 0o600)
+
+
+class PermissionRejectionTest(_StorageTestCase):
+  async def test_existing_directory_with_group_access_is_rejected(self) -> None:
+    self.state_dir.mkdir(mode=0o700)
+    os.chmod(self.state_dir, 0o750)
+    with self.assertRaises(OmemoStorageStateError):
+      await OmemoStorage.open(self._config())
+
+  async def test_world_accessible_directory_is_rejected(self) -> None:
+    self.state_dir.mkdir(mode=0o700)
+    os.chmod(self.state_dir, 0o777)
+    with self.assertRaises(OmemoStorageStateError):
+      await OmemoStorage.open(self._config())
+
+  async def test_state_path_that_is_a_regular_file_is_rejected(self) -> None:
+    self.state_dir.write_bytes(b"not a directory")
+    with self.assertRaises(OmemoStorageStateError):
+      await OmemoStorage.open(self._config())
+
+  async def test_missing_parent_directory_is_rejected(self) -> None:
+    config = StorageConfig(state_dir=str(self.state_dir / "missing-parent" / "state"))
+    with self.assertRaises(OmemoStorageUnavailableError):
+      await OmemoStorage.open(config)
+
+  async def test_widened_value_file_permissions_are_rejected_on_load(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+    (self.state_dir / _value_file_name("k")).chmod(0o644)
+    async with _OpenStorage(self._config()) as storage:
+      with self.assertRaises(OmemoStorageStateError):
+        await storage.load("k")
+
+  async def test_value_file_replaced_by_a_directory_is_rejected_on_load(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+    value_path = self.state_dir / _value_file_name("k")
+    value_path.unlink()
+    value_path.mkdir()
+    async with _OpenStorage(self._config()) as storage:
+      with self.assertRaises(OmemoStorageStateError):
+        await storage.load("k")
+
+  async def test_uninspectable_value_file_fails_loudly(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      # A self-referencing symlink makes os.stat fail with ELOOP without any mock.
+      value_path = self.state_dir / _value_file_name("k")
+      value_path.symlink_to(value_path)
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.load("k")
+
+
+class CorruptStateTest(_StorageTestCase):
+  def _write_raw(self, key: str, payload: bytes) -> None:
+    """Plant raw bytes at a key's committed path, bypassing the storage API (corruption fixtures)."""
+    # The state directory must exist with acceptable permissions, or open() would reject the fixture itself.
+    self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = self.state_dir / _value_file_name(key)
+    path.write_bytes(payload)
+    # 0600 so the load reaches the parse checks instead of tripping the permission check; this is what
+    # makes the parse-branch tests meaningful rather than accidental permission rejections.
+    os.chmod(path, 0o600)
+
+  async def _assert_load_rejected(self, key: str) -> None:
+    """Load a planted key through a fresh storage instance, so no base-class cache can mask the file."""
+    async with _OpenStorage(self._config()) as storage:
+      with self.assertRaises(OmemoStorageStateError):
+        await storage.load(key)
+
+  async def test_invalid_utf8_is_rejected(self) -> None:
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": "\xff\xfe"}')
+    await self._assert_load_rejected("k")
+
+  async def test_invalid_json_is_rejected(self) -> None:
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": ')
+    await self._assert_load_rejected("k")
+
+  async def test_non_object_envelope_is_rejected(self) -> None:
+    self._write_raw("k", b"[1, 2, 3]")
+    await self._assert_load_rejected("k")
+
+  async def test_unknown_envelope_format_version_is_rejected(self) -> None:
+    self._write_raw("k", json.dumps({"format": 999, "key": "k", "value": 1}).encode())
+    await self._assert_load_rejected("k")
+
+  async def test_boolean_envelope_format_is_rejected(self) -> None:
+    # A JSON true/false is not the integer version 1 and must not pass the version check.
+    self._write_raw("k", json.dumps({"format": True, "key": "k", "value": 1}).encode())
+    await self._assert_load_rejected("k")
+
+  async def test_missing_envelope_fields_are_rejected(self) -> None:
+    self._write_raw("k", json.dumps({"format": 1, "key": "k"}).encode())
+    await self._assert_load_rejected("k")
+
+  async def test_extra_envelope_fields_are_rejected(self) -> None:
+    self._write_raw("k", json.dumps({"format": 1, "key": "k", "value": 1, "extra": 2}).encode())
+    await self._assert_load_rejected("k")
+
+  async def test_embedded_key_mismatch_is_rejected(self) -> None:
+    # A digest collision or a file moved to another name must never return another key's state.
+    self._write_raw("k", json.dumps({"format": 1, "key": "other", "value": 1}).encode())
+    await self._assert_load_rejected("k")
+
+  async def test_unrepresentable_values_fail_without_writing_anything(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      with self.assertRaises(OmemoStorageError):
+        await storage.store("nan/key", float("nan"))
+      with self.assertRaises(OmemoStorageError):
+        # A runtime value outside JSONType's declared domain is a caller bug; the cast is the test's lie.
+        await storage.store("object/key", cast("JSONType", object()))
+      for key in ("nan/key", "object/key"):
+        _assert_nothing(self, await storage.load(key))
+        self.assertFalse((self.state_dir / _value_file_name(key)).exists())
+
+
+class LockLifecycleTest(_StorageTestCase):
+  async def test_second_instance_conflicts_while_the_lock_is_held(self) -> None:
+    # flock locks belong to the open file description, so a second instance in the same process conflicts
+    # exactly like a second process (module docstring, "Exclusive lock").
+    async with _OpenStorage(self._config()):
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    reopened = await OmemoStorage.open(self._config())
+    await reopened.close()
+
+  async def test_reopening_after_close_preserves_the_committed_state(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("persist", {"v": 1})
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("persist"), {"v": 1})
+
+  async def test_close_is_idempotent(self) -> None:
+    storage = await OmemoStorage.open(self._config())
+    await storage.close()
+    await storage.close()
+
+  async def test_use_after_close_is_rejected(self) -> None:
+    storage = await OmemoStorage.open(self._config())
+    await storage.close()
+    with self.assertRaises(OmemoStorageError):
+      await storage.load("k")
+    with self.assertRaises(OmemoStorageError):
+      await storage.store("k", 1)
+    with self.assertRaises(OmemoStorageError):
+      await storage.delete("k")
+
+  async def test_distinct_state_directories_do_not_conflict(self) -> None:
+    first = await OmemoStorage.open(self._config())
+    second = await OmemoStorage.open(StorageConfig(state_dir=str(Path(self._temp.name) / "other-state")))
+    try:
+      await first.store("a", 1)
+      await second.store("b", 2)
+    finally:
+      await first.close()
+      await second.close()
+
+  async def test_unexpected_lock_failure_is_reported_loudly(self) -> None:
+    # Fault injection: a flock failure other than an existing lock (EAGAIN/EACCES) cannot be triggered on a
+    # real filesystem hermetically; the real syscall is replaced only for the failing call.
+    def failing_flock(fd: int, code: int) -> None:
+      raise OSError(errno.EPERM, "simulated lock failure")
+
+    with mock.patch("fcntl.flock", new=failing_flock):
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    # The failed open must not leak its descriptor: normal opening and locking still work afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
+
+class DurabilityAndAtomicityTest(_StorageTestCase):
+  async def test_store_orders_file_sync_replace_then_directory_sync(self) -> None:
+    # Recording wrappers call through to the real syscalls (see module docstring); they exist because fsync
+    # and rename cannot be observed from user space in any other way.
+    events: list[str] = []
+    fsync = _SyscallRecorder("fsync", os.fsync, events)
+    replace = _SyscallRecorder("replace", os.replace, events)
+    async with _OpenStorage(self._config()) as storage:
+      with mock.patch("os.fsync", new=fsync), mock.patch("os.replace", new=replace):
+        await storage.store("k", {"v": 1})
+    # The temporary file is fsynced before the atomic replace, and the parent directory after it.
+    self.assertEqual(events, ["fsync", "replace", "fsync"])
+    self.assertEqual(len(replace.calls), 1)
+    source, target = replace.calls[0]
+    self.assertTrue(Path(str(source)).name.startswith(_TEMP_FILE_PREFIX))
+    self.assertEqual(Path(str(target)), self.state_dir / _value_file_name("k"))
+
+  async def test_delete_unlinks_then_directory_syncs(self) -> None:
+    events: list[str] = []
+    fsync = _SyscallRecorder("fsync", os.fsync, events)
+    unlink = _SyscallRecorder("unlink", os.unlink, events)
+    replace = _SyscallRecorder("replace", os.replace, events)
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+      with (
+        mock.patch("os.fsync", new=fsync),
+        mock.patch("os.unlink", new=unlink),
+        mock.patch("os.replace", new=replace),
+      ):
+        await storage.delete("k")
+    # Deletion is an unlink followed by one directory fsync, and never a rename.
+    self.assertEqual(events, ["unlink", "fsync"])
+    self.assertEqual(replace.calls, [])
+    self.assertEqual(Path(str(unlink.calls[0][0])), self.state_dir / _value_file_name("k"))
+    self.assertFalse((self.state_dir / _value_file_name("k")).exists())
+
+  async def test_failed_replace_keeps_the_committed_state_and_cleans_the_temp_file(self) -> None:
+    # rename(2) over an existing directory fails for real (EISDIR), so the replace failure needs no mock.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("intact", {"v": 1})
+      (self.state_dir / _value_file_name("blocked")).mkdir()
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.store("blocked", {"v": 2})
+      self.assertFalse(any(entry.name.startswith(_TEMP_FILE_PREFIX) for entry in self.state_dir.iterdir()))
+      _assert_just(self, await storage.load("intact"), {"v": 1})
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("intact"), {"v": 1})
+
+  async def test_failing_directory_sync_fails_the_store_loudly_after_the_commit(self) -> None:
+    # Fault injection: a failing fsync cannot be triggered on a real filesystem hermetically; the second
+    # fsync of a store is the parent-directory sync, while the first one is the real temp-file sync.
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fsync_failing_on_directory_sync(fd: int) -> None:
+      nonlocal fsync_calls
+      fsync_calls += 1
+      if fsync_calls == 2:
+        raise OSError(errno.EIO, "simulated directory fsync failure")
+      real_fsync(fd)
+
+    async with _OpenStorage(self._config()) as storage:
+      with mock.patch("os.fsync", new=fsync_failing_on_directory_sync):
+        with self.assertRaises(OmemoStorageUnavailableError):
+          await storage.store("k", {"v": 1})
+    # The value was already atomically committed; the loud failure reports unproven durability, not loss.
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("k"), {"v": 1})
+
+  async def test_unwritable_directory_fails_store_and_delete_loudly(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("keep", {"v": 1})
+      os.chmod(self.state_dir, 0o500)
+      try:
+        with self.assertRaises(OmemoStorageUnavailableError):
+          await storage.store("blocked", {"v": 2})
+        with self.assertRaises(OmemoStorageUnavailableError):
+          await storage.delete("keep")
+      finally:
+        os.chmod(self.state_dir, 0o700)
+      # The storage remains usable once the directory is writable again.
+      _assert_just(self, await storage.load("keep"), {"v": 1})
+
+  async def test_vanished_state_directory_fails_every_operation_loudly(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+      shutil.rmtree(self.state_dir)
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.load("never-stored")
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.store("k", {"v": 2})
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.delete("k")
+
+  async def test_interrupted_temporary_write_does_not_touch_committed_state(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 1})
+    # Simulate a hard crash mid-write: a stray temporary file with garbage, never renamed into place.
+    (self.state_dir / ".tmp-crashed.json").write_bytes(b"garbage from a crashed write")
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("k"), {"v": 1})
+      await storage.store("k", {"v": 2})
+    # The stray file is inert: loads read only the committed digest-named file, and later stores leave it be.
+    self.assertTrue((self.state_dir / ".tmp-crashed.json").exists())
+    async with _OpenStorage(self._config()) as storage:
+      _assert_just(self, await storage.load("k"), {"v": 2})
+
+  async def test_concurrent_stores_of_many_keys_all_commit(self) -> None:
+    async with _OpenStorage(self._config()) as storage:
+      await asyncio.gather(*(storage.store(f"concurrent/{index}", {"index": index}) for index in range(8)))
+    committed = [entry for entry in self.state_dir.iterdir() if entry.name != _LOCK_FILE_NAME]
+    self.assertEqual(len(committed), 8)
+    async with _OpenStorage(self._config()) as storage:
+      for index in range(8):
+        _assert_just(self, await storage.load(f"concurrent/{index}"), {"index": index})
