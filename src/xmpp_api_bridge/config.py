@@ -104,6 +104,10 @@ _JID_PART_LIMIT = 1023
 _MAX_XML_BYTES = 65_536 * 1024
 _MAX_XML_DEPTH = 1024
 _MAX_XML_COUNT = 65_536
+# The probe listener reads the request head with the stream limit set to max_request_bytes, so the floor must
+# still fit the CRLFCRLF terminator and the smallest request line ("GET /health HTTP/1.1\r\n\r\n", 26 bytes);
+# below it every probe would be answered 400 (40-Health-Probe.md, Minimal HTTP Contract).
+_MIN_PROBE_REQUEST_BYTES = 64
 _MAX_PROBE_REQUEST_BYTES = 1_048_576
 _MAX_PROBE_HEADER_COUNT = 512
 _MAX_PROBE_PENDING_CONNECTIONS = 65_535
@@ -243,7 +247,7 @@ class ProbeConfig(_FrozenModel):
 
   listen_address: str
   listen_port: int = Field(ge=1, le=65535)
-  max_request_bytes: int = Field(default=8192, ge=1, le=_MAX_PROBE_REQUEST_BYTES)
+  max_request_bytes: int = Field(default=8192, ge=_MIN_PROBE_REQUEST_BYTES, le=_MAX_PROBE_REQUEST_BYTES)
   max_header_count: int = Field(default=64, ge=1, le=_MAX_PROBE_HEADER_COUNT)
   read_timeout_seconds: float = Field(default=5.0, gt=0, le=_MAX_PROBE_READ_TIMEOUT_SECONDS)
   max_pending_connections: int = Field(default=64, ge=1, le=_MAX_PROBE_PENDING_CONNECTIONS)

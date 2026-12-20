@@ -420,12 +420,23 @@ class MalformedRequestTest(unittest.IsolatedAsyncioTestCase):
   async def test_oversized_request_heads_receive_400(self) -> None:
     base = b"GET /health HTTP/1.1\r\n"
     long_header = b"X-Padding: " + b"a" * 100 + b"\r\n"
+
+    def head_of_total_length(total: int) -> bytes:
+      """One valid GET /health head of exactly `total` bytes, terminator included."""
+      return base + b"X: " + b"a" * (total - len(base) - len(b"X: \r\n\r\n")) + b"\r\n\r\n"
+
     async with _serving_listener(_StaticProvider(_snapshot(None)), max_request_bytes=64) as listener:
       port = listener.bound_address[1]
       within = _parse_response(self, await _exchange(port, base + b"X: aaaa\r\n\r\n"))
+      # The head-read stream limit bounds the bytes before the CRLFCRLF terminator (StreamReader.readuntil),
+      # so the largest served head is max_request_bytes + 4 bytes in total; one byte more is a 400.
+      at_limit = _parse_response(self, await _exchange(port, head_of_total_length(64 + 4)))
+      over_limit = _parse_response(self, await _exchange(port, head_of_total_length(64 + 4 + 1)))
       oversized = _parse_response(self, await _exchange(port, base + long_header + b"\r\n\r\n"))
       unterminated = _parse_response(self, await _exchange(port, b"a" * 200))
     self.assertEqual(within.status_line, "HTTP/1.1 200 OK")
+    self.assertEqual(at_limit.status_line, "HTTP/1.1 200 OK")
+    self.assertEqual(over_limit.status_line, "HTTP/1.1 400 Bad Request")
     self.assertEqual(oversized.status_line, "HTTP/1.1 400 Bad Request")
     self.assertEqual(unterminated.status_line, "HTTP/1.1 400 Bad Request")
 
