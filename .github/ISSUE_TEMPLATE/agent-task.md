@@ -1,7 +1,7 @@
 ---
 name: Agent task
 about: A self-contained task ticket that an agent or LLM can implement autonomously, from reading to PR
-title: ''
+title: 'Phase X.Y.Z: '
 labels:
   - feature
 ---
@@ -14,18 +14,16 @@ Fill-in rules for the author:
 - Repo-wide rules (worktree and branch policy, uv-only tooling, module boundaries,
   testing and coverage gates) live in AGENTS.md and apply automatically. Restate here
   only what is specific to this task.
-- Set the issue type to Task and record the relationships natively so GitHub tracks
-  them, then keep the lines below in sync:
-  gh issue create --template "Agent task" --type Task --parent <epic-number> \
-      --blocked-by <n,n> --title "Phase X.Y.Z: <imperative summary>"
-  (existing epics and tasks use the native sub-issue and blocked-by features)
+- Set the issue type to Task and record the milestone, parent epic, and blocked-by
+  relationships natively so GitHub tracks them, then keep the lines below in sync.
+  Blocked by lists `#<n>, #<n>`, or `None` when nothing blocks this task.
+  (existing epics and tasks use the native sub-issue, blocked-by, and milestone features)
 - Delete these HTML comments before submitting.
 -->
 
 ## Context & Parent
 - Parent Epic: #<n>
 - Blocked by: #<n>, #<n>
-- Milestone: <milestone name>
 - Related Specs: <exact paths and section names, e.g. docs/30-NATS-RPC.md "Subject and Payload Model"; XEP links with section numbers; AGENTS.md "<section title>">
 
 ## Goal
