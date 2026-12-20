@@ -7,8 +7,9 @@ real filesystem cannot trigger hermetically (a failing rename, a failing fsync, 
 Both kinds of ``mock.patch`` below target OS-level calls outside the AGENTS.md mock allow-list; each patch site
 carries its justification, and none of them replaces the real filesystem with a fake.
 
-Loads that must observe on-disk state after an out-of-band mutation reopen the storage first, because the
-library's base-class cache would otherwise serve the previous in-memory value without touching the disk.
+The storage disables the library's base-class cache, so every load reaches the disk. Tests that mutate state out
+of band or assert persisted contents reopen the storage anyway, verifying that a fresh instance reads exactly the
+committed state.
 """
 
 import asyncio
@@ -312,7 +313,7 @@ class CorruptStateTest(_StorageTestCase):
     os.chmod(path, 0o600)
 
   async def _assert_load_rejected(self, key: str) -> None:
-    """Load a planted key through a fresh storage instance, so no base-class cache can mask the file."""
+    """Load a planted key through a fresh storage instance, verifying the corruption is what a fresh read sees."""
     async with _OpenStorage(self._config()) as storage:
       with self.assertRaises(OmemoStorageStateError):
         await storage.load(key)
@@ -450,12 +451,12 @@ class LockLifecycleTest(_StorageTestCase):
       with self.assertRaises(OmemoStorageUnavailableError):
         await storage.store("stored", {"v": 2})
       with self.assertRaises(OmemoStorageUnavailableError):
-        # A key the base-class cache never saw, so the load really reaches the filesystem.
-        await storage.load("never/cached")
+        # The cache is disabled, so this previously stored key really reaches the filesystem again.
+        await storage.load("stored")
       # A recreated lock file is a different inode: the held descriptor no longer matches the entry.
       lock_path.write_bytes(b"recreated by a second instance\n")
       with self.assertRaises(OmemoStorageUnavailableError):
-        await storage.load("never/cached")
+        await storage.load("stored")
       with self.assertRaises(OmemoStorageUnavailableError):
         await storage.delete("stored")
 
@@ -616,6 +617,9 @@ class DurabilityAndAtomicityTest(_StorageTestCase):
       await storage.store("k", {"v": 1})
       shutil.rmtree(self.state_dir)
       with self.assertRaises(OmemoStorageUnavailableError):
+        # The cache is disabled, so even this previously stored key reaches the missing directory.
+        await storage.load("k")
+      with self.assertRaises(OmemoStorageUnavailableError):
         await storage.load("never-stored")
       with self.assertRaises(OmemoStorageUnavailableError):
         await storage.store("k", {"v": 2})
@@ -664,3 +668,16 @@ class DurabilityAndAtomicityTest(_StorageTestCase):
     async with _OpenStorage(self._config()) as storage:
       for index in range(8):
         _assert_just(self, await storage.load(f"concurrent/{index}"), {"index": index})
+
+  async def test_concurrent_stores_of_the_same_key_commit_one_full_value(self) -> None:
+    # Concurrent stores of one key are each an atomic full-value replacement (module docstring, "Concurrency"):
+    # the committed result is exactly one of the written values, never a torn mixture, and no temporary file
+    # survives the completed stores.
+    values = [{"index": index} for index in range(8)]
+    async with _OpenStorage(self._config()) as storage:
+      await asyncio.gather(*(storage.store("same/key", value) for value in values))
+    self.assertFalse(any(entry.name.startswith(_TEMP_FILE_PREFIX) for entry in self.state_dir.iterdir()))
+    async with _OpenStorage(self._config()) as storage:
+      loaded = await storage.load("same/key")
+    self.assertTrue(loaded.is_just, f"expected the committed value, got {loaded!r}")
+    self.assertIn(loaded.from_just(), values)

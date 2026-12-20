@@ -61,8 +61,9 @@ here because they are per-process and silently released by any close of the file
 Because exclusivity depends on the lock file's directory entry surviving, every operation that reaches the
 filesystem re-verifies that the held descriptor still refers to ``storage.lock`` at its original path, and fails
 loudly when the lock file was removed or replaced under a live holder instead of silently admitting a second
-instance. A load served from the library's in-memory cache does not touch the filesystem and performs no
-verification; the next store, delete, or uncached load fails loudly.
+instance. The library's optional in-memory value cache is disabled so that every load reaches the filesystem and
+re-verifies lock ownership exactly like a store or delete; no operation can silently succeed on stale in-memory
+state, and the write path is fsync-bound anyway, so uncached reads add negligible cost.
 
 Permissions
 ===========
@@ -295,12 +296,15 @@ def _acquire_lock(lock_path: Path) -> int:
       os.ftruncate(lock_fd, 0)
       os.write(lock_fd, f"{os.getpid()}\n".encode())
       os.fsync(lock_fd)
-    except OSError as exc:  # pragma: no cover - race-only: the fd we just opened O_RDWR cannot break here
+    except OSError as exc:  # pragma: no cover - a real I/O failure (e.g. ENOSPC) cannot be triggered hermetically
       raise OmemoStorageUnavailableError(
         f"cannot initialize the OMEMO storage lock file {lock_path}: {exc.strerror}"
       ) from exc
   except BaseException:
-    os.close(lock_fd)
+    # Teardown must not mask the original failure: the explicit unlock is best-effort, and _release_lock closes
+    # the descriptor in a finally, so closing releases the flock even when the unlock fails.
+    with contextlib.suppress(OSError):
+      _release_lock(lock_fd)
     raise
   return lock_fd
 
@@ -341,7 +345,7 @@ def _fsync_directory(directory: Path) -> None:
   """fsync a directory so a preceding create, rename, or unlink inside it survives a power failure."""
   try:
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-  except OSError as exc:  # pragma: no cover - race-only: the directory cannot vanish between the rename and here
+  except OSError as exc:  # pragma: no cover - race-only: reached only through an out-of-band removal race
     raise OmemoStorageUnavailableError(
       f"cannot open the directory {directory} for its durability sync: {exc.strerror}"
     ) from exc
@@ -402,7 +406,7 @@ def _load_sync(key: str, state_dir: Path, path: Path, lock_fd: int) -> Maybe[JSO
     raise OmemoStorageStateError(f"the stored state file {path} must be a regular file that only its owner can access")
   try:
     raw = path.read_bytes()
-  except OSError as exc:  # pragma: no cover - race-only: the file cannot vanish between the two calls above
+  except OSError as exc:  # pragma: no cover - race-only: reached only through an out-of-band race window
     raise OmemoStorageUnavailableError(f"cannot read the stored state file {path}: {exc.strerror}") from exc
   return Just(_parse_envelope(key, raw))
 
@@ -477,7 +481,9 @@ def _open_state(state_dir: Path) -> int:
     # Sync the lock file's directory entry and the sweep's removals for the same reason.
     _fsync_directory(state_dir)
   except BaseException:
-    os.close(lock_fd)
+    # Same teardown rule as _acquire_lock: never mask the original failure with a release error.
+    with contextlib.suppress(OSError):
+      _release_lock(lock_fd)
     raise
   return lock_fd
 
@@ -491,8 +497,13 @@ class OmemoStorage(Storage):
   """
 
   def __init__(self, state_dir: Path, lock_fd: int) -> None:
-    """Internal constructor: callers must use ``open``, which has already created and locked the directory."""
-    super().__init__()
+    """Internal constructor: callers must use ``open``, which has already created and locked the directory.
+
+    The durability, locking, and permission guarantees hold only for instances that ``open`` produced; anything
+    constructed by hand is unsupported. The library's value cache is disabled so every load re-verifies lock
+    ownership (module docstring, "Exclusive lock").
+    """
+    super().__init__(disable_cache=True)
     self._state_dir = state_dir
     self._lock_fd: int | None = lock_fd
 
