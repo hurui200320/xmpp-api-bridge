@@ -244,6 +244,35 @@ class PermissionRejectionTest(_StorageTestCase):
     with self.assertRaises(OmemoStorageUnavailableError):
       await OmemoStorage.open(config)
 
+  @unittest.skipIf(os.geteuid() == 0, "the kernel does not enforce permission bits for the root user")
+  async def test_unwritable_existing_state_directory_is_rejected_at_open(self) -> None:
+    # A 0500 directory still has owner-only bits, so the mode check passes and opening the lock file fails
+    # with EACCES; the lock-file open failure must surface as a typed unavailable error.
+    self.state_dir.mkdir(mode=0o700)
+    os.chmod(self.state_dir, 0o500)
+    try:
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    finally:
+      os.chmod(self.state_dir, 0o700)
+    # The failed open must leave no descriptor or lock behind: a writable directory opens cleanly afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
+  @unittest.skipIf(os.geteuid() == 0, "the kernel does not enforce permission bits for the root user")
+  async def test_unreadable_existing_state_directory_is_rejected_at_open(self) -> None:
+    # A 0300 directory lets the lock file be opened and locked but not scanned, so the leftover-temp sweep
+    # fails loudly instead of continuing without having inspected the directory.
+    self.state_dir.mkdir(mode=0o700)
+    os.chmod(self.state_dir, 0o300)
+    try:
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    finally:
+      os.chmod(self.state_dir, 0o700)
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
   async def test_widened_value_file_permissions_are_rejected_on_load(self) -> None:
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", {"v": 1})
@@ -313,6 +342,14 @@ class CorruptStateTest(_StorageTestCase):
     # json.loads accepts NaN/Infinity literals by default, but they are not JSON; a planted literal is
     # corrupt state, symmetric with the writer-side allow_nan=False rejection.
     self._write_raw("k", b'{"format": 1, "key": "k", "value": NaN}')
+    await self._assert_load_rejected("k")
+
+  async def test_overflowing_numeric_literal_in_a_planted_file_is_rejected(self) -> None:
+    # parse_constant only catches the NaN/Infinity keywords; a valid JSON number literal like 1e999 parses to
+    # infinity in Python, so loading must reject the overflow as well instead of returning a non-finite value.
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": 1e999}')
+    await self._assert_load_rejected("k")
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": [1.5, {"deep": -1e999}]}')
     await self._assert_load_rejected("k")
 
   async def test_duplicate_object_keys_are_rejected(self) -> None:
@@ -437,6 +474,28 @@ class LockLifecycleTest(_StorageTestCase):
       with self.assertRaises(OmemoStorageUnavailableError):
         await OmemoStorage.open(self._config())
     # The failed open must leave a lockable state behind: normal opening and locking still work afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
+  async def test_failed_open_after_lock_acquisition_releases_the_lock(self) -> None:
+    # Fault injection: a failing directory fsync after the lock was acquired cannot be triggered on a real
+    # filesystem hermetically; the second fsync of an existing-directory open is the state-directory sync,
+    # while the first one is the real lock-file data sync.
+    self.state_dir.mkdir(mode=0o700)
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fsync_failing_on_directory_sync(fd: int) -> None:
+      nonlocal fsync_calls
+      fsync_calls += 1
+      if fsync_calls == 2:
+        raise OSError(errno.EIO, "simulated directory fsync failure")
+      real_fsync(fd)
+
+    with mock.patch("os.fsync", new=fsync_failing_on_directory_sync):
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    # The failed open must not leak its descriptor or keep the lock: normal opening still works afterwards.
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", 1)
 
@@ -567,14 +626,35 @@ class DurabilityAndAtomicityTest(_StorageTestCase):
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", {"v": 1})
     # Simulate a hard crash mid-write: a stray temporary file with garbage, never renamed into place.
-    (self.state_dir / ".tmp-crashed.json").write_bytes(b"garbage from a crashed write")
+    crashed_stray = self.state_dir / ".tmp-crashed.json"
+    crashed_stray.write_bytes(b"garbage from a crashed write")
     async with _OpenStorage(self._config()) as storage:
+      # open() swept the leftover before any operation ran; the committed value is untouched.
+      self.assertFalse(crashed_stray.exists())
       _assert_just(self, await storage.load("k"), {"v": 1})
       await storage.store("k", {"v": 2})
-    # The stray file is inert: loads read only the committed digest-named file, and later stores leave it be.
-    self.assertTrue((self.state_dir / ".tmp-crashed.json").exists())
+      # A stray appearing while the storage is open is inert during runtime: loads read only the committed
+      # digest-named file, and later stores leave it alone because scanning would race with concurrent stores.
+      runtime_stray = self.state_dir / ".tmp-runtime.json"
+      runtime_stray.write_bytes(b"runtime leftover")
+      await storage.store("k", {"v": 3})
+      self.assertTrue(runtime_stray.exists())
+    # The next open sweeps the runtime stray as well.
     async with _OpenStorage(self._config()) as storage:
-      _assert_just(self, await storage.load("k"), {"v": 2})
+      self.assertFalse(runtime_stray.exists())
+      _assert_just(self, await storage.load("k"), {"v": 3})
+
+  async def test_unremovable_leftover_entry_fails_open_loudly(self) -> None:
+    # A `.tmp-` entry that cannot be unlinked (a directory, which fails with EISDIR without any mock) is
+    # unexpected state; the sweep must fail the open loudly instead of leaving it silently in place.
+    self.state_dir.mkdir(mode=0o700)
+    blocked = self.state_dir / ".tmp-blocked.json"
+    blocked.mkdir()
+    with self.assertRaises(OmemoStorageUnavailableError):
+      await OmemoStorage.open(self._config())
+    blocked.rmdir()
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
 
   async def test_concurrent_stores_of_many_keys_all_commit(self) -> None:
     async with _OpenStorage(self._config()) as storage:

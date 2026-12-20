@@ -24,14 +24,15 @@ Envelope format
 ===============
 
 A value file contains one compact UTF-8 JSON object ``{"format": 1, "key": ..., "value": ...}``. Loading
-validates the exact field set, the format version, and the embedded key, rejects NaN and Infinity
-literals, and rejects duplicate object keys anywhere in the document; anything else — invalid UTF-8, invalid
-JSON, a wrong shape, an unknown format version, widened file permissions — raises ``OmemoStorageStateError``
-rather than degrading into a missing key. Both serialization (``allow_nan=False``) and loading reject NaN and
-Infinity because JSON cannot represent them: a value that cannot be represented is a caller bug and fails
-loudly without writing anything, and a planted literal of that kind is corrupt state. Duplicate keys are
-rejected because parsing collapses them last-value-wins, which would hide a doubled field from the
-exact-field-set check.
+validates the exact field set, the format version, and the embedded key, rejects NaN and Infinity literals and
+numeric literals that overflow to infinity, and rejects duplicate object keys anywhere in the document; anything
+else — invalid UTF-8, invalid JSON, a wrong shape, an unknown format version, widened file permissions — raises
+``OmemoStorageStateError`` rather than degrading into a missing key. Both serialization (``allow_nan=False``) and
+loading reject NaN and Infinity because JSON cannot represent them, and loading additionally rejects number
+literals outside the finite float range (for example ``1e999``) that Python would otherwise parse to infinity: a
+value that cannot be represented is a caller bug and fails loudly without writing anything, and a planted literal
+of that kind is corrupt state. Duplicate keys are rejected because parsing collapses them last-value-wins, which
+would hide a doubled field from the exact-field-set check.
 
 Durability contract
 ===================
@@ -41,11 +42,13 @@ fresh temporary file is written and fsynced in the state directory itself, ``os.
 the committed file (or ``os.unlink`` removes it), and the parent directory is fsynced so the rename or removal
 survives a power failure. Creating the state directory or the lock file syncs the respective parent directory
 as well, so the directory entries themselves survive a crash immediately after first startup. Deleting a
-missing key is idempotent success. A hard crash can leave an unused
-``.tmp-`` file behind; such leftovers are inert — loads only ever read the committed digest-named files — and
-are never cleaned up by later stores, because scanning the directory would race with concurrent stores. If the
-state directory disappears under the running lock, every operation fails loudly instead of silently degrading
-into empty state.
+missing key is idempotent success. A hard crash can leave an unused ``.tmp-`` file behind; such leftovers are
+inert during runtime — loads only ever read the committed digest-named files, and stores leave ``.tmp-`` entries
+alone because scanning the directory would race with concurrent stores. ``open`` sweeps every ``.tmp-`` entry
+after taking the exclusive lock, when no store can be in flight, so leftovers are removed without a race at the
+next startup, and the sweep's removals are flushed by the state-directory sync that also records the lock
+file's entry. If the state directory disappears under the running lock, every operation fails loudly instead of
+silently degrading into empty state.
 
 Exclusive lock
 ==============
@@ -55,9 +58,11 @@ the instance's whole lifetime. flock locks belong to the open file description, 
 storage instance in the same process conflicts exactly like a second process; POSIX record locks are unusable
 here because they are per-process and silently released by any close of the file. A lock conflict raises
 ``OmemoStorageUnavailableError``; ``close`` releases the lock, is idempotent, and reopening afterwards is clean.
-Because exclusivity depends on the lock file's directory entry surviving, every operation re-verifies that the
-held descriptor still refers to ``storage.lock`` at its original path: a lock file removed or replaced under a
-live holder fails that operation loudly instead of silently admitting a second instance.
+Because exclusivity depends on the lock file's directory entry surviving, every operation that reaches the
+filesystem re-verifies that the held descriptor still refers to ``storage.lock`` at its original path, and fails
+loudly when the lock file was removed or replaced under a live holder instead of silently admitting a second
+instance. A load served from the library's in-memory cache does not touch the filesystem and performs no
+verification; the next store, delete, or uncached load fails loudly.
 
 Permissions
 ===========
@@ -90,6 +95,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -155,6 +161,14 @@ def _reject_json_constant(constant: str) -> NoReturn:
   raise ValueError(f"{constant} literals are not representable in JSON")
 
 
+def _parse_finite_float(text: str) -> float:
+  """Parse a JSON float and reject overflow to infinity; JSON cannot represent non-finite numbers."""
+  value = float(text)
+  if not math.isfinite(value):
+    raise ValueError("numeric literal outside the finite float range")
+  return value
+
+
 def _pairs_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
   """Reject duplicate object keys; ``json.loads`` otherwise collapses them last-value-wins (module docstring)."""
   document: dict[str, Any] = {}
@@ -172,10 +186,16 @@ def _parse_envelope(key: str, raw: bytes) -> JSONType:
   except UnicodeDecodeError as exc:
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid UTF-8") from exc
   try:
-    document: Any = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_pairs_without_duplicates)
+    document: Any = json.loads(
+      text,
+      parse_constant=_reject_json_constant,
+      parse_float=_parse_finite_float,
+      object_pairs_hook=_pairs_without_duplicates,
+    )
   except ValueError as exc:
-    # ValueError covers json.JSONDecodeError, the NaN/Infinity rejection of _reject_json_constant, and the
-    # duplicate-key rejection of _pairs_without_duplicates.
+    # ValueError covers json.JSONDecodeError, the NaN/Infinity literal rejection of _reject_json_constant, the
+    # overflowing-number rejection of _parse_finite_float, and the duplicate-key rejection of
+    # _pairs_without_duplicates.
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid JSON") from exc
   if not isinstance(document, dict):
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not a value envelope")
@@ -251,9 +271,7 @@ def _acquire_lock(lock_path: Path) -> int:
   """Create and exclusively lock the lock file, returning its descriptor (module docstring, "Exclusive lock")."""
   try:
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, _STATE_FILE_MODE)
-  except (
-    OSError
-  ) as exc:  # pragma: no cover - unreachable via open(): _check_state_directory rejects a broken directory first
+  except OSError as exc:
     raise OmemoStorageUnavailableError(f"cannot open the OMEMO storage lock file {lock_path}: {exc.strerror}") from exc
   try:
     try:
@@ -335,6 +353,32 @@ def _fsync_directory(directory: Path) -> None:
     ) from exc
   finally:
     os.close(directory_fd)
+
+
+def _sweep_leftover_temp_files(state_dir: Path) -> None:
+  """Remove ``.tmp-`` leftovers from interrupted stores; only called at open under the exclusive lock.
+
+  ``open`` holds the exclusive lock while this runs, so no store can be in flight and the directory scan
+  cannot race with a concurrent store (module docstring, "Durability contract"). A ``.tmp-`` entry that cannot
+  be removed is unexpected state and fails the open loudly.
+  """
+  try:
+    entries = list(state_dir.iterdir())
+  except OSError as exc:
+    raise OmemoStorageUnavailableError(
+      f"cannot scan the OMEMO state directory {state_dir} for leftover temporary files: {exc.strerror}"
+    ) from exc
+  for entry in entries:
+    if not entry.name.startswith(_TEMP_FILE_PREFIX):
+      continue
+    try:
+      # An external deletion between the scan and the unlink is not an error.
+      with contextlib.suppress(FileNotFoundError):
+        os.unlink(entry)
+    except OSError as exc:
+      raise OmemoStorageUnavailableError(
+        f"cannot remove the leftover temporary state file {entry}: {exc.strerror}"
+      ) from exc
 
 
 def _load_sync(key: str, state_dir: Path, path: Path, lock_fd: int) -> Maybe[JSONType]:
@@ -420,14 +464,21 @@ def _delete_sync(state_dir: Path, path: Path, lock_fd: int) -> None:
 
 
 def _open_state(state_dir: Path) -> int:
-  """Recover or create the state directory and take the mandatory exclusive lock; returns the lock descriptor."""
+  """Recover or create the state directory, take the mandatory exclusive lock, and sweep leftover temp files."""
   if _ensure_state_directory(state_dir):
     # A freshly created directory's own entry must be synced so a crash right after first startup cannot lose
     # the entire state directory (module docstring, "Durability contract").
     _fsync_directory(state_dir.parent)
   lock_fd = _acquire_lock(state_dir / _LOCK_FILE_NAME)
-  # Sync the lock file's directory entry for the same reason.
-  _fsync_directory(state_dir)
+  try:
+    # Re-verify ownership before the sweep touches directory entries (module docstring, "Exclusive lock").
+    _verify_lock_ownership(lock_fd, state_dir)
+    _sweep_leftover_temp_files(state_dir)
+    # Sync the lock file's directory entry and the sweep's removals for the same reason.
+    _fsync_directory(state_dir)
+  except BaseException:
+    os.close(lock_fd)
+    raise
   return lock_fd
 
 
