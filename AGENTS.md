@@ -61,15 +61,15 @@ single source of truth and this section only points at the relevant modules.
   → publish serially with stable `eventId` / `Nats-Msg-Id` → await JetStream `PubAck` → for a stanza-backed event,
   mark its source XMPP stanza handled. A missing confirmation leaves the result uncertain; retry only the same identity,
   never skip silently, and never acknowledge the XMPP stanza early.
-- OMEMO persistence: only the OMEMO storage package touches its state files. Storage `_store`/`_delete` calls must be
-  durable before returning: encoded key path, temporary-file write and `fsync`, atomic replacement or deletion, then
-  parent-directory `fsync`. The state directory has restrictive permissions and a mandatory exclusive process lock.
+- OMEMO persistence: only the OMEMO storage package touches its state files; the durability, locking, permission,
+  key-encoding, and corruption-detection contract lives in `src/xmpp_api_bridge/omemo_storage/` (module docstring).
   Inbound OMEMO order is decrypt → build event JSON → await `PubAck` → acknowledge XMPP. Double Ratchet advancement
   makes recovering that crash boundary a Phase 5 requirement rather than an ordinary JetStream deduplication problem;
   the recovery contract lives in `docs/99-TODO.md`.
 - Single homes: all runtime configuration lives in `src/xmpp_api_bridge/config.py` (the module docstring
   defines the environment-access policy). All OMEMO key encoding and state-file operations live in the OMEMO storage
-  package. No other module reads environment variables, manipulates OMEMO files, or creates a second persistence path.
+  package (`src/xmpp_api_bridge/omemo_storage/`). No other module reads environment variables, manipulates OMEMO
+  files, or creates a second persistence path.
 - Single-account exclusivity: the bridge owns exactly one bot JID and never shares it with another client. The one
   logical downstream boundary in `00-Intro.md` does not authorize a second bridge or an independent second bot.
   Every startup overwrites the account's PEP device lists so only the current device remains: any other device on the
@@ -251,12 +251,13 @@ can report 100% while the integration suite exercises nothing against the real s
   `PubAck` / XMPP acknowledgement ordering against the real NATS and XMPP servers.
 
 Both gates are enforced independently and never merged into one number. The unit gate enforces its threshold from
-the first slice onward. While no integration-counted module exists yet (`config.py` and `main.py` are omitted from
-the integration report and no other module has landed), integration coverage legitimately collects no data: the
-integration enforcement step then passes with a loud warning instead of failing. Coverage's exit codes make the
-distinction mechanical (1 = "No data to report.", 2 = total below fail-under). That escape hatch is transitional:
-it must be removed once the first integration test produces coverage data, so a suite error that collects no data
-can never pass the gate silently; the removal task is tracked in [99-TODO.md](99-TODO.md).
+the first slice onward. While no integration test exercises integration-counted bridge code yet (`config.py` and
+`main.py` are omitted from the integration report, and `omemo_storage` has landed inside the counted scope but is
+not wired into any XMPP flow until the `xmpp/` wrapper registers the slixmpp-omemo plugin), integration coverage
+legitimately collects no data: the integration enforcement step then passes with a loud warning instead of failing.
+Coverage's exit codes make the distinction mechanical (1 = "No data to report.", 2 = total below fail-under). That
+escape hatch is transitional: it must be removed once the first integration test produces coverage data, so a suite
+error that collects no data can never pass the gate silently; the removal task is tracked in [99-TODO.md](99-TODO.md).
 
 ### Coverage rules for tests
 
