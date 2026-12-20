@@ -35,8 +35,8 @@ Transition rules: the ``mark_*`` and ``latch_*`` conditions are sticky and idemp
 latch, so a late PubAck, a NATS reconnect, or an XMPP reconnect cannot clear a terminal failure. Every NATS
 transport transition invalidates the previous stream validation, because readiness requires fresh validation for
 the current connection (docs/40-Health-Probe.md, NATS_UNAVAILABLE recovery column). A redundant report of an
-unchanged value is not a transition and preserves the recorded validation, so the reporting layer must report
-every observed loss and restoration rather than only reconnections.
+unchanged value is not a transition and preserves the recorded validation; the reporting discipline this requires
+from the transport layer is defined in docs/20-NATS-Producer.md (Publication Failure, Readiness, and Recovery).
 
 Concurrency contract: every method is synchronous and must be called on the bridge's single asyncio event loop
 (AGENTS.md, "Single event loop"). A transition completes without yielding, so snapshots and transitions are

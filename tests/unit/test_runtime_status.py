@@ -312,6 +312,26 @@ class StreamValidationTest(unittest.TestCase):
     owner.set_stream_validated(True)
     self.assertTrue(owner.snapshot().is_ready)
 
+  def test_explicit_false_validation_report_withdraws_readiness(self) -> None:
+    # The validator owns the validation result for the current connection and may withdraw it explicitly;
+    # readiness must follow the reported value in both directions.
+    owner = _ready_owner()
+    owner.set_stream_validated(False)
+    self.assertIs(owner.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+    owner.set_stream_validated(True)
+    self.assertTrue(owner.snapshot().is_ready)
+
+
+class RpcSubscriptionTest(unittest.TestCase):
+  def test_subscription_removal_withdraws_readiness_until_reinstalled(self) -> None:
+    # The RPC layer owns the installation condition (module docstring) and may retract it, for example to
+    # reinstall subscriptions after a reconnect; readiness must drop and return with the installation state.
+    owner = _ready_owner()
+    owner.set_rpc_subscriptions_installed(False)
+    self.assertIs(owner.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+    owner.set_rpc_subscriptions_installed(True)
+    self.assertTrue(owner.snapshot().is_ready)
+
 
 class TerminalLatchTest(unittest.TestCase):
   def test_repeated_latching_is_idempotent(self) -> None:
