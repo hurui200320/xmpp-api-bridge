@@ -191,9 +191,13 @@ successful late `PubAck` within the retry policy confirms the event and releases
 reported NATS transport loss enters the recoverable `NATS_UNAVAILABLE` state defined in
 [40-Health-Probe.md](40-Health-Probe.md), rather than being hidden as an ordinary pending timeout.
 
-The bridge MUST report every observed NATS transport loss and restoration individually, not only the reconnection
-event. An unreported loss preserves the previously validated state, so the bridge would remain READY across the
-actual outage and skip the fresh stream validation that recovery requires.
+The bridge MUST report every observed NATS transport loss and restoration individually, not only the corresponding
+restoration. An unreported loss preserves the previously validated state, so the bridge would remain READY across the
+actual outage and skip the fresh stream validation that recovery requires. A stream validation result belongs to the
+connection it was performed on: a validation that outlives its own connection, for example a validation task still in
+flight when the connection drops, MUST NOT be reported after the replacement connection's availability transition. The
+runtime status owner cannot distinguish connections and would otherwise accept the stale result as the fresh validation
+that recovery requires.
 
 Until a definitive `PubAck` arrives, the bridge MUST NOT acknowledge the source stanza as handled, skip the event, or
 claim that a particular delivery attempt was stored. Raw memory buffers are never presented as durable storage.

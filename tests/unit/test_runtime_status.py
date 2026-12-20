@@ -394,9 +394,9 @@ class ConcurrencyTest(unittest.IsolatedAsyncioTestCase):
     stop.set()
     # Every created task is joined before the test returns (AGENTS.md, "Coverage rules for tests").
     await asyncio.gather(*tasks)
-    # Deterministic epilogue: the transport's return reports no transition on top of the churn, which has
-    # already invalidated validation, and the required RPC subscriptions stay absent, so every settled state
-    # of the Phase 0 composition remains NOT_READY and UP.
+    # Deterministic epilogue: whatever value the toggle task stopped on, the churn has already invalidated the
+    # recorded validation, and the required RPC subscriptions stay absent, so the settled Phase 0 composition
+    # is NOT_READY and UP.
     owner.set_nats_transport_available(True)
     snapshot = owner.snapshot()
     self.assertTrue(snapshot.is_up)
