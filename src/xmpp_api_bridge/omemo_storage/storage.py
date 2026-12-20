@@ -24,11 +24,12 @@ Envelope format
 ===============
 
 A value file contains one compact UTF-8 JSON object ``{"format": 1, "key": ..., "value": ...}``. Loading
-validates the exact field set, the format version, and the embedded key; anything else — invalid UTF-8, invalid
-JSON, a wrong shape, an unknown format version, widened file permissions — raises ``OmemoStorageStateError``
-rather than degrading into a missing key. Serialization rejects NaN and Infinity floats (``allow_nan=False``),
-which JSON cannot represent; a value that cannot be represented is a caller bug and fails loudly without
-writing anything.
+validates the exact field set, the format version, and the embedded key, and rejects NaN and Infinity
+literals; anything else — invalid UTF-8, invalid JSON, a wrong shape, an unknown format version, widened
+file permissions — raises ``OmemoStorageStateError`` rather than degrading into a missing key. Both
+serialization (``allow_nan=False``) and loading reject NaN and Infinity because JSON cannot represent them:
+a value that cannot be represented is a caller bug and fails loudly without writing anything, and a planted
+literal of that kind is corrupt state.
 
 Durability contract
 ===================
@@ -36,7 +37,9 @@ Durability contract
 ``_store`` and ``_delete`` complete their filesystem work before returning (AGENTS.md, "OMEMO persistence"): a
 fresh temporary file is written and fsynced in the state directory itself, ``os.replace`` atomically replaces
 the committed file (or ``os.unlink`` removes it), and the parent directory is fsynced so the rename or removal
-survives a power failure. Deleting a missing key is idempotent success. A hard crash can leave an unused
+survives a power failure. Creating the state directory or the lock file syncs the respective parent directory
+as well, so the directory entries themselves survive a crash immediately after first startup. Deleting a
+missing key is idempotent success. A hard crash can leave an unused
 ``.tmp-`` file behind; such leftovers are inert — loads only ever read the committed digest-named files — and
 are never cleaned up by later stores, because scanning the directory would race with concurrent stores. If the
 state directory disappears under the running lock, every operation fails loudly instead of silently degrading
@@ -50,15 +53,20 @@ the instance's whole lifetime. flock locks belong to the open file description, 
 storage instance in the same process conflicts exactly like a second process; POSIX record locks are unusable
 here because they are per-process and silently released by any close of the file. A lock conflict raises
 ``OmemoStorageUnavailableError``; ``close`` releases the lock, is idempotent, and reopening afterwards is clean.
+Because exclusivity depends on the lock file's directory entry surviving, every operation re-verifies that the
+held descriptor still refers to ``storage.lock`` at its original path: a lock file removed or replaced under a
+live holder fails that operation loudly instead of silently admitting a second instance.
 
 Permissions
 ===========
 
-The state directory is created with mode 0700 (forced explicitly after creation, because ``mkdir`` masks the
-mode with the process umask) and every file inside is created with mode 0600. An existing directory or file
-with group or other access is rejected loudly instead of being silently repaired: remediation belongs to the
-operator, and silently widening or narrowing permissions could mask a security incident. The configured path is
-trusted operator configuration, so no symlink hardening is attempted.
+The state directory is created with mode 0700 and every file inside is forced to mode 0600 via ``fchmod``:
+creation-time mode arguments are masked by the process umask, so the exact modes are always forced explicitly.
+An existing directory or value file with group or other access is rejected loudly instead of being silently
+repaired: remediation belongs to the operator, and silently widening or narrowing permissions could mask a
+security incident. The lock file is the exception: it carries no state (only a diagnostic pid), so its mode is
+forced back to 0600 at every open. The configured path is trusted operator configuration, so no symlink
+hardening is attempted.
 
 Concurrency
 ===========
@@ -84,7 +92,7 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from omemo.storage import Just, Maybe, Nothing, Storage, StorageException
 from omemo.types import JSONType
@@ -120,7 +128,13 @@ class OmemoStorageUnavailableError(OmemoStorageError):
 
 def _value_file_name(key: str) -> str:
   """Map an arbitrary storage key to its fixed-size, traversal-proof committed file name."""
-  return f"{hashlib.sha256(key.encode()).hexdigest()}{_VALUE_FILE_SUFFIX}"
+  try:
+    encoded = key.encode()
+  except UnicodeEncodeError as exc:
+    # Lone surrogates cannot be UTF-8 encoded; the library contract requires StorageException subclasses,
+    # so an unencodable key fails as a typed error exactly like an unrepresentable value.
+    raise OmemoStorageError(f"the storage key {key!r} is not encodable as UTF-8") from exc
+  return f"{hashlib.sha256(encoded).hexdigest()}{_VALUE_FILE_SUFFIX}"
 
 
 def _serialize_envelope(key: str, value: JSONType) -> bytes:
@@ -134,6 +148,11 @@ def _serialize_envelope(key: str, value: JSONType) -> bytes:
     raise OmemoStorageError(f"the value stored for key {key!r} is not representable as JSON") from exc
 
 
+def _reject_json_constant(constant: str) -> NoReturn:
+  """Reject a NaN or Infinity literal; ``json.loads`` calls this hook for them (RFC JSON has no such values)."""
+  raise ValueError(f"{constant} literals are not representable in JSON")
+
+
 def _parse_envelope(key: str, raw: bytes) -> JSONType:
   """Decode and validate one stored value envelope; every violation is a loud ``OmemoStorageStateError``."""
   try:
@@ -141,8 +160,9 @@ def _parse_envelope(key: str, raw: bytes) -> JSONType:
   except UnicodeDecodeError as exc:
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid UTF-8") from exc
   try:
-    document: Any = json.loads(text)
-  except json.JSONDecodeError as exc:
+    document: Any = json.loads(text, parse_constant=_reject_json_constant)
+  except ValueError as exc:
+    # ValueError covers both json.JSONDecodeError and the NaN/Infinity rejection of _reject_json_constant.
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not valid JSON") from exc
   if not isinstance(document, dict):
     raise OmemoStorageStateError(f"the stored state for key {key!r} is not a value envelope")
@@ -168,15 +188,18 @@ def _parse_envelope(key: str, raw: bytes) -> JSONType:
   return cast("JSONType", entries["value"])
 
 
-def _ensure_state_directory(state_dir: Path) -> None:
+def _ensure_state_directory(state_dir: Path) -> bool:
   """Create the state directory with restrictive permissions, or validate an existing one.
 
   A freshly created directory is forced to 0700 because ``mkdir`` masks its mode with the process umask. An
   existing directory is never modified: unsafe permissions fail startup loudly instead of being silently
-  repaired, because remediation belongs to the operator (module docstring, "Permissions").
+  repaired, because remediation belongs to the operator (module docstring, "Permissions"). Returns whether
+  this call created the directory, so the caller can sync the parent for the new entry's durability.
   """
+  created = False
   try:
     os.mkdir(state_dir, _STATE_DIR_MODE)
+    created = True
   except FileExistsError:
     pass
   except OSError as exc:
@@ -192,6 +215,7 @@ def _ensure_state_directory(state_dir: Path) -> None:
         f"cannot restrict the permissions of the OMEMO state directory {state_dir}: {exc.strerror}"
       ) from exc
   _check_state_directory(state_dir)
+  return created
 
 
 def _check_state_directory(state_dir: Path) -> None:
@@ -229,7 +253,12 @@ def _acquire_lock(lock_path: Path) -> int:
         f"cannot lock the OMEMO storage lock file {lock_path}: {exc.strerror}"
       ) from exc
     try:
-      # Diagnostic content only: lock ownership is kernel state, not this file's content.
+      # Prove the locked inode is still the one at the directory entry before initializing it: a file
+      # replaced between open and flock must fail the acquisition (module docstring, "Exclusive lock").
+      _verify_lock_ownership(lock_fd, lock_path.parent)
+      # Diagnostic content only: lock ownership is kernel state, not this file's content. The fchmod forces
+      # the mode because os.open masks it with the process umask (module docstring, "Permissions").
+      os.fchmod(lock_fd, _STATE_FILE_MODE)
       os.ftruncate(lock_fd, 0)
       os.write(lock_fd, f"{os.getpid()}\n".encode())
       os.fsync(lock_fd)
@@ -251,30 +280,59 @@ def _release_lock(lock_fd: int) -> None:
     os.close(lock_fd)
 
 
-def _fsync_directory(state_dir: Path) -> None:
-  """fsync the state directory so a preceding rename or unlink survives a power failure."""
+def _verify_lock_ownership(lock_fd: int, state_dir: Path) -> None:
+  """Re-verify that the held descriptor still refers to the lock file at its directory entry.
+
+  Deleting and recreating ``storage.lock`` under a live holder would otherwise let a second instance lock the
+  replacement inode and run concurrently (module docstring, "Exclusive lock"). The inode number alone could
+  theoretically collide after reuse, so the identity comparison includes the device and the change time.
+  """
+  lock_path = state_dir / _LOCK_FILE_NAME
   try:
-    directory_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    entry = os.stat(lock_path)
+    held = os.fstat(lock_fd)
+  except OSError as exc:
+    raise OmemoStorageUnavailableError(
+      f"the OMEMO storage lock file {lock_path} disappeared while the storage holds its exclusive lock"
+    ) from exc
+  held_identity = (held.st_dev, held.st_ino, held.st_ctime_ns)
+  entry_identity = (entry.st_dev, entry.st_ino, entry.st_ctime_ns)
+  if held_identity != entry_identity:
+    raise OmemoStorageUnavailableError(
+      f"the OMEMO storage lock file {lock_path} was replaced while the storage holds its exclusive lock; "
+      "a second storage instance may hold the replacement"
+    )
+
+
+def _fsync_directory(directory: Path) -> None:
+  """fsync a directory so a preceding create, rename, or unlink inside it survives a power failure."""
+  try:
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
   except OSError as exc:  # pragma: no cover - race-only: the directory cannot vanish between the rename and here
     raise OmemoStorageUnavailableError(
-      f"cannot open the OMEMO state directory {state_dir} for its durability sync: {exc.strerror}"
+      f"cannot open the directory {directory} for its durability sync: {exc.strerror}"
     ) from exc
   try:
     os.fsync(directory_fd)
   except OSError as exc:
     raise OmemoStorageUnavailableError(
-      f"cannot flush the OMEMO state directory {state_dir} to stable storage: {exc.strerror}"
+      f"cannot flush the directory {directory} to stable storage: {exc.strerror}"
     ) from exc
   finally:
     os.close(directory_fd)
 
 
-def _load_sync(key: str, state_dir: Path, path: Path) -> Maybe[JSONType]:
+def _load_sync(key: str, state_dir: Path, path: Path, lock_fd: int) -> Maybe[JSONType]:
   """Read and validate one committed value file; a missing file is a missing key, everything else is loud."""
+  _verify_lock_ownership(lock_fd, state_dir)
   try:
     file_stat = os.stat(path)
   except FileNotFoundError as exc:
-    if not state_dir.is_dir():
+    # A missing value file is a missing key — unless the whole state directory vanished under the lock, which
+    # must fail loudly like every other operation instead of reporting silent idempotent success. The
+    # lock-ownership check above already fails loudly in that case; this branch only covers the window
+    # between that check and the stat call, so it is race-only.
+    if not state_dir.is_dir():  # pragma: no cover - race-only, see comment above
       raise OmemoStorageUnavailableError(
         f"the OMEMO state directory {state_dir} disappeared while the storage holds its exclusive lock"
       ) from exc
@@ -290,8 +348,9 @@ def _load_sync(key: str, state_dir: Path, path: Path) -> Maybe[JSONType]:
   return Just(_parse_envelope(key, raw))
 
 
-def _store_sync(key: str, state_dir: Path, path: Path, value: JSONType) -> None:
+def _store_sync(key: str, state_dir: Path, path: Path, value: JSONType, lock_fd: int) -> None:
   """Durably write one value: temporary file, file fsync, atomic replace, directory fsync."""
+  _verify_lock_ownership(lock_fd, state_dir)
   payload = _serialize_envelope(key, value)
   try:
     temp_fd, temp_name = tempfile.mkstemp(dir=state_dir, prefix=_TEMP_FILE_PREFIX, suffix=_VALUE_FILE_SUFFIX)
@@ -301,7 +360,19 @@ def _store_sync(key: str, state_dir: Path, path: Path, value: JSONType) -> None:
     ) from exc
   temp_path = Path(temp_name)
   try:
-    with os.fdopen(temp_fd, "wb") as handle:
+    # mkstemp masks the file mode with the process umask; force the exact mode (module docstring, "Permissions").
+    os.fchmod(temp_fd, _STATE_FILE_MODE)
+    # os.fdopen takes ownership of the descriptor on success; on failure it must be closed here so nothing leaks.
+    handle = os.fdopen(temp_fd, "wb")
+  except OSError as exc:
+    os.close(temp_fd)
+    with contextlib.suppress(OSError):
+      os.unlink(temp_path)
+    raise OmemoStorageUnavailableError(
+      f"cannot prepare the temporary state file in the OMEMO state directory {state_dir}: {exc.strerror}"
+    ) from exc
+  try:
+    with handle:
       handle.write(payload)
       handle.flush()
       os.fsync(handle.fileno())
@@ -313,14 +384,17 @@ def _store_sync(key: str, state_dir: Path, path: Path, value: JSONType) -> None:
   _fsync_directory(state_dir)
 
 
-def _delete_sync(state_dir: Path, path: Path) -> None:
+def _delete_sync(state_dir: Path, path: Path, lock_fd: int) -> None:
   """Durably remove one value file; deleting a missing key is idempotent success (library contract)."""
+  _verify_lock_ownership(lock_fd, state_dir)
   try:
     os.unlink(path)
   except FileNotFoundError as exc:
-    # A missing value file is a missing key — unless the whole state directory vanished under the lock,
-    # which must fail loudly like every other operation instead of reporting silent idempotent success.
-    if not state_dir.is_dir():
+    # A missing value file is a missing key — unless the whole state directory vanished under the lock, which
+    # must fail loudly like every other operation instead of reporting silent idempotent success. The
+    # lock-ownership check above already fails loudly in that case; this branch only covers the window
+    # between that check and the unlink call, so it is race-only.
+    if not state_dir.is_dir():  # pragma: no cover - race-only, see comment above
       raise OmemoStorageUnavailableError(
         f"the OMEMO state directory {state_dir} disappeared while the storage holds its exclusive lock"
       ) from exc
@@ -332,8 +406,14 @@ def _delete_sync(state_dir: Path, path: Path) -> None:
 
 def _open_state(state_dir: Path) -> int:
   """Recover or create the state directory and take the mandatory exclusive lock; returns the lock descriptor."""
-  _ensure_state_directory(state_dir)
-  return _acquire_lock(state_dir / _LOCK_FILE_NAME)
+  if _ensure_state_directory(state_dir):
+    # A freshly created directory's own entry must be synced so a crash right after first startup cannot lose
+    # the entire state directory (module docstring, "Durability contract").
+    _fsync_directory(state_dir.parent)
+  lock_fd = _acquire_lock(state_dir / _LOCK_FILE_NAME)
+  # Sync the lock file's directory entry for the same reason.
+  _fsync_directory(state_dir)
+  return lock_fd
 
 
 class OmemoStorage(Storage):
@@ -359,7 +439,11 @@ class OmemoStorage(Storage):
     return cls(state_dir, lock_fd)
 
   async def close(self) -> None:
-    """Release the exclusive lock and close the descriptor; idempotent, so cleanup paths may call it twice."""
+    """Release the exclusive lock and close the descriptor; idempotent, so cleanup paths may call it twice.
+
+    The caller must drain all in-flight operations first: the release runs on a worker thread and can
+    otherwise overlap a pending write.
+    """
     if self._lock_fd is None:
       return
     lock_fd = self._lock_fd
@@ -367,24 +451,25 @@ class OmemoStorage(Storage):
     await asyncio.to_thread(_release_lock, lock_fd)
     _LOGGER.debug("OMEMO storage lock released at %s", self._state_dir)
 
-  def _ensure_open(self) -> None:
-    """Reject use of a closed storage loudly; the lock descriptor's presence proves ownership."""
+  def _ensure_open(self) -> int:
+    """Reject use of a closed storage loudly and return the held lock descriptor for ownership checks."""
     if self._lock_fd is None:
       raise OmemoStorageError("the OMEMO storage is closed and cannot be used anymore")
+    return self._lock_fd
 
   async def _load(self, key: str) -> Maybe[JSONType]:
     """Load one value; a missing key returns Nothing while corrupt or unsafe state raises loudly."""
-    self._ensure_open()
-    return await asyncio.to_thread(_load_sync, key, self._state_dir, self._state_dir / _value_file_name(key))
+    lock_fd = self._ensure_open()
+    return await asyncio.to_thread(_load_sync, key, self._state_dir, self._state_dir / _value_file_name(key), lock_fd)
 
   async def _store(self, key: str, value: JSONType) -> None:
     """Durably store one value before returning (AGENTS.md, "OMEMO persistence")."""
-    self._ensure_open()
+    lock_fd = self._ensure_open()
     path = self._state_dir / _value_file_name(key)
-    await asyncio.to_thread(_store_sync, key, self._state_dir, path, value)
+    await asyncio.to_thread(_store_sync, key, self._state_dir, path, value, lock_fd)
 
   async def _delete(self, key: str) -> None:
     """Durably delete one value before returning; deleting a missing key is idempotent success."""
-    self._ensure_open()
+    lock_fd = self._ensure_open()
     path = self._state_dir / _value_file_name(key)
-    await asyncio.to_thread(_delete_sync, self._state_dir, path)
+    await asyncio.to_thread(_delete_sync, self._state_dir, path, lock_fd)

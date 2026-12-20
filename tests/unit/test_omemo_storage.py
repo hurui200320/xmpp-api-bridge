@@ -13,6 +13,7 @@ library's base-class cache would otherwise serve the previous in-memory value wi
 
 import asyncio
 import errno
+import fcntl
 import json
 import os
 import shutil
@@ -164,6 +165,17 @@ class RoundTripTest(_StorageTestCase):
       for index, key in enumerate(keys):
         _assert_just(self, await storage.load(key), {"index": index})
 
+  async def test_unencodable_key_fails_as_a_typed_error(self) -> None:
+    # A key with lone surrogates cannot be UTF-8 encoded into a file name; the library contract requires
+    # StorageException subclasses, so this must not escape as a raw UnicodeEncodeError.
+    async with _OpenStorage(self._config()) as storage:
+      with self.assertRaises(OmemoStorageError):
+        await storage.store("\ud800", 1)
+      with self.assertRaises(OmemoStorageError):
+        await storage.load("\ud800")
+      with self.assertRaises(OmemoStorageError):
+        await storage.delete("\ud800")
+
 
 class LayoutAndPermissionsTest(_StorageTestCase):
   async def test_state_directory_is_created_owner_only(self) -> None:
@@ -194,9 +206,11 @@ class LayoutAndPermissionsTest(_StorageTestCase):
     )
 
   async def test_hostile_umask_cannot_weaken_the_created_modes(self) -> None:
-    # mkdir masks its mode with the process umask, which can strip the owner-execute bit; the implementation
-    # must force the exact modes anyway. The process-wide umask is restored before the test returns.
-    old_umask = os.umask(0o077)
+    # mkdir, mkstemp, and os.open mask their mode arguments with the process umask, so a umask that strips
+    # owner bits — unlike the common group/other-only umasks, which weaken nothing here — would leave every
+    # created mode empty; the implementation must force the exact modes anyway. The process-wide umask is
+    # restored before the test returns.
+    old_umask = os.umask(0o707)
     try:
       async with _OpenStorage(self._config()) as storage:
         await storage.store("k", 1)
@@ -204,6 +218,7 @@ class LayoutAndPermissionsTest(_StorageTestCase):
       os.umask(old_umask)
     self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
     self.assertEqual(stat.S_IMODE((self.state_dir / _value_file_name("k")).stat().st_mode), 0o600)
+    self.assertEqual(stat.S_IMODE((self.state_dir / _LOCK_FILE_NAME).stat().st_mode), 0o600)
 
 
 class PermissionRejectionTest(_StorageTestCase):
@@ -294,6 +309,12 @@ class CorruptStateTest(_StorageTestCase):
     self._write_raw("k", json.dumps({"format": True, "key": "k", "value": 1}).encode())
     await self._assert_load_rejected("k")
 
+  async def test_nan_literal_in_a_planted_file_is_rejected(self) -> None:
+    # json.loads accepts NaN/Infinity literals by default, but they are not JSON; a planted literal is
+    # corrupt state, symmetric with the writer-side allow_nan=False rejection.
+    self._write_raw("k", b'{"format": 1, "key": "k", "value": NaN}')
+    await self._assert_load_rejected("k")
+
   async def test_missing_envelope_fields_are_rejected(self) -> None:
     self._write_raw("k", json.dumps({"format": 1, "key": "k"}).encode())
     await self._assert_load_rejected("k")
@@ -373,6 +394,44 @@ class LockLifecycleTest(_StorageTestCase):
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", 1)
 
+  async def test_removed_or_recreated_lock_file_fails_operations_loudly(self) -> None:
+    # Deleting the lock file under a live holder would otherwise let a second instance lock a fresh inode and
+    # run concurrently; every operation must re-verify that the held descriptor still refers to the directory
+    # entry and fail loudly instead (module docstring, "Exclusive lock").
+    lock_path = self.state_dir / _LOCK_FILE_NAME
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("stored", {"v": 1})
+      lock_path.unlink()
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.store("stored", {"v": 2})
+      with self.assertRaises(OmemoStorageUnavailableError):
+        # A key the base-class cache never saw, so the load really reaches the filesystem.
+        await storage.load("never/cached")
+      # A recreated lock file is a different inode: the held descriptor no longer matches the entry.
+      lock_path.write_bytes(b"recreated by a second instance\n")
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.load("never/cached")
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await storage.delete("stored")
+
+  async def test_lock_replaced_during_acquisition_is_rejected(self) -> None:
+    # Fault injection: replacing the lock file between open and flock cannot be triggered on a real
+    # filesystem hermetically; the wrapper performs the real flock, then simulates the replacement.
+    real_flock = fcntl.flock
+    lock_path = self.state_dir / _LOCK_FILE_NAME
+
+    def flock_then_replace(fd: int, code: int) -> None:
+      real_flock(fd, code)
+      lock_path.unlink()
+      lock_path.write_bytes(b"replaced during acquisition\n")
+
+    with mock.patch("fcntl.flock", new=flock_then_replace):
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    # The failed open must leave a lockable state behind: normal opening and locking still work afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
 
 class DurabilityAndAtomicityTest(_StorageTestCase):
   async def test_store_orders_file_sync_replace_then_directory_sync(self) -> None:
@@ -390,6 +449,33 @@ class DurabilityAndAtomicityTest(_StorageTestCase):
     source, target = replace.calls[0]
     self.assertTrue(Path(str(source)).name.startswith(_TEMP_FILE_PREFIX))
     self.assertEqual(Path(str(target)), self.state_dir / _value_file_name("k"))
+
+  async def test_open_syncs_the_created_directory_entries(self) -> None:
+    # Recording wrappers call through to the real syscalls (see module docstring); they exist because
+    # directory-entry durability cannot be observed from user space in any other way.
+    events: list[str] = []
+    fsync = _SyscallRecorder("fsync", os.fsync, events)
+    with mock.patch("os.fsync", new=fsync):
+      storage = await OmemoStorage.open(self._config())
+      await storage.close()
+    # A fresh open syncs three entries: the new state directory into its parent, the lock file's data, and
+    # the lock file's entry into the state directory (module docstring, "Durability contract").
+    self.assertEqual(events, ["fsync", "fsync", "fsync"])
+
+  async def test_failed_temp_file_preparation_cleans_up_and_leaks_no_descriptor(self) -> None:
+    # Fault injection: an fdopen failure on a fresh mkstemp descriptor cannot be triggered on a real
+    # filesystem hermetically; the real syscall is replaced only for the failing call.
+    def failing_fdopen(fd: int, mode: str) -> object:
+      raise OSError(errno.EIO, "simulated fdopen failure")
+
+    with mock.patch("os.fdopen", new=failing_fdopen):
+      async with _OpenStorage(self._config()) as storage:
+        with self.assertRaises(OmemoStorageUnavailableError):
+          await storage.store("k", {"v": 1})
+        self.assertFalse(any(entry.name.startswith(_TEMP_FILE_PREFIX) for entry in self.state_dir.iterdir()))
+    # The failed attempt leaked no descriptor or temp file: storing still works afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", {"v": 2})
 
   async def test_delete_unlinks_then_directory_syncs(self) -> None:
     events: list[str] = []
@@ -443,6 +529,7 @@ class DurabilityAndAtomicityTest(_StorageTestCase):
     async with _OpenStorage(self._config()) as storage:
       _assert_just(self, await storage.load("k"), {"v": 1})
 
+  @unittest.skipIf(os.geteuid() == 0, "the kernel does not enforce permission bits for the root user")
   async def test_unwritable_directory_fails_store_and_delete_loudly(self) -> None:
     async with _OpenStorage(self._config()) as storage:
       await storage.store("keep", {"v": 1})
