@@ -296,6 +296,22 @@ class StreamValidationTest(unittest.TestCase):
     owner.set_stream_validated(True)
     self.assertTrue(owner.snapshot().is_ready)
 
+  def test_redundant_transport_reports_keep_the_recorded_validation(self) -> None:
+    # Only an actual availability transition invalidates validation (module docstring, Transition rules): a
+    # reporting layer that re-reports the unchanged value must not knock a ready bridge out of READY.
+    owner = _ready_owner()
+    owner.set_nats_transport_available(True)
+    self.assertTrue(owner.snapshot().is_ready)
+    # Each loss and restoration is a real transition and invalidates the previous validation again.
+    owner.set_nats_transport_available(False)
+    self.assertIs(owner.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+    owner.set_nats_transport_available(False)
+    self.assertIs(owner.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+    owner.set_nats_transport_available(True)
+    self.assertIs(owner.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+    owner.set_stream_validated(True)
+    self.assertTrue(owner.snapshot().is_ready)
+
 
 class TerminalLatchTest(unittest.TestCase):
   def test_repeated_latching_is_idempotent(self) -> None:
@@ -358,8 +374,9 @@ class ConcurrencyTest(unittest.IsolatedAsyncioTestCase):
     stop.set()
     # Every created task is joined before the test returns (AGENTS.md, "Coverage rules for tests").
     await asyncio.gather(*tasks)
-    # Deterministic epilogue: the transport returns, but that transition cleared validation and the required
-    # RPC subscriptions stay absent, so the Phase 0 composition remains NOT_READY and UP.
+    # Deterministic epilogue: the transport's return reports no transition on top of the churn, which has
+    # already invalidated validation, and the required RPC subscriptions stay absent, so every settled state
+    # of the Phase 0 composition remains NOT_READY and UP.
     owner.set_nats_transport_available(True)
     snapshot = owner.snapshot()
     self.assertTrue(snapshot.is_up)

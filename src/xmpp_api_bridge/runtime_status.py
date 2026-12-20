@@ -34,7 +34,9 @@ same precedence paragraph includes a required-RPC installation gap while the tra
 Transition rules: the ``mark_*`` and ``latch_*`` conditions are sticky and idempotent, and no API clears a
 latch, so a late PubAck, a NATS reconnect, or an XMPP reconnect cannot clear a terminal failure. Every NATS
 transport transition invalidates the previous stream validation, because readiness requires fresh validation for
-the current connection (docs/40-Health-Probe.md, NATS_UNAVAILABLE recovery column).
+the current connection (docs/40-Health-Probe.md, NATS_UNAVAILABLE recovery column). A redundant report of an
+unchanged value is not a transition and preserves the recorded validation, so the reporting layer must report
+every observed loss and restoration rather than only reconnections.
 
 Concurrency contract: every method is synchronous and must be called on the bridge's single asyncio event loop
 (AGENTS.md, "Single event loop"). A transition completes without yielding, so snapshots and transitions are
@@ -144,9 +146,10 @@ class RuntimeStatus:
     self._storage_ready = True
 
   def set_nats_transport_available(self, available: bool) -> None:
-    """Record NATS transport availability; any transition invalidates the previous stream validation."""
+    """Record NATS transport availability; only a real value transition invalidates the previous validation."""
+    if self._nats_transport_available != available:
+      self._stream_validated = False
     self._nats_transport_available = available
-    self._stream_validated = False
 
   def set_stream_validated(self, validated: bool) -> None:
     """Record the expected-stream validation result for the current NATS connection."""
