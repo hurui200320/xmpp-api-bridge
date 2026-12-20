@@ -22,7 +22,7 @@ from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
 
 # White-box test module: the digit-bound boundary tests intentionally pin the module's internal constant
 # (AGENTS.md, "Module boundaries"), so importing its private name is deliberate here.
-from xmpp_api_bridge.probe.listener import (  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.probe.listener import (
   _MAX_CONTENT_LENGTH_DIGITS,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
 )
 from xmpp_api_bridge.runtime_status import (
@@ -127,7 +127,7 @@ async def _wait_for_probe_handlers() -> None:
 
 
 async def _read_reply(reader: asyncio.StreamReader) -> bytes:
-  """Read until the server half-closes; a reset only ends the stream (listener module docstring)."""
+  """Read until the server half-closes; a reset only ends the stream (docs/40-Health-Probe.md)."""
   chunks: list[bytes] = []
   while True:
     try:

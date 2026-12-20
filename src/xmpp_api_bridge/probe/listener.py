@@ -13,38 +13,27 @@ tree (AGENTS.md, "Immutable config objects").
 Wire contract
 =============
 
-docs/40-Health-Probe.md is the design source of truth for the endpoints, JSON bodies, headers, and transport
-limits, including the finalized wire decisions (evaluation order, versions, header rules, error-response shapes,
-close protocol, and admission rejection); this module implements exactly that:
+docs/40-Health-Probe.md (Minimal HTTP Contract) is the design source of truth for the endpoints, JSON bodies,
+evaluation order, versions, header rules, error-response shapes, close protocol, and admission rejection; this
+module implements exactly that. Only the implementation mechanics are recorded here:
 
-- The request head is read until the CRLFCRLF terminator with the stream limit set to ``max_request_bytes``:
-  an over-long or unterminated head surfaces as ``LimitOverrunError`` and is answered with 400, while a read
-  timeout or a peer hangup closes the connection without a response (both outcomes are permitted by the
-  document).
-- Requests are evaluated in the fixed order and with the header rules of docs/40-Health-Probe.md (Minimal HTTP
-  Contract): everything is a raw-byte comparison against the two literal routes and the two accepted versions,
-  with no decoding and no echo of request-derived content.
-- Each connection serves exactly one request; pipelined bytes are never interpreted. After the response is
-  flushed, the write side is half-closed so the client reliably observes response-then-EOF, and any remaining
-  unread request bytes (declared bodies, pipelined requests) are drained and discarded until the peer closes
-  or the connection deadline expires: closing a socket that still holds unread receive data sends a reset,
-  and a reset discards the response the client has not read yet. A connection that is closed without a
-  response (timeout, incomplete request, admission rejection, provider failure) closes directly because the
-  client has nothing to lose.
-- Admission is bounded: the connection callback is synchronous and, while ``max_pending_connections`` requests
-  are already in flight or the listener is stopping, closes the new connection immediately without a response,
-  so excess load never spawns a task; the kernel backlog is set to the same bound. A handler task that times
-  out or fails closes its own connection and never takes the listener down; a failing status provider is a
-  handler failure, so its connection is closed without a fabricated response.
+- The request head is read until the CRLFCRLF terminator with the stream limit set to ``max_request_bytes``, so
+  an over-long or unterminated head surfaces as ``LimitOverrunError`` and is answered with 400.
+- Routes and versions are matched as raw request bytes against the literal values below: no decoding, and no
+  echo of request-derived content in any response.
+- The connection callback is synchronous: while ``max_pending_connections`` requests are in flight or the
+  listener is stopping, the new connection is closed without spawning a task, and the kernel backlog is set to
+  the same bound.
+- A handler task that times out or fails closes only its own connection, so the listener survives; a failing
+  status provider is a handler failure, and its connection closes without a fabricated response.
 
 Lifecycle
 =========
 
-``start`` binds the listener; a bind failure raises ``ProbeListenerError`` because the promised operational
-interface cannot be provided (docs/40-Health-Probe.md, Listener and Lifecycle) and is fatal at the composition
-root. ``stop`` stops admission, closes the listening socket, and waits for the in-flight handlers, whose
-per-connection ``read_timeout_seconds`` deadline bounds the drain; it is idempotent. A listener instance is
-single-use: a stopped listener cannot be started again.
+``start`` binds the listener; a bind failure raises ``ProbeListenerError`` and is fatal at the composition root
+(docs/40-Health-Probe.md, Listener and Lifecycle). ``stop`` stops admission, closes the listening socket, and
+waits for the in-flight handlers, whose per-connection ``read_timeout_seconds`` deadline bounds the drain; it
+is idempotent. A listener instance is single-use: a stopped listener cannot be started again.
 
 Public API: ``ProbeListener`` and ``ProbeListenerError``.
 """
@@ -110,8 +99,8 @@ def _is_token(name: bytes) -> bool:
 def _parse_request_head(head: bytes, *, max_header_count: int) -> bytes:
   """Validate one request head and return the probe route; raise ``_RequestRejected`` for every other outcome.
 
-  The evaluation order follows the wire contract in the module docstring: request-line shape, version, method,
-  path, then the header-level rules.
+  The evaluation order follows docs/40-Health-Probe.md (Minimal HTTP Contract): request-line shape, version,
+  method, path, then the header-level rules.
   """
   lines = head.removesuffix(_HEAD_TERMINATOR).split(b"\r\n")
   request_line = lines[0].split(_REQUEST_LINE_SEPARATOR)
@@ -163,7 +152,7 @@ def _response_bytes(status: tuple[int, str], body: bytes, *, allow_header: bool)
 
 
 class ProbeListener:
-  """Bounded minimal HTTP listener for /health and /ready; the module docstring defines the full contract."""
+  """Bounded minimal HTTP listener for /health and /ready; the wire contract lives in docs/40-Health-Probe.md."""
 
   def __init__(self, config: ProbeConfig, status: RuntimeStatusProvider) -> None:
     self._config = config
@@ -227,7 +216,8 @@ class ProbeListener:
     try:
       try:
         # One connection occupies at most one admission slot for at most read_timeout_seconds in total,
-        # covering the request read, the response write, and the post-response drain (module docstring).
+        # covering the request read, the response write, and the post-response drain (the connection deadline
+        # of docs/40-Health-Probe.md, Minimal HTTP Contract).
         async with asyncio.timeout(self._config.read_timeout_seconds):
           await self._serve_one_request(reader, writer)
       except TimeoutError:
@@ -257,9 +247,8 @@ class ProbeListener:
       status, body, allow_header = _HTTP_BAD_REQUEST, b"", False
     writer.write(_response_bytes(status, body, allow_header=allow_header))
     await writer.drain()
-    # Half-close so the client reliably observes response-then-EOF, then discard whatever unread request
-    # bytes remain (declared bodies, pipelined requests) until the peer closes or the deadline expires, so
-    # the final close never resets the client's receive path (module docstring, wire contract).
+    # Half-close (the client observes response-then-EOF), then drain unread request bytes so the final close
+    # never resets a client that has not read its response yet (docs/40-Health-Probe.md, Minimal HTTP Contract).
     writer.write_eof()
     while await reader.read(_DRAIN_CHUNK_BYTES):
       pass
