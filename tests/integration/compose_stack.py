@@ -69,6 +69,11 @@ class ComposeStack:
   holds only disposable test data — then starts both services from the
   current files. The stack stays up for the whole process and is wiped again
   at exit (teardown), unless XMPP_TEST_KEEP=1 keeps it for debugging.
+
+  All lifecycle use in a process goes through the single get_stack()
+  instance. Separately constructed instances exist for this module's own
+  tests; they must never be used alongside the shared one, because their
+  ensure_started() treats the running stack as a leftover and wipes it.
   """
 
   def __init__(self) -> None:
@@ -117,8 +122,13 @@ class ComposeStack:
     up = self.compose("up", "-d", "--quiet-pull", timeout=300.0)
     if up.returncode != 0:
       # `up` may have started some services before failing; never leak them.
-      self._wipe(reason="failed docker compose up")
-      raise RuntimeError(f"docker compose up failed: {up.stderr.decode(errors='replace')}")
+      message = f"docker compose up failed: {up.stderr.decode(errors='replace')}"
+      try:
+        self._wipe(reason="failed docker compose up")
+      except RuntimeError as wipe_error:
+        # Surface the original `up` error too: it is the more useful diagnostic.
+        raise RuntimeError(f"{message}; wiping the partial stack also failed: {wipe_error}") from wipe_error
+      raise RuntimeError(message)
     self._started = True
     if not self._teardown_registered:
       atexit.register(self.teardown)

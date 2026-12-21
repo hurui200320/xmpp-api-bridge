@@ -159,3 +159,23 @@ coverage still legitimately reports no data. When the `xmpp/` wrapper registers 
 against this storage, add integration tests that drive the storage through the real XMPP stack and remove the
 exit-1 branch in the same change, so the gate fails unconditionally on missing data from then on and cannot
 silently lose the new module's coverage.
+
+## Concurrent Integration Runs: Random Compose Project Name and Ports
+
+The test stack currently runs under the fixed compose project name `xmppbridge-test` with fixed `127.0.0.1` host
+port bindings (`tests/xmpp_server/compose.yaml`), so one host supports exactly one integration run at a time; a
+second concurrent run wipes the first one's stack mid-run (`tests/xmpp_server/README.md`, "Test-owned
+lifecycle"). The current single-issue-per-host development workflow does not hit this, and both fixtures read
+the fixed port constants (`tests/integration/nats_server.py`, `tests/integration/xmpp_server.py`), so the
+change is deliberately deferred until concurrent runs become a real workflow.
+
+When they do, switch the stack launch to a testcontainers-style model:
+
+- derive a unique compose project name per run (for example from the stack directory plus a run identifier)
+  instead of the fixed `name:` in `compose.yaml`;
+- let docker allocate free host ports dynamically instead of the fixed bindings, and have the fixtures discover
+  the allocated ports per run instead of using the fixed `NATS_PORT` / `STARTTLS_PORT` / `DIRECT_TLS_PORT`
+  constants;
+- scope the wipe-leftover and teardown logic in `tests/integration/compose_stack.py` to the run's own project,
+  so one run can never destroy another run's stack, and reconsider whether the XMPP_TEST_KEEP leftover wipe
+  should match by project name or by an explicit marker.

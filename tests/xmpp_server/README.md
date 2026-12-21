@@ -24,6 +24,8 @@ operation. `tests/integration/compose_stack.py` owns the lifecycle:
   failure; the next test run wipes the kept stack.
 - The data volumes hold only disposable test data, which is what makes the
   unconditional wipes safe.
+- The lifecycle contract itself is pinned end to end by
+  `tests/integration/test_stack_lifecycle.py`.
 
 Outside a test run the stack is rarely needed; to stop or wipe it manually:
 
@@ -32,7 +34,9 @@ docker compose -f tests/xmpp_server/compose.yaml down -v
 ```
 
 Run one test process at a time per host: the ports are fixed host bindings,
-and a second concurrent run would wipe the first one's stack mid-run.
+and a second concurrent run would wipe the first one's stack mid-run. Making
+concurrent runs safe (random project names and dynamic port allocation) is
+recorded as future work in [docs/99-TODO.md](../../docs/99-TODO.md).
 
 The fastest end-to-end check of the stack is the integration tests:
 
