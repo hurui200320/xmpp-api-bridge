@@ -48,6 +48,7 @@ from .nats_server import (
   STATIC_BRIDGE_ID,
   STATIC_STREAM,
   get_test_nats_server,
+  nats_account_quota,
 )
 
 
@@ -87,8 +88,11 @@ class NatsStackSmokeTest(NatsStackTest):
     # with the whole suite context instead of only in one test.
     self.assertEqual((version.major, version.minor), (2, 15))
     info = await jetstream(client).account_info()
-    # The explicit quota from nats-accounts.conf (see README.md).
-    self.assertEqual(info.limits.max_storage, 64 * 1024 * 1024)
+    # The explicit quota from nats-accounts.conf, compared against the values
+    # the credentials parser read from that same file.
+    quota = nats_account_quota("APP")
+    self.assertEqual(info.limits.max_storage, quota.max_file)
+    self.assertEqual(info.limits.max_memory, quota.max_memory)
 
   async def test_unauthenticated_connections_are_rejected(self) -> None:
     # The server has no no_auth_user and every account requires credentials,
@@ -260,14 +264,19 @@ class StaticScopeAclTest(NatsStackTest):
     bridge = await self._connect("bridge")
     downstream = await self._connect("downstream")
     js_downstream = jetstream(downstream)
+    # The start time is read between two publishes with distinct payloads:
+    # the PubAck of the first publish arrived before started_at was read, so
+    # its server-side timestamp is strictly older than the window and the
+    # BY_START_TIME boundary becomes observable instead of trusted implicitly.
+    pre_window = f"pre-window-{uuid.uuid4().hex}"
     marker = f"consume-{uuid.uuid4().hex}"
+    await jetstream(bridge).publish(event_subject(STATIC_BRIDGE_ID, "message"), pre_window.encode())
+    started_at = datetime.now(UTC)
     await jetstream(bridge).publish(event_subject(STATIC_BRIDGE_ID, "message"), marker.encode())
     # The consumer base config is the documented one except the start position:
     # this test proves consumption permissions, not the DeliverPolicy.ALL
     # consumer model, and starting at the publish instant keeps it independent
     # of the shared stream's accumulated history.
-    started_at = datetime.now(UTC)
-    await jetstream(bridge).publish(event_subject(STATIC_BRIDGE_ID, "message"), marker.encode())
     consumer = f"cns-{uuid.uuid4().hex[:12]}"
     await add_consumer_config(
       js_downstream,
@@ -282,17 +291,20 @@ class StaticScopeAclTest(NatsStackTest):
       ),
     )
     subscription = await js_downstream.pull_subscribe_bind(durable=consumer, stream=STATIC_STREAM)
-    # Older events may still fall inside the start window; acknowledge anything
-    # that is not the marker so the next delivery can come (Limits retention
-    # keeps acknowledged events, so acknowledging stray history is harmless).
+    # Acknowledging stray history is harmless (Limits retention keeps
+    # acknowledged events) and lets the next delivery come.
+    delivered_payloads: list[bytes] = []
     for _ in range(10):
       delivered = await subscription.fetch(batch=1, timeout=5.0)
+      delivered_payloads.append(delivered[0].data)
       if delivered[0].data.decode() == marker:
         await delivered[0].ack_sync(timeout=5.0)
         break
       await delivered[0].ack()
     else:
       self.fail(f"marker {marker!r} not delivered within 10 fetches")
+    # The pre-window event must never cross the start-time boundary.
+    self.assertNotIn(pre_window.encode(), delivered_payloads)
 
   async def test_downstream_cannot_publish_forged_events(self) -> None:
     watcher = PermissionViolationWatcher()

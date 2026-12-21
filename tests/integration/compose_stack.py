@@ -168,6 +168,8 @@ class ComposeStack:
     (torn down at process exit, unless XMPP_TEST_KEEP=1). Services missing
     from an already-running stack are topped up with `compose up -d` without
     claiming ownership, so an externally started stack is never torn down.
+    Topping up reuses the running stack, so it is subject to the same
+    fingerprint refusal as any other reuse (see ensure_hash_compatible).
     The certificates are (re)generated before a from-scratch start because
     they are part of the stack fingerprint (see stack_hash).
     """
@@ -175,7 +177,12 @@ class ComposeStack:
     if not missing:
       return
     was_running = self._any_service_running()
-    if not was_running:
+    if was_running:
+      # The missing service would start from the current files onto a stack
+      # whose other services may be stale: refuse unless the fingerprint
+      # proves the running stack matches what is on disk.
+      self.ensure_hash_compatible()
+    else:
       subprocess.run([str(STACK_DIR / "generate-certs.sh")], check=True, timeout=60.0)
     up = self.compose("up", "-d", "--quiet-pull", timeout=300.0)
     if up.returncode != 0:

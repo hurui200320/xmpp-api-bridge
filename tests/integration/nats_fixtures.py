@@ -43,8 +43,6 @@ EVENT_KINDS = ("message", "presence", "connection")
 # callback after the denied operation.
 _VIOLATION_WAIT_SECONDS = 5.0
 
-# Subject hierarchy suffixes after `xmpp.v1.event.<bridgeId>.` (20-NATS-Producer.md).
-
 
 def event_subject(bridge_id: str, kind: str) -> str:
   """The event subject for one event kind of a bridge."""
@@ -167,9 +165,23 @@ async def connect_anonymous() -> Client:
   async def ignore_error(_error: Exception) -> None:
     return None
 
-  return await nats.connect(  # pyright: ignore[reportUnknownMemberType]
-    SERVER_URL, allow_reconnect=False, connect_timeout=5, max_reconnect_attempts=0, error_cb=ignore_error
-  )
+  # The client is constructed explicitly instead of via nats.connect so a
+  # rejected handshake can be cleaned up: nats-py raises from
+  # _process_connect_init without closing the transport, and the leaked
+  # socket would only surface as a ResourceWarning after the test's event
+  # loop is gone (the observed suite noise this prevents).
+  client = Client()
+  try:
+    await client.connect(  # pyright: ignore[reportUnknownMemberType]
+      SERVER_URL, allow_reconnect=False, connect_timeout=5, max_reconnect_attempts=0, error_cb=ignore_error
+    )
+  except Exception:
+    # Best-effort cleanup: the handshake error is the authoritative failure
+    # and is re-raised below, so a close-time transport error must not mask it.
+    with contextlib.suppress(Exception):
+      await client.close()
+    raise
+  return client
 
 
 async def pull_events(js: JetStreamContext, *, stream: str, durable: str) -> JetStreamContext.PullSubscription:

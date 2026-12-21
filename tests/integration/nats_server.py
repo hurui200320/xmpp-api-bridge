@@ -8,8 +8,8 @@ values in Python, so the server and the tests cannot drift apart. Shared
 compose lifecycle, fingerprint and teardown live in compose_stack.py.
 
 Public API: NATS_HOST, NATS_PORT, SERVER_URL, STATIC_BRIDGE_ID, STATIC_STREAM,
-NatsAccount, nats_account, ensure_static_stream, TestNatsServer,
-get_test_nats_server.
+NatsAccount, nats_account, NatsAccountQuota, nats_account_quota,
+ensure_static_stream, TestNatsServer, get_test_nats_server.
 """
 
 import asyncio
@@ -44,7 +44,10 @@ _STATIC_STREAM_MAX_BYTES = 16 * 1024 * 1024
 
 @dataclass(frozen=True)
 class NatsAccount:
-  """The single user of one statically configured NATS account."""
+  """One statically configured user and its grants.
+
+  Several entries may share the deployment account (see _parse_accounts).
+  """
 
   account: str
   user: str
@@ -53,7 +56,15 @@ class NatsAccount:
   subscribe_allow: tuple[str, ...]
 
 
-def _parse_accounts() -> dict[str, NatsAccount]:
+@dataclass(frozen=True)
+class NatsAccountQuota:
+  """The JetStream resource limits configured for one account."""
+
+  max_memory: int
+  max_file: int
+
+
+def _parse_accounts() -> tuple[dict[str, NatsAccount], dict[str, NatsAccountQuota]]:
   """Parse nats-accounts.conf, the single source of truth for credentials.
 
   The file is authored as strict JSON (see the comment in nats.conf), so a
@@ -94,6 +105,7 @@ def _parse_accounts() -> dict[str, NatsAccount]:
     return tuple(cast("list[str]", allow))
 
   parsed: dict[str, NatsAccount] = {}
+  quotas: dict[str, NatsAccountQuota] = {}
   for account, config in cast("dict[str, Any]", accounts).items():
     if not isinstance(config, dict):
       raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} is not an object")
@@ -117,9 +129,18 @@ def _parse_accounts() -> dict[str, NatsAccount]:
         publish_allow=_allow_list(account, entry, "publish"),
         subscribe_allow=_allow_list(account, entry, "subscribe"),
       )
+    jetstream_limits = fields.get("jetstream")
+    if jetstream_limits is not None:
+      if not isinstance(jetstream_limits, dict):
+        raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} has an invalid jetstream block")
+      limits = cast("dict[str, Any]", jetstream_limits)
+      max_memory, max_file = limits.get("max_memory"), limits.get("max_file")
+      if not isinstance(max_memory, int) or not isinstance(max_file, int):
+        raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} has an invalid jetstream quota")
+      quotas[account] = NatsAccountQuota(max_memory=max_memory, max_file=max_file)
   if not parsed:
     raise RuntimeError(f"{_ACCOUNTS_PATH} declares no accounts")
-  return parsed
+  return parsed, quotas
 
 
 def _exact_pattern(patterns: tuple[str, ...], prefix: str, suffix: str) -> str:
@@ -164,7 +185,7 @@ def _derived_static_scope(accounts: dict[str, NatsAccount]) -> tuple[str, str]:
   return bridge_id, stream
 
 
-_ACCOUNTS = _parse_accounts()
+_ACCOUNTS, _QUOTAS = _parse_accounts()
 STATIC_BRIDGE_ID, STATIC_STREAM = _derived_static_scope(_ACCOUNTS)
 
 
@@ -174,6 +195,14 @@ def nats_account(user: str) -> NatsAccount:
     return _ACCOUNTS[user]
   except KeyError:
     raise RuntimeError(f"no test user named {user} in {_ACCOUNTS_PATH}") from None
+
+
+def nats_account_quota(account: str) -> NatsAccountQuota:
+  """JetStream resource limits of a statically configured account."""
+  try:
+    return _QUOTAS[account]
+  except KeyError:
+    raise RuntimeError(f"account {account} declares no JetStream quota in {_ACCOUNTS_PATH}") from None
 
 
 async def ensure_static_stream(js: JetStreamContext) -> None:
@@ -209,6 +238,8 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
     mismatches.append(f"retention={config.retention}")
   if config.storage != StorageType.FILE:
     mismatches.append(f"storage={config.storage}")
+  if config.max_bytes != _STATIC_STREAM_MAX_BYTES:
+    mismatches.append(f"max_bytes={config.max_bytes}")
   if mismatches:
     raise RuntimeError(
       f"stream {STATIC_STREAM} drifted from its expected config ({'; '.join(mismatches)}); "
@@ -220,8 +251,9 @@ async def probe_nats() -> None:
   """Connect as ADMIN and verify version, JetStream and credentials in one step.
 
   Raises when the server is unreachable, rejects the credentials, runs a
-  version other than 2.15.x, or has JetStream disabled; ensure_ready() retries
-  while the container is still starting.
+  version other than 2.15.x, or has JetStream disabled. ensure_ready() retries
+  the transport failures while the container is still starting; a version pin
+  or stream drift violation is permanent and propagates immediately.
   """
   account = nats_account("admin")
   # nats.connect's **options parameter is untyped; this probe is the seam
@@ -266,7 +298,14 @@ class TestNatsServer:
     wait_tcp(NATS_HOST, NATS_PORT)
 
   async def ensure_ready(self) -> None:
-    """Start the service if needed, then wait until a real client succeeds."""
+    """Start the service if needed, then wait until a real client succeeds.
+
+    Transport failures (unreachable server, rejected handshake, JetStream not
+    yet answering) are retried while the container is still starting. The
+    permanent misconfigurations probe_nats detects — version pin violations
+    and stream drift — propagate immediately instead of being retried into a
+    timeout that would only repeat them.
+    """
     # The subprocess calls block; keep them off the event loop.
     await asyncio.to_thread(self.start)
     deadline = time.monotonic() + _PROBE_DEADLINE_SECONDS
@@ -275,7 +314,7 @@ class TestNatsServer:
       try:
         await probe_nats()
         return
-      except (NatsError, OSError, TimeoutError, RuntimeError) as exc:
+      except (NatsError, OSError, TimeoutError) as exc:
         last_error = exc
         await asyncio.sleep(2.0)
     raise TimeoutError(f"NATS server never became ready within {_PROBE_DEADLINE_SECONDS}s: {last_error}")
