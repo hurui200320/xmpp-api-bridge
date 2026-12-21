@@ -145,20 +145,18 @@ per-test stream/consumer fixtures, see that directory's README). When implementa
   against the probe routes as directed by
   [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use).
 
-## Integration Coverage No-Data Escape Hatch
+## Integration Coverage Threshold Ratchet
 
-The `Enforce integration coverage threshold` step in `.github/workflows/tests.yml` currently passes with a warning
-when coverage reports "No data to report." (coverage exit 1); the interim behavior is described in AGENTS.md,
-"Coverage gates". This escape hatch is transitional only, and until it is removed a broken integration suite can
-pass CI silently: a collection or import error, or tests failing before any counted module is imported, leaves
-coverage without data, and the escape hatch turns what must be a loud gate failure into a warning.
+The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first
+integration-counted bridge code driven against the real broker; the former no-data escape hatch was removed in the
+same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
 
-`src/xmpp_api_bridge/omemo_storage/` already falls inside the integration-counted scope (AGENTS.md, "Coverage
-gates": OMEMO and its local storage), but no integration test exercises integration-counted bridge code yet, so
-coverage still legitimately reports no data. When the `xmpp/` wrapper registers the slixmpp-omemo XEP-0384 plugin
-against this storage, add integration tests that drive the storage through the real XMPP stack and remove the
-exit-1 branch in the same change, so the gate fails unconditionally on missing data from then on and cannot
-silently lose the new module's coverage.
+The threshold is calibrated to the first data-producing suite (32%) because the layers without an integration driver
+yet still read 0%: `omemo_storage` until the `xmpp/` wrapper registers the slixmpp-omemo plugin and integration
+tests drive the storage through the real XMPP stack, and the `probe` listener until its stack-level suite exists.
+When those drivers land, raise the `--fail-under` value in the `Enforce integration coverage threshold` step of
+`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module instead
+of letting untested layers hide behind the low initial number.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 

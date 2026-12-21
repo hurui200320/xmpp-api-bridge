@@ -110,35 +110,28 @@ jobs:
       # on the integration run alone. The counted scope is the XMPP-related
       # logic; config.py and main.py are non-XMPP infrastructure owned by the
       # unit gate and are omitted here.
-      # The 55 threshold is a placeholder until the first integration suite
-      # exercises bridge code; calibrate it from real integration coverage
-      # together with the NATS wiring step. -t tests keeps the relative
-      # imports of the integration package resolvable.
+      # The 32 threshold was calibrated from the first data-producing suite
+      # (Phase 0.2.2, the nats_io wrapper against the real broker): the XMPP,
+      # OMEMO, and probe layers have no integration driver yet and read 0%,
+      # so the threshold ratchets up as their integration suites land.
+      # -t tests keeps the relative imports of the integration package
+      # resolvable.
       - name: Run integration tests with coverage
         run: uv run coverage run --data-file=.coverage.integration -m unittest discover -s tests/integration -t tests
 
       # Exit codes of coverage report (coverage 7.x): 0 = at or above the
       # threshold, 1 = "No data to report.", 2 = total below fail-under.
-      # While no integration-counted module exists yet, coverage legitimately
-      # collects no data (see AGENTS.md, "Coverage gates"), so exit 1 passes
-      # with a loud warning. The escape hatch is transitional: remove it once
-      # the first integration test produces coverage data (docs/99-TODO.md,
-      # "Integration Coverage No-Data Escape Hatch"), because a suite error
-      # that collects no data must fail the gate again.
+      # The integration suite produces data since Phase 0.2.2, so "no data"
+      # can only mean the suite failed before exercising counted code: the
+      # former no-data escape hatch was removed with that change (AGENTS.md,
+      # "Coverage gates") so a broken suite fails the gate loudly.
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=32 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"
-          if [ "$status" -eq 0 ]; then
-            exit 0
-          fi
-          if [ "$status" -eq 1 ] && printf '%s\n' "$output" | grep -q "No data to report"; then
-            echo "::warning::No integration coverage data yet: no integration-counted module exists (AGENTS.md, Coverage gates). This transitional escape hatch must be removed once integration tests produce data (docs/99-TODO.md)."
-            exit 0
-          fi
           exit "$status"
 
       # Unit tests already ran under the unit gate and integration tests under
