@@ -111,17 +111,42 @@ class ConnectTest(NatsConnectionTest):
     await self._callbacks()["disconnected_cb"]()
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
 
-  async def test_connect_failure_propagates_without_reporting(self) -> None:
-    self.stub.connect.side_effect = NatsError("no route to server")
+  async def test_a_connect_failure_propagates_without_reporting_and_allows_a_retry(self) -> None:
+    # Under the pinned policy nats-py retries inside connect(), so a propagating failure is a non-retried
+    # handshake error or caller cancellation; either way nothing was connected and a retry stays possible.
+    self.stub.connect.side_effect = NatsError("handshake aborted")
     with self.assertRaises(NatsError):
       await self.conn.connect()
     # The transport was never reported available, so the readiness reason stays in the NATS group.
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
-    self.stub.inspect_stream.assert_not_awaited()
+    self.stub.connect.side_effect = None
+    await self._connect_and_validate()
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_startup_connection_errors_are_logged_without_reporting(self) -> None:
+    # nats-py retries the initial connect through error_cb; a warning is how an operator sees why startup
+    # is still waiting, and the runtime status stays untouched.
+    async def failing_connect(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      await error_cb(NatsError("no route to server"))
+      raise NatsError("handshake aborted")
+
+    self.stub.connect.side_effect = failing_connect
+    with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="WARNING") as captured:
+      with self.assertRaises(NatsError):
+        await self.conn.connect()
+    self.assertTrue(any("no route to server" in line for line in captured.output), captured.output)
+    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
 
   async def test_a_failed_handshake_cannot_report_through_its_callbacks(self) -> None:
-    # nats-py may deliver connection callbacks during a failed handshake; the wrapper must stay inert
-    # until connect() has actually established the connection.
+    # nats-py may deliver connection callbacks during a retrying or aborted handshake; the wrapper must
+    # stay inert for the runtime status until connect() has actually established the connection.
     delivered = asyncio.Event()
 
     async def failing_connect(

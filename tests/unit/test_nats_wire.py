@@ -6,6 +6,7 @@ nats_io wrapper tests (AGENTS.md, "Mock hygiene"), so these tests substitute spe
 real-client behavior of the same calls is covered by the integration tests.
 """
 
+import asyncio
 import unittest
 from typing import cast
 from unittest import mock
@@ -132,7 +133,28 @@ class ConnectOptionsTest(unittest.IsolatedAsyncioTestCase):
     with mock.patch.object(wire, "Client", client_cls):
       with self.assertRaises(NatsError):
         await _connect(_config())
-    # nats-py raises from the handshake without closing the transport; the seam must clean it up.
+    # A handshake error that aborts connect() leaves the transport to the caller; the seam must clean it up.
+    client.close.assert_awaited_once_with()
+
+  async def test_a_cancelled_connect_closes_the_client_and_reraises(self) -> None:
+    # Under the pinned policy nats-py's connect() retries inside the library; a caller abandoning startup
+    # cancels it, and the half-open transport must be closed before the cancellation propagates.
+    started = asyncio.Event()
+
+    async def hanging_connect(*args: object, **kwargs: object) -> None:
+      started.set()
+      await asyncio.Event().wait()
+
+    client = _specd_client()
+    client.connect.side_effect = hanging_connect
+    client_cls = cast("MagicMock", create_autospec(Client))
+    client_cls.return_value = client
+    with mock.patch.object(wire, "Client", client_cls):
+      task = asyncio.create_task(_connect(_config()))
+      await started.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
     client.close.assert_awaited_once_with()
 
 

@@ -145,6 +145,28 @@ per-test stream/consumer fixtures, see that directory's README). When implementa
   against the probe routes as directed by
   [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use).
 
+## NATS Stream Inspection Failure Classification
+
+`ValidationFailureReason.INSPECTION_UNAUTHORIZED` currently covers both a missing stream-info permission and a
+JetStream API that could not serve the request at all: nats-py surfaces a denied request as silence (a timeout) and
+an unavailable API as a `ServiceUnavailableError`, so the bridge cannot tell the two causes apart (see
+`src/xmpp_api_bridge/nats_io/wire.py`). No consumer branches on the reason today, so the classification is
+diagnostic only and the enum docstring forbids treating the reason as a definitive permission verdict. If a later
+slice must act differently on a permission gap versus a transient outage, split the reason at that point using a
+cause signal the inspection path actually provides, and update the enum and wire seam together.
+
+## NATS Client Permanent Unavailability in a Live Process
+
+The pinned reconnection policy (`allow_reconnect=True`, `max_reconnect_attempts=-1`; see
+`src/xmpp_api_bridge/nats_io/wire.py`) keeps nats-py retrying ordinary connection failures for the process lifetime,
+and the wrapper reports every disconnect and reconnect. Two rarer nats-py paths still defeat in-process recovery:
+the client can reach `CLOSED` unexpectedly, and a `PermissionError` during the reconnection handshake kills the
+reconnection task while the client stays `RECONNECTING`. The wrapper logs these loudly and readiness stays
+`NOT_READY` with `NATS_UNAVAILABLE` for the rest of the process lifetime, which is safe (no silent data loss) but no
+longer the recoverable loop described by `docs/40-Health-Probe.md`. When the publication layer lands and
+`INGESTION_DELIVERY_FAILURE` exists, decide whether these states rebuild a fresh client or latch a terminal failure,
+updating the producer and probe documents first.
+
 ## Integration Coverage Threshold Ratchet
 
 The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first

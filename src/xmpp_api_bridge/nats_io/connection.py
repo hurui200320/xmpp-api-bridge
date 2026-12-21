@@ -68,9 +68,12 @@ class NatsConnection:
   async def connect(self) -> None:
     """Connect to the configured servers; the caller then validates the expected stream (module docstring).
 
-    Raises the connection failure when the servers are unreachable or reject the credentials. The runtime
-    status is touched only after the connection is established, and the callbacks are inert until then, so
-    callback noise from a failed handshake cannot report a connection that was never made.
+    Under the pinned reconnection policy the wire seam's connect keeps retrying an unreachable server or a
+    rejected handshake (the errors are reported through the error callback), so this call returns only once
+    a server has accepted the connection; startup waits in its documented startup state meanwhile
+    (docs/40-Health-Probe.md, State Transitions). The runtime status is touched only after the connection is
+    established, and the connection-state callbacks are inert until then, so retry noise from a handshake
+    that has not completed cannot report a connection that was never made.
     """
     if self._closing or self._client is not None:
       raise RuntimeError("NatsConnection is single-use: connect after close or double connect is invalid")
@@ -156,10 +159,13 @@ class NatsConnection:
   # unchanged value is not a transition (runtime_status.py), so every observed event is reported.
 
   async def _on_error(self, error: Exception) -> None:
-    if self._closing or self._client is None:
+    if self._closing:
       return
     # nats-py reports per-operation and protocol errors here and keeps the connection open; transport loss
-    # and restoration are reported by the disconnect/reconnect callbacks, so errors stay log-only.
+    # and restoration are reported by the disconnect/reconnect callbacks, so errors stay log-only. During
+    # startup the wire seam's connect retries a refused connection or rejected handshake through this
+    # callback, so errors are logged before the client is assigned as well: the warning is how an operator
+    # sees why startup is still waiting, and the runtime status is untouched either way.
     _LOGGER.warning("NATS connection error: %s", error)
 
   async def _on_disconnected(self) -> None:

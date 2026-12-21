@@ -43,6 +43,12 @@ class SubjectPatternTest(unittest.TestCase):
     # A bridgeId with the documented charset never introduces wildcard or separator tokens of its own.
     self.assertEqual(expected_event_subject_pattern("a-b_c1"), "xmpp.v1.event.a-b_c1.>")
 
+  def test_pattern_rejects_a_bridge_id_outside_the_documented_token_charset(self) -> None:
+    for bridge_id in ("", "has.dot", "has space", "star*", "greater>", "slash/", "tab\t"):
+      with self.subTest(bridge_id=bridge_id):
+        with self.assertRaises(ValueError):
+          expected_event_subject_pattern(bridge_id)
+
 
 class ValidStreamTest(unittest.TestCase):
   def test_limits_retention_with_file_storage_is_valid(self) -> None:

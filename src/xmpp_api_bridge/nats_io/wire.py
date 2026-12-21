@@ -66,10 +66,14 @@ async def connect(
 
   Credential fields are passed to nats-py as-is: the NatsConfig validators already enforce the bridge's
   own rules (token excludes user/password, password requires user), and how nats-py interprets the
-  combination is its documented behavior (see the NatsConfig docstring). The client is constructed
-  explicitly instead of through the untyped nats.connect factory so a rejected handshake can be cleaned
-  up: nats-py raises from the connect handshake without closing the transport, and the leaked socket
-  would surface only as a ResourceWarning after the caller's event loop is gone.
+  combination is its documented behavior (see the NatsConfig docstring). Under the pinned policy nats-py
+  2.17 retries a refused connection or a rejected handshake inside ``Client.connect()`` indefinitely (the
+  errors go to ``error_cb``), so this function returns only once a server has accepted the connection:
+  startup waits in the documented startup state (docs/40-Health-Probe.md) instead of failing fast. The
+  client is constructed explicitly instead of through the untyped nats.connect factory so an aborted
+  attempt can be cleaned up: on a non-retried handshake error or caller cancellation nats-py leaves the
+  transport to the caller, and the leaked socket would surface only as a ResourceWarning after the
+  caller's event loop is gone.
   """
   client = Client()
   try:
@@ -86,9 +90,9 @@ async def connect(
       reconnected_cb=reconnected_cb,
       closed_cb=closed_cb,
     )
-  except Exception:
-    # The handshake error is the authoritative failure and is re-raised; a close-time transport error
-    # must not mask it.
+  except BaseException:
+    # The connect error or cancellation is the authoritative outcome and is re-raised; a close-time
+    # transport error must not mask it.
     with contextlib.suppress(Exception):
       await client.close()
     raise

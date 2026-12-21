@@ -20,8 +20,12 @@ Public API: ``StreamFacts``, ``ValidationFailureReason``, ``StreamValidationOutc
 ``validate_stream_facts``, and ``expected_event_subject_pattern``.
 """
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
+
+# docs/20-NATS-Producer.md, Subject and Stream Model: bridgeId must occupy exactly one subject token.
+_BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 # Raw JetStream wire values of StreamFacts.retention and StreamFacts.storage, kept as plain strings so an
 # unknown server-reported value flows through the projection and fails validation loudly with the server's
@@ -34,7 +38,13 @@ _SUPPORTED_STORAGE = frozenset({"file"})
 
 
 class ValidationFailureReason(StrEnum):
-  """Why the inspected stream is not the documented event stream; absent (None) on success."""
+  """Why the inspected stream is not the documented event stream; absent (None) on success.
+
+  ``INSPECTION_UNAUTHORIZED`` covers both a missing stream-info permission and a JetStream API that could
+  not serve the request at all; nats-py reports both as an unanswered request (see ``wire.InspectionError``).
+  It is therefore not proof of a permission gap, and a consumer MUST NOT treat it as a terminal
+  configuration verdict.
+  """
 
   MISSING = "MISSING"
   SUBJECT_MISMATCH = "SUBJECT_MISMATCH"
@@ -45,7 +55,14 @@ class ValidationFailureReason(StrEnum):
 
 
 def expected_event_subject_pattern(bridge_id: str) -> str:
-  """The exact subject pattern the expected stream must capture (docs/20-NATS-Producer.md)."""
+  """The exact subject pattern the expected stream must capture (docs/20-NATS-Producer.md).
+
+  ``bridge_id`` must occupy exactly one subject token (docs/20-NATS-Producer.md, Subject and Stream
+  Model); a value outside the documented charset is rejected instead of producing a pattern for the
+  wrong subject hierarchy.
+  """
+  if _BRIDGE_ID_PATTERN.fullmatch(bridge_id) is None:
+    raise ValueError(f"bridgeId must match [A-Za-z0-9_-]+ so it occupies one subject token: {bridge_id!r}")
   return f"xmpp.v1.event.{bridge_id}.>"
 
 

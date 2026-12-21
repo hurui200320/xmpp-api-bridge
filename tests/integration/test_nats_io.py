@@ -3,7 +3,8 @@
 These drive the wrapper through its public API with a real RuntimeStatus, real credentials, and a real
 NATS 2.15 server (see test_nats_stack.py for the stack and fixture conventions): the stream shapes the
 validator must accept and reject, the unauthorized-inspection case the bridge account's scoped
-credentials produce, a real transport loss via a container restart, and shutdown without pending tasks.
+credentials produce, a rejected handshake that keeps retrying until startup is cancelled, a real transport
+loss via a container restart, and shutdown without pending tasks.
 The stream fixtures follow nats_fixtures.py: every stream a test creates is deleted again by its context
 manager, so shared broker state stays order-independent.
 """
@@ -33,6 +34,9 @@ from .nats_server import SERVER_URL, STATIC_BRIDGE_ID, STATIC_STREAM, get_test_n
 # running, and the reconnection plus fresh validation must land well within the outer bound.
 _OUTAGE_OBSERVE_SECONDS = 60.0
 _RECOVERY_SECONDS = 90.0
+# Long enough to observe at least two rejected handshake attempts: nats-py retries them every
+# reconnect_time_wait (2s by default) inside Client.connect() under the pinned reconnection policy.
+_HANDSHAKE_RETRY_OBSERVE_SECONDS = 3.0
 
 
 @unittest.skipUnless(docker_compose_available(), "docker compose is not available")
@@ -61,11 +65,16 @@ class NatsIoIntegrationTest(unittest.IsolatedAsyncioTestCase):
       await asyncio.sleep(0.1)
     self.fail(f"{description} not reached within {within_seconds}s")
 
-  def _make_wrapper(self, user: str, *, expected_stream: str, bridge_id: str) -> tuple[NatsConnection, RuntimeStatus]:
+  def _make_wrapper(
+    self, user: str, *, expected_stream: str, bridge_id: str, password: str | None = None
+  ) -> tuple[NatsConnection, RuntimeStatus]:
     """A wrapper over a real RuntimeStatus whose non-NATS conditions are pre-set, as in the unit tests."""
     account = nats_account(user)
     config = NatsConfig(
-      servers=(SERVER_URL,), user=account.user, password=SecretStr(account.password), expected_stream=expected_stream
+      servers=(SERVER_URL,),
+      user=account.user,
+      password=SecretStr(account.password if password is None else password),
+      expected_stream=expected_stream,
     )
     status = RuntimeStatus()
     status.mark_storage_ready()
@@ -173,6 +182,38 @@ class StreamValidationTest(NatsIoIntegrationTest):
       # The -ERR permission report leaves the connection open: the transport report is untouched and a
       # repeated validation still runs.
       self.assertIs(status.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+
+
+class StartupHandshakeTest(NatsIoIntegrationTest):
+  """Startup against a rejecting broker under the pinned reconnection policy."""
+
+  async def test_a_rejected_handshake_keeps_retrying_without_reporting_and_cancels_cleanly(self) -> None:
+    account = nats_account("bridge")
+    wrapper, status = self._make_wrapper(
+      "bridge",
+      expected_stream=STATIC_STREAM,
+      bridge_id=STATIC_BRIDGE_ID,
+      password=f"{account.password}-wrong",
+    )
+    connect_task = asyncio.create_task(wrapper.connect())
+    try:
+      # Under the pinned policy nats-py retries a rejected handshake inside Client.connect(), so startup
+      # keeps waiting (the pre-set milestones make the readiness reason the NATS group) and never reports
+      # the transport available; each retry surfaces as a warning naming the cause.
+      with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="WARNING") as captured:
+        await asyncio.sleep(_HANDSHAKE_RETRY_OBSERVE_SECONDS)
+      self.assertFalse(connect_task.done())
+      self.assertIs(status.snapshot().degraded_reason, DegradedReason.NATS_UNAVAILABLE)
+      retry_lines = [line for line in captured.output if "authorization" in line.lower()]
+      self.assertGreaterEqual(len(retry_lines), 2, captured.output)
+    finally:
+      connect_task.cancel()
+      results = await asyncio.gather(connect_task, return_exceptions=True)
+    self.assertIsInstance(results[0], asyncio.CancelledError)
+    # Abandoning startup cancels connect(); the wire seam closed the client, so no nats-py task survives.
+    await asyncio.sleep(0.1)  # let the loop settle after the cancellation
+    pending = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    self.assertEqual(pending, [], "cancelled startup connect left pending tasks behind")
 
 
 class ConnectionLifecycleTest(NatsIoIntegrationTest):
