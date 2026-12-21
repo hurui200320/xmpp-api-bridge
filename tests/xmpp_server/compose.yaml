@@ -1,5 +1,6 @@
-# Local test XMPP server (xmpp.test) and NATS server for development and
-# integration tests. Start with ./up.sh, stop with ./down.sh; see README.md.
+# XMPP server (xmpp.test) and NATS server for the integration tests in
+# tests/integration/ (see README.md). The tests own the lifecycle: every run
+# starts from a wiped stack and it is wiped again at process exit.
 #
 # Ports are bound to 127.0.0.1 only: the servers are unreachable from the network.
 

@@ -5,7 +5,8 @@ The NATS server is part of the docker compose stack in tests/xmpp_server/
 credentials and the static bridge scope live only in the server's
 nats-accounts.conf: this module parses that file instead of repeating its
 values in Python, so the server and the tests cannot drift apart. Shared
-compose lifecycle, fingerprint and teardown live in compose_stack.py.
+compose lifecycle (fresh start per run, teardown at process exit) lives in
+compose_stack.py.
 
 Public API: NATS_HOST, NATS_PORT, SERVER_URL, STATIC_BRIDGE_ID, STATIC_STREAM,
 NatsAccount, nats_account, NatsAccountQuota, nats_account_quota,
@@ -24,7 +25,7 @@ from nats.js import JetStreamContext
 from nats.js.api import DiscardPolicy, RetentionPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
-from .compose_stack import STACK_DIR, ComposeStack, wait_tcp
+from .compose_stack import STACK_DIR, get_stack, wait_tcp
 
 NATS_HOST = "127.0.0.1"
 NATS_PORT = 4222
@@ -212,9 +213,10 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
 
   The BRIDGE account may only inspect this stream, so the positive ACL tests
   need it to exist. Like the Prosody accounts it is shared state: it is
-  created if missing, never deleted by fixtures, and wiped only by
-  `./down.sh -v`. A surviving stream whose config drifted from the expected
-  shape fails loudly instead of quietly skewing the ACL tests.
+  created if missing, never deleted by fixtures, and wiped by the test
+  lifecycle at the next run (compose_stack.py). A surviving stream whose
+  config drifted from the expected shape fails loudly instead of quietly
+  skewing the ACL tests.
   """
   expected_subjects = [f"xmpp.v1.event.{STATIC_BRIDGE_ID}.>"]
   try:
@@ -250,7 +252,7 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
   if mismatches:
     raise RuntimeError(
       f"stream {STATIC_STREAM} drifted from its expected config ({'; '.join(mismatches)}); "
-      f"run {STACK_DIR / 'down.sh'} -v and rerun the tests"
+      "every run starts from a wiped stack, so a fixture is modifying the shared stream"
     )
 
 
@@ -291,17 +293,11 @@ async def probe_nats() -> None:
 
 
 class TestNatsServer:
-  """Starts or reuses the NATS service of the docker compose test stack."""
-
-  def __init__(self) -> None:
-    self._stack = ComposeStack()
+  """NATS-side fixture over the shared compose stack (lifecycle in compose_stack.py)."""
 
   def start(self) -> None:
-    """Ensure the NATS service is running (blocking). Reuses a running one."""
-    if self._stack.service_running("nats"):
-      self._stack.ensure_hash_compatible()
-      return
-    self._stack.ensure_started("nats")
+    """Start the whole compose stack (idempotent) and wait for the client port."""
+    get_stack().ensure_started()
     wait_tcp(NATS_HOST, NATS_PORT)
 
   async def ensure_ready(self) -> None:

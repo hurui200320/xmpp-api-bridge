@@ -188,7 +188,8 @@ declares the repository's default licenses: a new file must either carry a valid
 The discover command also runs the integration tests in `tests/integration/`, which drive the local test stack in
 `tests/xmpp_server/` through docker compose — Prosody (c2s, TLS, MUC, file share, MAM/PEP) and a JetStream-enabled
 NATS 2.15 server (event streams, consumers, ACL) — and skip automatically when `docker compose` is unavailable. The
-same stack serves manual development; see `tests/xmpp_server/README.md` for accounts, ports and client setup.
+integration tests own the stack: every run starts it from a wiped state and wipes it again at process exit; see
+`tests/xmpp_server/README.md`.
 
 CI runs four separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
 `tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py` and `test_nats_schema.py`
@@ -299,7 +300,7 @@ the module under test itself, nothing below the seam being replaced, and no coll
   (`tempfile`), never a fixed path.
 - The local Prosody and NATS servers are shared across integration tests, so PEP device lists, MUC memberships,
   MAM archives, JetStream streams, and consumers accumulate between cases. Tests use ephemeral XMPP accounts
-  (`register-user.sh` / `prosodyctl register`) and per-test UUID prefixes for MUC rooms, bridge IDs, event streams,
+  (`prosodyctl register` through the compose stack) and per-test UUID prefixes for MUC rooms, bridge IDs, event streams,
   and consumers instead of reusing long-lived protocol or broker state.
 
 When touching `pyproject.toml`, also run `uv build` to catch packaging problems early.

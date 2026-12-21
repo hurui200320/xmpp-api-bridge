@@ -1,17 +1,14 @@
 """Lifecycle management for the local test XMPP server (tests/xmpp_server/).
 
-The docker compose stack there is shared between manual development and these
-integration tests (see tests/xmpp_server/README.md): a server that is already
-running is reused, but only if it matches the current configuration and
-certificates (see ComposeStack.ensure_hash_compatible in compose_stack.py,
-which owns the shared compose lifecycle, fingerprint and teardown). Otherwise
-a temporary one is started and removed again when the test process exits. Set
-XMPP_TEST_KEEP=1 to keep a temporary stack for debugging a failure.
+The docker compose stack there is owned by the integration tests; the shared
+compose lifecycle (fresh start per run, teardown at process exit) lives in
+compose_stack.py. This module adds the XMPP-specific readiness probe and
+account provisioning.
 
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
 DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
 connect_client, disconnect_and_wait, probe_login, TestXmppServer,
-get_test_server. docker_compose_available moved to compose_stack.py.
+get_test_server.
 """
 
 import asyncio
@@ -23,7 +20,7 @@ from typing import cast
 
 from slixmpp import ClientXMPP
 
-from .compose_stack import STACK_DIR, ComposeStack, wait_tcp
+from .compose_stack import STACK_DIR, get_stack, wait_tcp
 
 ACCOUNTS_FILE = STACK_DIR / "accounts.txt"
 CA_CERT_PATH = STACK_DIR / "certs" / "ca" / "ca.crt"
@@ -128,18 +125,11 @@ async def probe_login(port: int, *, enable_starttls: bool) -> None:
 
 
 class TestXmppServer:
-  """Starts or reuses the docker compose stack in tests/xmpp_server."""
-
-  def __init__(self) -> None:
-    self._stack = ComposeStack()
+  """XMPP-side fixture over the shared compose stack (lifecycle in compose_stack.py)."""
 
   def start(self) -> None:
-    """Ensure the stack is running (blocking). Reuses an already-running one."""
-    if self._stack.service_running("prosody"):
-      self._stack.ensure_hash_compatible()
-      self._provision_accounts()
-      return
-    self._stack.ensure_started("prosody")
+    """Start the whole compose stack (idempotent) and register the accounts."""
+    get_stack().ensure_started()
     wait_tcp(HOST, STARTTLS_PORT)
     self._provision_accounts()
 
@@ -161,7 +151,7 @@ class TestXmppServer:
   def _provision_accounts(self) -> None:
     """Register the accounts from accounts.txt; duplicates are tolerated."""
     for user, password in load_accounts():
-      result = self._stack.compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
+      result = get_stack().compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
       # Re-registering an existing account fails; the login probe in
       # ensure_ready() verifies the accounts actually work, so non-zero exit
       # codes only surface as a warning here.
@@ -186,7 +176,7 @@ class TestXmppServer:
   def _register_ephemeral_account(self) -> tuple[str, str]:
     user = f"eph-{secrets.token_hex(8)}"
     password = secrets.token_hex(16)
-    result = self._stack.compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
+    result = get_stack().compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
     if result.returncode != 0:
       # Unlike _provision_accounts, a fresh random name cannot collide, so a
       # failure here is a real problem.
