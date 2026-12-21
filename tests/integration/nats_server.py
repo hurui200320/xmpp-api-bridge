@@ -21,7 +21,7 @@ from typing import Any, cast
 import nats
 from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
-from nats.js.api import RetentionPolicy, StorageType, StreamConfig
+from nats.js.api import DiscardPolicy, RetentionPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
 from .compose_stack import STACK_DIR, ComposeStack, wait_tcp
@@ -36,9 +36,9 @@ _PROBE_DEADLINE_SECONDS = 60.0
 # Retention Policy Selection): retention semantics are version-sensitive, so a
 # different server must fail loudly instead of silently changing behavior.
 _SERVER_VERSION = (2, 15)
-# Bounds the growth of the shared static stream on long-lived stacks; oldest
-# events are discarded (DiscardPolicy.OLD) once reached. Per-test streams use
-# their own explicit limits.
+# Bounds the growth of the shared static stream on long-lived stacks; with the
+# explicit DiscardPolicy.OLD in ensure_static_stream, the oldest events are
+# discarded once the limit is reached. Per-test streams use their own limits.
 _STATIC_STREAM_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -112,11 +112,13 @@ def _parse_accounts() -> tuple[dict[str, NatsAccount], dict[str, NatsAccountQuot
     # The isinstance check narrows the Any boundary to dict[Unknown, Unknown];
     # the cast restores the typed view for the field reads below.
     fields = cast("dict[str, Any]", config)
-    users = cast("list[Any]", fields.get("users"))
-    if not users:
-      raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} declares no users")
-    for entry in users:
-      entry = cast("dict[str, Any]", entry)
+    users = fields.get("users")
+    if not isinstance(users, list) or not users:
+      raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} has no valid users list")
+    for raw_entry in cast("list[Any]", users):
+      if not isinstance(raw_entry, dict):
+        raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} has an invalid user entry")
+      entry = cast("dict[str, Any]", raw_entry)
       user, password = entry.get("user"), entry.get("password")
       if not isinstance(user, str) or not isinstance(password, str):
         raise RuntimeError(f"{_ACCOUNTS_PATH}: account {account} has an incomplete user entry")
@@ -227,6 +229,9 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
         retention=RetentionPolicy.LIMITS,
         storage=StorageType.FILE,
         max_bytes=_STATIC_STREAM_MAX_BYTES,
+        # Explicit instead of relying on the server default, so the drift
+        # check below can pin the discard behavior too.
+        discard=DiscardPolicy.OLD,
       )
     )
     return
@@ -238,6 +243,8 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
     mismatches.append(f"retention={config.retention}")
   if config.storage != StorageType.FILE:
     mismatches.append(f"storage={config.storage}")
+  if config.discard != DiscardPolicy.OLD:
+    mismatches.append(f"discard={config.discard}")
   if config.max_bytes != _STATIC_STREAM_MAX_BYTES:
     mismatches.append(f"max_bytes={config.max_bytes}")
   if mismatches:

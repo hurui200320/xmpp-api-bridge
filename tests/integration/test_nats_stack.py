@@ -11,6 +11,7 @@ helpers.
 """
 
 import asyncio
+import contextlib
 import unittest
 import uuid
 from datetime import UTC, datetime
@@ -278,33 +279,45 @@ class StaticScopeAclTest(NatsStackTest):
     # consumer model, and starting at the publish instant keeps it independent
     # of the shared stream's accumulated history.
     consumer = f"cns-{uuid.uuid4().hex[:12]}"
-    await add_consumer_config(
-      js_downstream,
-      STATIC_STREAM,
-      ConsumerConfig(
-        name=consumer,
-        durable_name=consumer,
-        deliver_policy=DeliverPolicy.BY_START_TIME,
-        opt_start_time=started_at,
-        ack_policy=AckPolicy.EXPLICIT,
-        max_ack_pending=1,
-      ),
-    )
-    subscription = await js_downstream.pull_subscribe_bind(durable=consumer, stream=STATIC_STREAM)
-    # Acknowledging stray history is harmless (Limits retention keeps
-    # acknowledged events) and lets the next delivery come.
-    delivered_payloads: list[bytes] = []
-    for _ in range(10):
-      delivered = await subscription.fetch(batch=1, timeout=5.0)
-      delivered_payloads.append(delivered[0].data)
-      if delivered[0].data.decode() == marker:
-        await delivered[0].ack_sync(timeout=5.0)
-        break
-      await delivered[0].ack()
-    else:
-      self.fail(f"marker {marker!r} not delivered within 10 fetches")
-    # The pre-window event must never cross the start-time boundary.
-    self.assertNotIn(pre_window.encode(), delivered_payloads)
+    # The downstream's grants cover consumer creation on the shared stream but
+    # not deletion (nats-accounts.conf); the harness removes the durable
+    # through ADMIN afterwards so the static scope does not accumulate one
+    # consumer per test run.
+    js_admin = await self._connect_js("admin")
+    try:
+      await add_consumer_config(
+        js_downstream,
+        STATIC_STREAM,
+        ConsumerConfig(
+          name=consumer,
+          durable_name=consumer,
+          deliver_policy=DeliverPolicy.BY_START_TIME,
+          opt_start_time=started_at,
+          ack_policy=AckPolicy.EXPLICIT,
+          max_ack_pending=1,
+        ),
+      )
+      subscription = await js_downstream.pull_subscribe_bind(durable=consumer, stream=STATIC_STREAM)
+      # Acknowledging stray history is harmless (Limits retention keeps
+      # acknowledged events) and lets the next delivery come.
+      delivered_payloads: list[bytes] = []
+      for _ in range(10):
+        delivered = await subscription.fetch(batch=1, timeout=5.0)
+        delivered_payloads.append(delivered[0].data)
+        if delivered[0].data.decode() == marker:
+          await delivered[0].ack_sync(timeout=5.0)
+          break
+        await delivered[0].ack()
+      else:
+        self.fail(f"marker {marker!r} not delivered within 10 fetches")
+      # The pre-window event must never cross the start-time boundary.
+      self.assertNotIn(pre_window.encode(), delivered_payloads)
+    finally:
+      # NotFoundError only occurs when the creation itself already failed (the
+      # original error is propagating); suppressing it keeps cleanup from
+      # masking that failure.
+      with contextlib.suppress(NotFoundError):
+        await js_admin.delete_consumer(STATIC_STREAM, consumer)
 
   async def test_downstream_cannot_publish_forged_events(self) -> None:
     watcher = PermissionViolationWatcher()
@@ -325,6 +338,16 @@ class StaticScopeAclTest(NatsStackTest):
       downstream,
       watcher,
       lambda: downstream.request(f"xmpp.v1.rpc.{other_bridge}.status.get", b"{}", timeout=1.0),
+    )
+
+  async def test_downstream_cannot_subscribe_to_other_bridges_events(self) -> None:
+    watcher = PermissionViolationWatcher()
+    downstream = await self._connect("downstream", error_cb=watcher)
+    other_bridge = f"other-bridge-{uuid.uuid4().hex[:8]}"
+    # Event consumption is scoped to this bridge's hierarchy, like the
+    # downstream's other grants (see nats-accounts.conf).
+    await expect_permission_denied(
+      downstream, watcher, lambda: subscribe(downstream, event_subject(other_bridge, "message"))
     )
 
   async def test_downstream_cannot_administer_or_inspect_other_streams(self) -> None:

@@ -51,13 +51,13 @@ Accounts are created with in-band registration disabled using
 ## Test accounts
 
 Defined in `accounts.txt`, which is the single source of truth for `up.sh` and
-the integration tests:
+the integration tests; the passwords live only in that file:
 
-| Account | Password             | Role                                  |
-| :------ | :------------------- | :------------------------------------ |
-| alice   | alice-test-password  | test actor (human-like client)        |
-| bob     | bob-test-password    | test actor (human-like client)        |
-| bridge  | bridge-test-password | the bridge's account (regular user)   |
+| Account | Role                                |
+| :------ | :---------------------------------- |
+| alice   | test actor (human-like client)      |
+| bob     | test actor (human-like client)      |
+| bridge  | the bridge's account (regular user) |
 
 ## NATS server
 
@@ -84,12 +84,15 @@ downstream's consumers and the harness's fixtures must see the same stream.
 The documented bridge/downstream separation is expressed as per-user
 permissions inside that account.
 
-| User | Password | Role |
-| :--- | :--- | :--- |
-| `sys` (account SYS) | `sys-nats-password` | required system account, no test role |
-| `admin` | `admin-nats-password` | test harness only: creates and deletes per-test streams and consumers; not part of the bridge/downstream contract |
-| `bridge` | `bridge-nats-password` | the bridge's documented grants: publish `xmpp.v1.event.<bridgeId>.>`, serve `xmpp.v1.rpc.<bridgeId>.>`, read-only stream info on its stream |
-| `downstream` | `downstream-nats-password` | the logical downstream's documented grants: call `xmpp.v1.rpc.<bridgeId>.>`, consume `xmpp.v1.event.<bridgeId>.>`, create and drive consumers on the bridge's stream |
+| User | Role |
+| :--- | :--- |
+| `sys` (account SYS) | required system account, no test role |
+| `admin` | test harness only: creates and deletes per-test streams and consumers; not part of the bridge/downstream contract |
+| `bridge` | the bridge's documented grants: publish `xmpp.v1.event.<bridgeId>.>`, serve `xmpp.v1.rpc.<bridgeId>.>`, read-only stream info on its stream |
+| `downstream` | the logical downstream's documented grants: call `xmpp.v1.rpc.<bridgeId>.>`, consume `xmpp.v1.event.<bridgeId>.>`, create and drive consumers on the bridge's stream |
+
+Passwords live only in `nats-accounts.conf`, one `user`/`password` pair per
+entry.
 
 The BRIDGE and DOWNSTREAM subjects are scoped to one static bridgeId and one
 static JetStream stream; both values live only in the permission patterns of
@@ -102,7 +105,10 @@ storage, Limits retention) if it is missing, fixtures never delete it, and
 Per-test resources never use the static scope: each test derives a random
 bridgeId, stream, subject hierarchy and consumer names (the test isolation
 rules in `AGENTS.md`), creates its stream through the ADMIN account, and
-deletes exactly that stream afterwards. Leftovers from a crashed test are
+deletes exactly that stream afterwards. The downstream-permission test creates
+one durable consumer on the shared stream and deletes it through the ADMIN
+account, because the downstream's grants cover consumer creation, not
+deletion. Leftovers from a crashed test are
 harmless (random names, bounded account quotas) and are wiped by
 `./down.sh -v`.
 
@@ -116,7 +122,9 @@ harmless (random names, bounded account quotas) and are wiped by
 ```python
 import nats
 
-client = await nats.connect("nats://127.0.0.1:4222", user="admin", password="admin-nats-password")
+# Pick any user from nats-accounts.conf (the credentials source of truth);
+# admin is shown here.
+client = await nats.connect("nats://127.0.0.1:4222", user="admin", password="...")
 ```
 
 ## Connection details
@@ -149,7 +157,9 @@ import ssl
 from slixmpp import ClientXMPP
 
 ctx = ssl.create_default_context(cafile="tests/xmpp_server/certs/ca/ca.crt")
-client = ClientXMPP("alice@xmpp.test", "alice-test-password", ssl_context=ctx)
+# Pick any account from accounts.txt (the credentials source of truth);
+# the password lives only there.
+client = ClientXMPP("alice@xmpp.test", "...", ssl_context=ctx)
 client.connect("127.0.0.1", 5222)
 ```
 
