@@ -1,7 +1,7 @@
-# Local test XMPP server (xmpp.test) for development and integration tests.
-# Start with ./up.sh, stop with ./down.sh; see README.md.
+# Local test XMPP server (xmpp.test) and NATS server for development and
+# integration tests. Start with ./up.sh, stop with ./down.sh; see README.md.
 #
-# Ports are bound to 127.0.0.1 only: the server is unreachable from the network.
+# Ports are bound to 127.0.0.1 only: the servers are unreachable from the network.
 
 name: xmppbridge-test
 
@@ -27,5 +27,23 @@ services:
       # Accounts, archives, uploaded files (ephemeral 3-day retention server-side)
       - prosody-data:/var/lib/prosody
 
+  nats:
+    image: nats:2.15
+    container_name: xmppbridge-test-nats
+    # The config includes ./nats-accounts.conf relative to its own directory,
+    # so both files are mounted side by side under /etc/nats.
+    command: "-c /etc/nats/nats.conf"
+    ports:
+      # client connections (nats:// and JetStream)
+      - "127.0.0.1:4222:4222"
+      # monitoring endpoints (debugging only; never part of the bridge contract)
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - ./nats-accounts.conf:/etc/nats/nats-accounts.conf:ro
+      # JetStream file storage for event streams (ephemeral test data)
+      - nats-data:/data
+
 volumes:
   prosody-data:
+  nats-data:

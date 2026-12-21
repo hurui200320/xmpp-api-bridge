@@ -15,6 +15,7 @@ from typing import cast
 from slixmpp import JID, ClientXMPP
 from slixmpp.plugins.xep_0030.stanza.info import DiscoInfo, IdentityType
 
+from .compose_stack import docker_compose_available
 from .xmpp_server import (
   DIRECT_TLS_PORT,
   DOMAIN,
@@ -23,7 +24,6 @@ from .xmpp_server import (
   build_ssl_context,
   connect_client,
   disconnect_and_wait,
-  docker_compose_available,
   get_test_server,
   load_accounts,
 )

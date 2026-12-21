@@ -10,8 +10,8 @@ cd "$(dirname "$0")"
 ./generate-certs.sh "$@"
 
 # Fingerprint of config and certificates; must byte-match the sha256 recipe
-# in tests/integration/xmpp_server.py (_stack_hash).
-stack_hash=$(cat prosody.cfg.lua compose.yaml certs/xmpp.test.crt certs/ca/ca.crt | sha256sum | cut -d' ' -f1)
+# in tests/integration/compose_stack.py (stack_hash).
+stack_hash=$(cat prosody.cfg.lua compose.yaml nats.conf nats-accounts.conf certs/xmpp.test.crt certs/ca/ca.crt | sha256sum | cut -d' ' -f1)
 
 # A running server keeps its config and certs in memory: recreate it when the
 # files on disk changed, instead of silently keeping the old behavior.
@@ -51,6 +51,19 @@ for i in $(seq 1 60); do
   sleep 1
 done
 
+# The NATS client port is part of the stack contract (JetStream event tests);
+# same readiness wait as the XMPP ports.
+for i in $(seq 1 60); do
+  if (echo > /dev/tcp/127.0.0.1/4222) 2>/dev/null; then
+    break
+  fi
+  if [[ "$i" == 60 ]]; then
+    echo "NATS did not open port 4222 in time; check 'docker compose logs nats'." >&2
+    exit 1
+  fi
+  sleep 1
+done
+
 # Re-registering an existing account fails; the exit code is ignored so this
 # stays idempotent without depending on version-specific error strings.
 while read -r user password; do
@@ -66,5 +79,6 @@ echo "  c2s STARTTLS:   127.0.0.1:5222"
 echo "  c2s direct TLS: 127.0.0.1:5223"
 echo "  HTTPS (file share, websocket): 127.0.0.1:5281"
 echo "  HTTP (debug only): 127.0.0.1:5280"
+echo "  NATS: 127.0.0.1:4222 (monitoring: http://127.0.0.1:8222)"
 echo "  JID domain: xmpp.test   CA to trust: $PWD/certs/ca/ca.crt"
 echo "Verify with: uv run python -m unittest discover -s tests"

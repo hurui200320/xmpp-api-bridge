@@ -3,35 +3,30 @@
 The docker compose stack there is shared between manual development and these
 integration tests (see tests/xmpp_server/README.md): a server that is already
 running is reused, but only if it matches the current configuration and
-certificates (see _ensure_not_stale). Otherwise a temporary one is started and
-removed again when the test process exits. Set XMPP_TEST_KEEP=1 to keep a
-temporary server for debugging a failure.
+certificates (see ComposeStack.ensure_hash_compatible in compose_stack.py,
+which owns the shared compose lifecycle, fingerprint and teardown). Otherwise
+a temporary one is started and removed again when the test process exits. Set
+XMPP_TEST_KEEP=1 to keep a temporary stack for debugging a failure.
+
+Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
+DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
+connect_client, disconnect_and_wait, probe_login, TestXmppServer,
+get_test_server. docker_compose_available moved to compose_stack.py.
 """
 
 import asyncio
-import atexit
 import contextlib
-import hashlib
-import os
 import secrets
-import shutil
-import socket
 import ssl
-import subprocess
-import sys
 import time
-from pathlib import Path
 from typing import cast
 
 from slixmpp import ClientXMPP
 
-STACK_DIR = Path(__file__).resolve().parent.parent / "xmpp_server"
-COMPOSE_FILE = STACK_DIR / "compose.yaml"
-PROSODY_CONFIG = STACK_DIR / "prosody.cfg.lua"
+from .compose_stack import STACK_DIR, ComposeStack, wait_tcp
+
 ACCOUNTS_FILE = STACK_DIR / "accounts.txt"
 CA_CERT_PATH = STACK_DIR / "certs" / "ca" / "ca.crt"
-SERVER_CERT_PATH = STACK_DIR / "certs" / "xmpp.test.crt"
-STACK_HASH_FILE = STACK_DIR / ".stack-hash"
 
 DOMAIN = "xmpp.test"
 HOST = "127.0.0.1"
@@ -41,29 +36,6 @@ DIRECT_TLS_PORT = 5223
 LOGIN_TIMEOUT_SECONDS = 30.0
 _DISCONNECT_TIMEOUT_SECONDS = 5.0
 _PROBE_DEADLINE_SECONDS = 60.0
-
-
-def docker_compose_available() -> bool:
-  """Whether the docker compose CLI works and the daemon is reachable.
-
-  `docker compose version` only proves the CLI is installed; a `ps` call
-  requires daemon contact, so tests also skip when the CLI exists but the
-  daemon is not running. The probe runs at test discovery (module import),
-  so the timeout keeps a hung docker daemon from blocking the whole suite.
-  """
-  if shutil.which("docker") is None:
-    return False
-  try:
-    probe = subprocess.run(
-      ["docker", "compose", "-f", str(COMPOSE_FILE), "ps", "-q"],
-      capture_output=True,
-      check=False,
-      stdin=subprocess.DEVNULL,
-      timeout=15.0,
-    )
-  except subprocess.TimeoutExpired:
-    return False
-  return probe.returncode == 0
 
 
 def load_accounts() -> list[tuple[str, str]]:
@@ -159,86 +131,17 @@ class TestXmppServer:
   """Starts or reuses the docker compose stack in tests/xmpp_server."""
 
   def __init__(self) -> None:
-    self._started_by_fixture = False
-
-  def _compose(self, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-      ["docker", "compose", "-f", str(COMPOSE_FILE), *args],
-      capture_output=True,
-      check=False,
-      # docker compose exec pipes stdin to the container process even with
-      # -T; a devnull stdin keeps it from consuming the caller's input.
-      stdin=subprocess.DEVNULL,
-      timeout=timeout,
-    )
-
-  def _service_running(self) -> bool:
-    result = self._compose("ps", "-q", "prosody")
-    if result.returncode != 0 or not result.stdout.strip():
-      return False
-    container_id = result.stdout.decode().strip().splitlines()[0]
-    inspect = subprocess.run(
-      ["docker", "inspect", "-f", "{{.State.Running}}", container_id],
-      capture_output=True,
-      check=False,
-      stdin=subprocess.DEVNULL,
-      timeout=30.0,
-    )
-    return inspect.stdout.decode().strip() == "true"
+    self._stack = ComposeStack()
 
   def start(self) -> None:
     """Ensure the stack is running (blocking). Reuses an already-running one."""
-    if self._service_running():
-      self._ensure_not_stale()
+    if self._stack.service_running("prosody"):
+      self._stack.ensure_hash_compatible()
       self._provision_accounts()
       return
-    subprocess.run([str(STACK_DIR / "generate-certs.sh")], check=True, timeout=60.0)
-    up = self._compose("up", "-d", "--quiet-pull", timeout=300.0)
-    if up.returncode != 0:
-      raise RuntimeError(f"docker compose up failed: {up.stderr.decode(errors='replace')}")
-    self._started_by_fixture = True
-    atexit.register(self._teardown)
-    self._write_stack_hash()
-    self._wait_tcp()
+    self._stack.ensure_started("prosody")
+    wait_tcp(HOST, STARTTLS_PORT)
     self._provision_accounts()
-
-  def _stack_hash(self) -> str:
-    """Fingerprint of everything that determines how a running stack behaves.
-
-    Covers the Prosody config, the compose file and the certificate material
-    the server loads at startup, so a reuse decision can detect any change
-    that would make the running server behave differently from the files on
-    disk. The byte order must match the sha256 recipe in up.sh, which writes
-    the same file for manually started stacks.
-    """
-    digest = hashlib.sha256()
-    for path in (PROSODY_CONFIG, COMPOSE_FILE, SERVER_CERT_PATH, CA_CERT_PATH):
-      digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-  def _ensure_not_stale(self) -> None:
-    """Refuse to reuse a running stack started from other config or certs.
-
-    The fingerprint (.stack-hash) is written by whoever started the stack
-    (up.sh or these tests). A missing or mismatching fingerprint means the
-    running server cannot be trusted to match the files on disk, and the
-    caller gets instructions to start a fresh one.
-    """
-    try:
-      recorded = STACK_HASH_FILE.read_text(encoding="utf-8").strip()
-      current = self._stack_hash()
-    except FileNotFoundError:
-      recorded, current = None, None
-    if recorded is None or current is None or recorded != current:
-      raise RuntimeError(
-        "The running test server was started from a different configuration "
-        "or certificates (or its fingerprint is unknown); refusing to reuse "
-        f"it. Run {STACK_DIR / 'down.sh'} and start the server again "
-        "(./up.sh or rerun the tests)."
-      )
-
-  def _write_stack_hash(self) -> None:
-    STACK_HASH_FILE.write_text(self._stack_hash() + "\n", encoding="utf-8")
 
   async def ensure_ready(self) -> None:
     """Start the stack if needed, then wait until a real XMPP session succeeds."""
@@ -255,21 +158,10 @@ class TestXmppServer:
         await asyncio.sleep(2.0)
     raise TimeoutError(f"test server never became ready within {_PROBE_DEADLINE_SECONDS}s: {last_error}")
 
-  def _wait_tcp(self, timeout: float = 60.0) -> None:
-    """Wait until something accepts TCP connections on the c2s port."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-      with socket.socket() as sock:
-        sock.settimeout(1.0)
-        if sock.connect_ex((HOST, STARTTLS_PORT)) == 0:
-          return
-      time.sleep(0.5)
-    raise TimeoutError(f"nothing listening on {HOST}:{STARTTLS_PORT} within {timeout}s")
-
   def _provision_accounts(self) -> None:
     """Register the accounts from accounts.txt; duplicates are tolerated."""
     for user, password in load_accounts():
-      result = self._compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
+      result = self._stack.compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
       # Re-registering an existing account fails; the login probe in
       # ensure_ready() verifies the accounts actually work, so non-zero exit
       # codes only surface as a warning here.
@@ -294,24 +186,13 @@ class TestXmppServer:
   def _register_ephemeral_account(self) -> tuple[str, str]:
     user = f"eph-{secrets.token_hex(8)}"
     password = secrets.token_hex(16)
-    result = self._compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
+    result = self._stack.compose("exec", "-T", "prosody", "prosodyctl", "register", user, DOMAIN, password)
     if result.returncode != 0:
       # Unlike _provision_accounts, a fresh random name cannot collide, so a
       # failure here is a real problem.
       output = (result.stderr + result.stdout).decode(errors="replace").strip()
       raise RuntimeError(f"registering {user}@{DOMAIN} failed: {output}")
     return user, password
-
-  def _teardown(self) -> None:
-    if not self._started_by_fixture or os.environ.get("XMPP_TEST_KEEP") == "1":
-      return
-    down = self._compose("down", "-v", timeout=120.0)
-    if down.returncode != 0:
-      # atexit output must go to stderr; a leaked stack should be visible.
-      print(
-        f"test server teardown failed: {down.stderr.decode(errors='replace').strip()}",
-        file=sys.stderr,
-      )
 
 
 _server: TestXmppServer | None = None

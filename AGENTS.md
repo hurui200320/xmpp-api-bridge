@@ -185,10 +185,10 @@ The `reuse` invocation above is pinned to the exact version CI runs (`.github/wo
 declares the repository's default licenses: a new file must either carry a valid SPDX header or be covered by a
 `REUSE.toml` entry, otherwise the violation surfaces only in CI.
 
-The discover command also runs the integration tests in `tests/integration/`, which drive the local Prosody stack in
-`tests/xmpp_server/` through docker compose (c2s, TLS, MUC, file share, MAM/PEP) and skip automatically when
-`docker compose` is unavailable. The same stack serves manual development; see `tests/xmpp_server/README.md` for
-accounts, ports and client setup.
+The discover command also runs the integration tests in `tests/integration/`, which drive the local test stack in
+`tests/xmpp_server/` through docker compose — Prosody (c2s, TLS, MUC, file share, MAM/PEP) and a JetStream-enabled
+NATS 2.15 server (event streams, consumers, ACL) — and skip automatically when `docker compose` is unavailable. The
+same stack serves manual development; see `tests/xmpp_server/README.md` for accounts, ports and client setup.
 
 CI runs four separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
 `tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py` and `test_nats_schema.py`
