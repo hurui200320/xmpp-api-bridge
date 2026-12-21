@@ -10,7 +10,7 @@ protocol-specific readiness probes and provisioning live in xmpp_server.py
 and nats_server.py.
 
 Public API: STACK_DIR, COMPOSE_FILE, docker_compose_available, wait_tcp,
-get_stack, ComposeStack.
+generate_certs, get_stack, ComposeStack.
 """
 
 import atexit
@@ -61,6 +61,27 @@ def wait_tcp(host: str, port: int, timeout: float = 60.0) -> None:
   raise TimeoutError(f"nothing listening on {host}:{port} within {timeout}s")
 
 
+def generate_certs() -> None:
+  """Run the stack's generate-certs.sh (idempotent: existing certs are kept).
+
+  The script's success note and openssl chatter stay out of the test output;
+  on failure its own explanation from stderr is raised instead of a bare
+  exit-status message.
+  """
+  try:
+    subprocess.run(
+      [str(STACK_DIR / "generate-certs.sh")],
+      capture_output=True,
+      check=True,
+      timeout=60.0,
+    )
+  except subprocess.CalledProcessError as exc:
+    # CalledProcessError.stderr is str | bytes | None; capture_output ran
+    # without text=True, so bytes is the real case and the rest is empty.
+    stderr = exc.stderr if isinstance(exc.stderr, bytes) else b""
+    raise RuntimeError(f"certificate generation failed: {stderr.decode(errors='replace').strip()}") from exc
+
+
 class ComposeStack:
   """Single lifecycle owner of the compose stack within one test process.
 
@@ -106,11 +127,15 @@ class ComposeStack:
 
     The first call brings both services up from a wiped state: a leftover
     stack of a previous run is removed first (see _wipe), the certificates
-    are generated if missing (generate-certs.sh; they are part of the
+    are generated if missing (see generate_certs; they are part of the
     mounted configuration) and both services start together. Later calls
-    return immediately; the teardown at process exit owns the cleanup.
+    return immediately while the stack is actually running; if it vanished
+    underneath (an external `down`, a daemon restart, or the lifecycle
+    tests' private ComposeStack instances), it is brought back with a plain
+    up — the volumes survive that, so no data is destroyed. The teardown at
+    process exit owns the cleanup.
     """
-    if self._started:
+    if self._started and self._any_service_running():
       return
     if self._any_service_running():
       # Not started by this process: a leftover of an earlier run (for
@@ -118,7 +143,7 @@ class ComposeStack:
       # from a known-fresh state instead of unknown leftovers.
       print("Wiping the leftover test stack from a previous run.", flush=True)
       self._wipe(reason="leftover stack of a previous run")
-    subprocess.run([str(STACK_DIR / "generate-certs.sh")], check=True, timeout=60.0)
+    generate_certs()
     up = self.compose("up", "-d", "--quiet-pull", timeout=300.0)
     if up.returncode != 0:
       # `up` may have started some services before failing; never leak them.

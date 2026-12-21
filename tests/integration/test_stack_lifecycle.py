@@ -13,16 +13,23 @@ tests share. tearDownModule() resyncs the shared get_stack() instance when a
 full-suite run reached this module, so the tests stay correct regardless of
 the module order unittest discovery picks.
 
+Two cheap pins also cover the fixture wiring the contract rests on: both
+fixtures must use the single get_stack() accessor (always checked), and —
+against the real daemon — a second fixture's start() must reuse the running
+containers instead of wiping them.
+
 This module is self-contained test code; it exports no API for other modules.
 """
 
+import contextlib
 import os
-import subprocess
 import time
 import unittest
+from collections.abc import Generator
 from unittest import mock
 
-from .compose_stack import STACK_DIR, ComposeStack, docker_compose_available, get_stack
+from . import compose_stack, nats_server, xmpp_server
+from .compose_stack import ComposeStack, docker_compose_available, generate_certs, get_stack
 
 _READY_TIMEOUT_SECONDS = 60.0
 _POLL_INTERVAL_SECONDS = 0.5
@@ -68,11 +75,25 @@ def _await_running_services(stack: ComposeStack) -> set[str]:
 
 def _start_leftover_stack() -> None:
   """Simulate a stack a previous run left behind: certificates, then a plain up."""
-  subprocess.run([str(STACK_DIR / "generate-certs.sh")], check=True, timeout=60.0)
+  generate_certs()
   stack = ComposeStack()
   up = stack.compose("up", "-d", "--quiet-pull", timeout=300.0)
   if up.returncode != 0:
     raise RuntimeError(f"arranging the leftover stack failed: {up.stderr.decode(errors='replace')}")
+
+
+@contextlib.contextmanager
+def _without_keep_flag() -> Generator[None]:
+  """Run a block with XMPP_TEST_KEEP neutralized so teardown really runs.
+
+  The keep flag is the documented debugging escape hatch; a developer who
+  exports it must not get spurious failures or leaked stacks from the tests
+  that pin teardown behavior (teardown would silently do nothing). The keep
+  scenario below patches the flag in explicitly instead.
+  """
+  with mock.patch.dict(os.environ):
+    os.environ.pop("XMPP_TEST_KEEP", None)
+    yield
 
 
 def setUpModule() -> None:
@@ -94,11 +115,31 @@ def tearDownModule() -> None:
   tearing down and starting again resyncs it, so any module discovered after
   this one still finds a working stack. A standalone run (shared instance
   never started) skips the restart; nothing runs after it in this process.
+  The teardown runs with the keep flag neutralized (_without_keep_flag): the
+  resync is internal bookkeeping and must also work when the developer
+  exported XMPP_TEST_KEEP=1, whose atexit teardown then keeps the fresh stack.
   """
   if not _stack_was_shared:
     return
-  get_stack().teardown()
+  with _without_keep_flag():
+    get_stack().teardown()
   get_stack().ensure_started()
+
+
+class FixtureSharingTest(unittest.TestCase):
+  """Pins the fixture wiring that the lifecycle contract rests on.
+
+  All lifecycle use in a process must go through the single get_stack()
+  instance (compose_stack.py, ComposeStack): a fixture that constructed its
+  own ComposeStack instead would wipe and restart the other fixture's stack
+  at its next start, silently (ensure_ready() re-provisions, so only the
+  time cost is visible). This class needs no daemon; the observable
+  container pin lives in StackLifecycleTest.
+  """
+
+  def test_both_fixtures_use_the_shared_stack_accessor(self) -> None:
+    self.assertIs(xmpp_server.get_stack, compose_stack.get_stack)
+    self.assertIs(nats_server.get_stack, compose_stack.get_stack)
 
 
 @unittest.skipUnless(docker_compose_available(), "docker compose is not available")
@@ -125,6 +166,19 @@ class StackLifecycleTest(unittest.TestCase):
     stack.ensure_started()
     self.assertEqual(_await_running_services(stack), {"prosody", "nats"})
 
+  def test_fixture_starts_reuse_the_running_stack(self) -> None:
+    """The second fixture's start() must reuse the stack the first one started.
+
+    End-to-end pin of the shared-instance wiring (see FixtureSharingTest for
+    why): if a fixture owned a private ComposeStack, the second start here
+    would treat the first start's stack as a leftover and replace every
+    container, which this assertion makes fail loudly.
+    """
+    xmpp_server.get_test_server().start()
+    ids_after_xmpp_start = _container_ids(get_stack())
+    nats_server.get_test_nats_server().start()
+    self.assertEqual(_container_ids(get_stack()), ids_after_xmpp_start)
+
   def test_keep_envvar_skips_the_exit_teardown(self) -> None:
     stack = ComposeStack()
     stack.ensure_started()
@@ -148,13 +202,15 @@ class StackLifecycleTest(unittest.TestCase):
     runner.ensure_started()
     self.assertEqual(_await_running_services(runner), {"prosody", "nats"})
     self.assertFalse(kept_ids & _container_ids(runner))
-    runner.teardown()
+    with _without_keep_flag():
+      runner.teardown()
 
   def test_exit_teardown_leaves_no_containers_or_volumes(self) -> None:
     stack = ComposeStack()
     stack.ensure_started()
     self.assertEqual(_await_running_services(stack), {"prosody", "nats"})
     self.assertTrue(_volume_names(stack))
-    stack.teardown()
+    with _without_keep_flag():
+      stack.teardown()
     self.assertEqual(_container_ids(stack), set())
     self.assertEqual(_volume_names(stack), set())
