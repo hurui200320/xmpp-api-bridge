@@ -135,18 +135,15 @@ Before implementing Phase 5, define and document all of the following:
 
 ## Deferred Deployment and Integration-Test Infrastructure
 
-The repository currently contains no bridge implementation, so no runtime packaging or broker fixtures exist yet. The
-behavioral contracts they must obey are already fixed by [20-NATS-Producer.md](20-NATS-Producer.md) and
-[40-Health-Probe.md](40-Health-Probe.md), and [00-Intro.md](00-Intro.md) Milestone 3 schedules the production
-deployment work. When implementation begins, create and document:
+The repository contains no bridge implementation yet, so no runtime packaging exists. The behavioral contracts it must
+obey are already fixed by [20-NATS-Producer.md](20-NATS-Producer.md) and [40-Health-Probe.md](40-Health-Probe.md), and
+[00-Intro.md](00-Intro.md) Milestone 3 schedules the production deployment work. The integration-test broker fixtures
+already exist in `tests/xmpp_server/` (Prosody plus a JetStream-enabled NATS Server 2.15 with scoped credentials and
+per-test stream/consumer fixtures, see that directory's README). When implementation begins, create and document:
 
 - the bridge's Dockerfile and its compose service, including base image, runtime user, and a container healthcheck
   against the probe routes as directed by
-  [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use);
-- the NATS service of the `tests/xmpp_server/` integration stack: NATS Server 2.15 with JetStream enabled, per the
-  reference deployment in [20-NATS-Producer.md](20-NATS-Producer.md), including ports, credentials, and the matching
-  `tests/xmpp_server/README.md` documentation;
-- per-test event stream and consumer fixtures that follow the test-isolation rules in `AGENTS.md`.
+  [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use).
 
 ## Integration Coverage No-Data Escape Hatch
 

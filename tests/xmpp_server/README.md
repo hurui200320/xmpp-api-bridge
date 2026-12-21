@@ -1,9 +1,13 @@
-# Local test XMPP server
+# Local test stack (XMPP and NATS)
 
-A general Prosody server (`xmpp.test`) for developing and testing the bridge,
-used both for manual work and by the automated integration tests in
-`tests/integration/`. The configuration is deterministic and keeps a small
-data retention, and no DNS or public certificates are needed.
+A Prosody XMPP server (`xmpp.test`) and a JetStream-enabled NATS 2.15 server
+for developing and testing the bridge, used both for manual work and by the
+automated integration tests in `tests/integration/`. The configuration is
+deterministic and keeps a small data retention, and no DNS or public
+certificates are needed.
+
+The XMPP sections below describe the Prosody server; the NATS-specific model
+is described in [NATS server](#nats-server).
 
 ## Why this works without DNS
 
@@ -27,9 +31,10 @@ the ports are bound to `127.0.0.1` only.
 
 ```bash
 ./up.sh          # generate certs if missing, start (recreate if config
-                 # changed), wait, register accounts
+                 # changed), wait, register accounts; starts Prosody and
+                 # NATS together
 ./down.sh        # stop
-./down.sh -v     # stop and wipe all server data (fresh state)
+./down.sh -v     # stop and wipe all server data, including JetStream state
 ```
 
 `up.sh` forwards extra arguments to `generate-certs.sh`, so `./up.sh --force`
@@ -53,6 +58,66 @@ the integration tests:
 | alice   | alice-test-password  | test actor (human-like client)        |
 | bob     | bob-test-password    | test actor (human-like client)        |
 | bridge  | bridge-test-password | the bridge's account (regular user)   |
+
+## NATS server
+
+The `nats` service runs NATS Server 2.15 (`nats:2.15` image) with JetStream
+enabled and file storage on the `nats-data` volume, which `./down.sh -v`
+wipes together with the Prosody data. The bridge contract is written against
+Server 2.15 (see docs/20-NATS-Producer.md, Retention Policy Selection): the
+integration tests verify the reported server version, so a newer image fails
+loudly instead of quietly changing retention semantics. Like the Prosody tag,
+`2.15` is a floating branch tag; pin by digest in `compose.yaml` as a
+temporary measure if an update ever breaks the tests.
+
+### NATS accounts and permissions
+
+Credentials live only in `nats-accounts.conf` (included by `nats.conf`, which
+holds the server-wide settings). That file is the single source of truth: the
+integration tests parse it instead of repeating its values in Python, so
+editing a password there is enough. The ports are bound to `127.0.0.1` only,
+so these are not secrets.
+
+All application users share one deployment account (`APP`), because JetStream
+streams and consumers are account-scoped: the bridge's publications, the
+downstream's consumers and the harness's fixtures must see the same stream.
+The documented bridge/downstream separation is expressed as per-user
+permissions inside that account.
+
+| User | Password | Role |
+| :--- | :--- | :--- |
+| `sys` (account SYS) | `sys-nats-password` | required system account, no test role |
+| `admin` | `admin-nats-password` | test harness only: creates and deletes per-test streams and consumers; not part of the bridge/downstream contract |
+| `bridge` | `bridge-nats-password` | the bridge's documented grants: publish `xmpp.v1.event.<bridgeId>.>`, serve `xmpp.v1.rpc.<bridgeId>.>`, read-only stream info on its stream |
+| `downstream` | `downstream-nats-password` | the logical downstream's documented grants: call `xmpp.v1.rpc.<bridgeId>.>`, consume `xmpp.v1.event.<bridgeId>.>`, create and drive consumers on the bridge's stream |
+
+The BRIDGE and DOWNSTREAM subjects are scoped to one static bridgeId and one
+static JetStream stream; both values live only in the permission patterns of
+`nats-accounts.conf` (the tests derive them from the file, see
+`tests/integration/nats_server.py`). The static stream itself is shared state
+like the Prosody accounts: `nats_server.py` creates it idempotently (File
+storage, Limits retention) if it is missing, fixtures never delete it, and
+`./down.sh -v` wipes it.
+
+Per-test resources never use the static scope: each test derives a random
+bridgeId, stream, subject hierarchy and consumer names (the test isolation
+rules in `AGENTS.md`), creates its stream through the ADMIN account, and
+deletes exactly that stream afterwards. Leftovers from a crashed test are
+harmless (random names, bounded account quotas) and are wiped by
+`./down.sh -v`.
+
+### NATS connection details
+
+| Service | Address | Transport |
+| :--- | :--- | :--- |
+| client | `127.0.0.1:4222` | plain TCP (`nats://127.0.0.1:4222`), user/password auth |
+| monitoring | `http://127.0.0.1:8222` | debug only: `/healthz`, `/jsz`; never part of the bridge contract |
+
+```python
+import nats
+
+client = await nats.connect("nats://127.0.0.1:4222", user="admin", password="admin-nats-password")
+```
 
 ## Connection details
 
@@ -95,12 +160,12 @@ writing code, run the integration smoke tests:
 uv run python -m unittest discover -s tests
 ```
 
-The tests in `tests/integration/` reuse this server if it is already running;
+The tests in `tests/integration/` reuse this stack if it is already running;
 otherwise they start a temporary one and remove it again when the test process
 exits (set `XMPP_TEST_KEEP=1` to keep it for debugging a failure). Before
-reusing a running server, they compare a fingerprint of the configuration and
+reusing a running stack, they compare a fingerprint of the configuration and
 certificates against `.stack-hash`, written whenever a stack is started (by
-`up.sh` or the tests). A running server started from different config or
+`up.sh` or the tests). A running stack started from different config or
 certificates is refused: the tests fail and ask you to run `./down.sh` first.
 `./up.sh` recreates the stack automatically in the same situation.
 
@@ -109,7 +174,9 @@ certificates is refused: the tests fail and ask you to run `./down.sh` first.
 | File | Purpose |
 | :--- | :--- |
 | `prosody.cfg.lua` | full standalone Prosody config, all settings explicit |
-| `compose.yaml` | single prosody service, ports bound to 127.0.0.1 |
+| `nats.conf` | full standalone NATS server config; includes the accounts file |
+| `nats-accounts.conf` | NATS accounts, credentials and permissions (strict JSON; read by the server and parsed by the tests) |
+| `compose.yaml` | prosody and nats services, ports bound to 127.0.0.1 |
 | `generate-certs.sh` | local CA + multi-SAN certificate, idempotent (`--force` regenerates) |
 | `accounts.txt` | test account credentials, read by `up.sh` and the integration tests |
 | `up.sh` / `down.sh` / `register-user.sh` | lifecycle helpers |
@@ -120,15 +187,26 @@ certificates is refused: the tests fail and ask you to run `./down.sh` first.
 
 ```bash
 docker compose logs prosody                          # server logs
+docker compose logs nats                             # NATS server logs
 docker compose exec prosody prosodyctl check config  # config syntax
 docker compose exec prosody prosodyctl check dns     # expected to complain: no SRV by design
+curl -s http://127.0.0.1:8222/healthz                # NATS liveness
+curl -s http://127.0.0.1:8222/jsz?accounts=true      # JetStream state per account
 ```
+
+A `docker compose up` failure naming port 4222 or 8222 means another process
+on the host already owns the port; stop that process first. The stack
+fingerprint covers both configs, so editing `nats.conf` or
+`nats-accounts.conf` while the stack runs makes the next `./up.sh` or test run
+recreate it automatically.
 
 Accounts are stored in the data volume, and `register` only creates
 accounts, never updates them: if you edit a password in `accounts.txt`
 while the server exists, the new password is silently ignored and logins
 with it fail. Run `./down.sh -v` to wipe the accounts; the next start
-re-creates them from `accounts.txt`.
+re-creates them from `accounts.txt`. NATS credentials live in
+`nats-accounts.conf` and are loaded at server start: the same recreation
+applies after editing them.
 
 The image tag `13.0` is a floating branch tag (rebuilds with new 13.0.x
 releases). If a server update ever breaks the tests, pin the image by digest in
