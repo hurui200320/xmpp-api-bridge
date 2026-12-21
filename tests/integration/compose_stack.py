@@ -9,8 +9,9 @@ This module owns the compose CLI invocation and that lifecycle; the
 protocol-specific readiness probes and provisioning live in xmpp_server.py
 and nats_server.py.
 
-Public API: STACK_DIR, COMPOSE_FILE, docker_compose_available, wait_tcp,
-generate_certs, get_stack, ComposeStack.
+Public API: STACK_DIR, docker_compose_available, wait_tcp, generate_certs,
+get_stack, ComposeStack. COMPOSE_FILE is module-internal: it parameterizes
+this module's own compose invocations and no other module consumes it.
 """
 
 import atexit
@@ -75,6 +76,8 @@ def generate_certs() -> None:
       check=True,
       timeout=60.0,
     )
+  except subprocess.TimeoutExpired as exc:
+    raise RuntimeError(f"certificate generation timed out after {exc.timeout}s") from exc
   except subprocess.CalledProcessError as exc:
     # CalledProcessError.stderr is str | bytes | None; capture_output ran
     # without text=True, so bytes is the real case and the rest is empty.
@@ -135,9 +138,10 @@ class ComposeStack:
     up — the volumes survive that, so no data is destroyed. The teardown at
     process exit owns the cleanup.
     """
-    if self._started and self._any_service_running():
+    running = self._any_service_running()
+    if self._started and running:
       return
-    if self._any_service_running():
+    if running:
       # Not started by this process: a leftover of an earlier run (for
       # example one kept with XMPP_TEST_KEEP). Wipe it so this run starts
       # from a known-fresh state instead of unknown leftovers.
