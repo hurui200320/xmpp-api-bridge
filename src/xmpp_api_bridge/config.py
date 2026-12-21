@@ -67,7 +67,8 @@ any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
 Public API: ``TlsMode``, ``InitialPresenceMode``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
 ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
-``BridgeConfig``, ``ConfigurationError``, and ``load_config``.
+``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token charset
+of 20-NATS-Producer.md, shared with ``nats_io.validation``).
 """
 
 import ipaddress
@@ -85,8 +86,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, f
 
 _ENV_FILE_VARIABLE = "XAB_CONFIG"
 
-# Subject-token charset from 20-NATS-Producer.md: a bridgeId occupies exactly one NATS subject token.
-_BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+# Subject-token charset from 20-NATS-Producer.md: a bridgeId occupies exactly one NATS subject token. This is
+# the charset's single home: nats_io.validation imports it for the same documented rule at subject-pattern
+# construction time (a top-level import in the other direction is impossible: nats_io's package init imports
+# this module through its connection module).
+BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # The expected stream name is an opaque identifier; the bridge deliberately reuses the same conservative charset.
 _STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # Light RFC 7622 syntax check only; PRECIS normalization stays with the XMPP layer at connect time.
@@ -310,7 +314,7 @@ class BridgeConfig(_FrozenModel):
   @field_validator("bridge_id")
   @classmethod
   def _validate_bridge_id(cls, value: str) -> str:
-    if _BRIDGE_ID_PATTERN.fullmatch(value) is None:
+    if BRIDGE_ID_PATTERN.fullmatch(value) is None:
       raise ValueError("bridge_id must match [A-Za-z0-9_-]+")
     return value
 

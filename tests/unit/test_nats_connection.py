@@ -182,6 +182,64 @@ class ConnectTest(NatsConnectionTest):
     with self.assertRaises(RuntimeError):
       await self.conn.connect()
 
+  async def test_a_concurrent_connect_is_rejected_until_the_first_connect_settles(self) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_connect(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      started.set()
+      await release.wait()
+      return self.client
+
+    self.stub.connect.side_effect = gated_connect
+    first = asyncio.create_task(self.conn.connect())
+    await started.wait()
+    with self.assertRaises(RuntimeError):
+      await self.conn.connect()
+    release.set()
+    await first
+    # The first connect completed and reported the transport; only the not-yet-run stream validation
+    # keeps the readiness reason in the NATS group.
+    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+
+  async def test_a_close_during_the_handshake_makes_connect_abandon_the_completed_client(self) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_connect(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      started.set()
+      await release.wait()
+      return self.client
+
+    self.stub.connect.side_effect = gated_connect
+    connect_task = asyncio.create_task(self.conn.connect())
+    await started.wait()
+    await self.conn.close()
+    release.set()
+    await connect_task
+    # The late client is closed instead of adopted: the transport is never reported available and no
+    # nats-py task survives; the wrapper stays closed for validation and later connects.
+    self.stub.close.assert_awaited_once_with(self.client)
+    self.stub.drain.assert_not_awaited()
+    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+    outcome = await self.conn.validate_expected_stream()
+    self.assertEqual(outcome.reason, ValidationFailureReason.NOT_CONNECTED)
+    self.stub.inspect_stream.assert_not_awaited()
+
 
 class ValidateTest(NatsConnectionTest):
   async def test_a_valid_stream_is_reported_for_its_connection(self) -> None:
@@ -234,7 +292,8 @@ class ValidateTest(NatsConnectionTest):
 
   async def test_validation_without_a_connection_fails_without_reporting(self) -> None:
     outcome = await self.conn.validate_expected_stream()
-    self.assertEqual(outcome.reason, ValidationFailureReason.INSPECTION_FAILURE)
+    self.assertEqual(outcome.reason, ValidationFailureReason.NOT_CONNECTED)
+    self.assertIn("not connected", outcome.detail)
     self.stub.inspect_stream.assert_not_awaited()
 
   async def test_validation_after_close_fails_without_reporting(self) -> None:
@@ -242,7 +301,7 @@ class ValidateTest(NatsConnectionTest):
     await self.conn.close()
     self.stub.inspect_stream.return_value = _VALID_FACTS
     outcome = await self.conn.validate_expected_stream()
-    self.assertEqual(outcome.reason, ValidationFailureReason.INSPECTION_FAILURE)
+    self.assertEqual(outcome.reason, ValidationFailureReason.NOT_CONNECTED)
     self.stub.inspect_stream.assert_not_awaited()
 
   async def test_a_validation_from_a_superseded_connection_is_not_reported(self) -> None:
@@ -318,6 +377,49 @@ class ConnectionObservationTest(NatsConnectionTest):
     await self._wait_for_revalidation_to_finish()
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
 
+  async def test_a_superseded_revalidation_is_never_logged_as_a_success(self) -> None:
+    # A revalidation overtaken by another connection transition must not claim a result for a connection
+    # that was already replaced: its discard is debug-visible only, and the revalidated success line
+    # appears exactly once, for the validation of the current connection.
+    first_started = asyncio.Event()
+    first_release = asyncio.Event()
+    second_started = asyncio.Event()
+    second_release = asyncio.Event()
+    calls = {"count": 0}
+
+    async def gated_inspect(client: Client, stream: str) -> StreamFacts | None:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        first_started.set()
+        await first_release.wait()
+      else:
+        second_started.set()
+        await second_release.wait()
+      return _VALID_FACTS
+
+    await self.conn.connect()
+    self.stub.inspect_stream.side_effect = gated_inspect
+    callbacks = self._callbacks()
+    await callbacks["disconnected_cb"]()
+    await callbacks["reconnected_cb"]()
+    await first_started.wait()
+    running = [task for task in asyncio.all_tasks() if task.get_name() == _REVALIDATION_TASK_NAME and not task.done()]
+    self.assertEqual(len(running), 1)
+    first_task = running[0]
+    await callbacks["disconnected_cb"]()
+    await callbacks["reconnected_cb"]()
+    await second_started.wait()
+    with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="DEBUG") as captured:
+      first_release.set()
+      await first_task
+      second_release.set()
+      await self._wait_for_revalidation_to_finish()
+    self.assertEqual(len([line for line in captured.output if "revalidated after reconnection" in line]), 1)
+    self.assertEqual(
+      len([line for line in captured.output if "Discarded a post-reconnect stream validation" in line]), 1
+    )
+    self.assertIsNone(self._snapshot_reason())
+
   async def test_an_unexpected_close_reports_the_loss(self) -> None:
     await self._connect_and_validate()
     await self._callbacks()["closed_cb"]()
@@ -373,7 +475,7 @@ class CloseTest(NatsConnectionTest):
     self.stub.close.assert_awaited_once_with(self.client)
 
   async def test_close_falls_back_to_immediate_close_when_the_drain_times_out(self) -> None:
-    async def hanging_drain() -> None:
+    async def hanging_drain(client: Client) -> None:
       await asyncio.Event().wait()  # never set: the drain hangs until close's drain bound cancels it
 
     await self.conn.connect()
@@ -382,6 +484,24 @@ class CloseTest(NatsConnectionTest):
     with mock.patch.object(connection_module, "_DRAIN_TIMEOUT_SECONDS", 0.05):
       await self.conn.close()
     # The cancelled drain must not leave the fallback undone: the client is closed immediately.
+    self.stub.close.assert_awaited_once_with(self.client)
+
+  async def test_a_cancelled_close_still_closes_the_client_and_reraises(self) -> None:
+    # A caller abandoning shutdown must not leave nats-py tasks behind either: the fallback closes the
+    # client before the cancellation propagates.
+    started = asyncio.Event()
+
+    async def hanging_drain(client: Client) -> None:
+      started.set()
+      await asyncio.Event().wait()  # never set: the cancellation of close() is what ends this await
+
+    await self.conn.connect()
+    self.stub.drain.side_effect = hanging_drain
+    close_task = asyncio.create_task(self.conn.close())
+    await started.wait()
+    close_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await close_task
     self.stub.close.assert_awaited_once_with(self.client)
 
   async def test_close_without_a_connection_is_inert(self) -> None:

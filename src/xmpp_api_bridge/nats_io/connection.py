@@ -63,6 +63,7 @@ class NatsConnection:
     self._client: wire.Client | None = None
     self._generation = 0
     self._closing = False
+    self._connecting = False
     self._revalidations: set[asyncio.Task[None]] = set()
 
   async def connect(self) -> None:
@@ -74,16 +75,29 @@ class NatsConnection:
     (docs/40-Health-Probe.md, State Transitions). The runtime status is touched only after the connection is
     established, and the connection-state callbacks are inert until then, so retry noise from a handshake
     that has not completed cannot report a connection that was never made.
+
+    The wrapper is single-use and one connect at a time: a concurrent, repeated, or post-close call raises
+    RuntimeError, and a close that runs while the handshake is still in flight wins — the completed
+    handshake's client is closed instead of being adopted, so nothing reports or leaks after close began.
     """
-    if self._closing or self._client is not None:
-      raise RuntimeError("NatsConnection is single-use: connect after close or double connect is invalid")
-    client = await wire.connect(
-      self._nats_config,
-      error_cb=self._on_error,
-      disconnected_cb=self._on_disconnected,
-      reconnected_cb=self._on_reconnected,
-      closed_cb=self._on_closed,
-    )
+    if self._closing or self._connecting or self._client is not None:
+      raise RuntimeError("NatsConnection is single-use: a concurrent, repeated, or post-close connect is invalid")
+    self._connecting = True
+    try:
+      client = await wire.connect(
+        self._nats_config,
+        error_cb=self._on_error,
+        disconnected_cb=self._on_disconnected,
+        reconnected_cb=self._on_reconnected,
+        closed_cb=self._on_closed,
+      )
+    finally:
+      self._connecting = False
+    if self._closing:
+      # A close that ran during the handshake owns the shutdown; the client is closed here so no nats-py
+      # task survives it, and the transport is never reported for a closing wrapper.
+      await wire.close(client)
+      return
     self._client = client
     self._generation += 1
     self._status.set_nats_transport_available(True)
@@ -92,13 +106,15 @@ class NatsConnection:
     """Validate the expected stream on the current connection and report the result for it.
 
     Returns the typed outcome; the caller decides what a failed validation means for the process, while
-    readiness follows from the reported conditions alone. When called without a live connection the
-    outcome is an inspection failure and nothing is reported, because nothing was validated.
+    readiness follows from the reported conditions alone. When called without a live connection the outcome
+    is NOT_CONNECTED and nothing is reported, because nothing was inspected or validated.
     """
     generation = self._generation
     client = self._client
     if client is None:
-      return StreamValidationOutcome.invalid(ValidationFailureReason.INSPECTION_FAILURE, "the wrapper is not connected")
+      return StreamValidationOutcome.invalid(
+        ValidationFailureReason.NOT_CONNECTED, "the wrapper is not connected; nothing was inspected or validated"
+      )
     try:
       facts = await wire.inspect_stream(client, self._expected_stream)
     except wire.InspectionError as exc:
@@ -129,8 +145,9 @@ class NatsConnection:
 
     Readiness is withdrawn by the caller's shutdown sequence (runtime_status.mark_shutting_down), so this
     wrapper stops reporting transport transitions once closing begins and a close-time disconnect cannot
-    race the shutdown state. A drain that cannot complete (closed, mid-outage, stalled flush) falls back
-    to closing the client immediately so no nats-py task survives the call.
+    race the shutdown state. A drain that cannot complete (closed, mid-outage, stalled flush, cancelled
+    close) falls back to closing the client immediately so no nats-py task survives the call in any case;
+    a cancellation is re-raised after the fallback so the caller's shutdown keeps its outcome.
     """
     if self._closing:
       return
@@ -148,12 +165,19 @@ class NatsConnection:
       return
     try:
       await asyncio.wait_for(wire.drain(client), timeout=_DRAIN_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+      # A cancelled close() must not skip the fallback either: the client is closed so no nats-py task
+      # survives the call, then the cancellation propagates to the caller.
+      _LOGGER.warning("Graceful NATS drain was cancelled; closing the connection immediately")
+      await wire.close(client)
+      raise
     except Exception as exc:
       # Any drain failure (already closed, reconnecting mid-outage, flush timeout, my wait_for timeout)
       # must not leave nats-py's tasks alive, so the fallback closes unconditionally.
       _LOGGER.warning("Graceful NATS drain did not complete (%s); closing the connection immediately", exc)
       await wire.close(client)
-    self._client = None
+    finally:
+      self._client = None
 
   # Connection observations: nats-py calls these on the bridge's event loop. A redundant report of an
   # unchanged value is not a transition (runtime_status.py), so every observed event is reported.
@@ -199,12 +223,23 @@ class NatsConnection:
 
   async def _revalidate(self) -> None:
     """Revalidate after a reconnect and log the outcome; the result reporting happens in validate_expected_stream."""
+    # The same generation the validation below captures (no await separates the two reads): comparing it
+    # afterwards tells whether the reporting gate applied this outcome or discarded it as superseded, so
+    # the log never claims a result for a connection that was already replaced (module docstring).
+    generation = self._generation
     try:
       outcome = await self.validate_expected_stream()
     except Exception:
       # A crashing validation must not kill the revalidation task noisily; readiness stays not-ready
       # because nothing validated this connection, and the failure is logged loudly for operators.
       _LOGGER.exception("Expected stream revalidation crashed after reconnection")
+      return
+    if generation != self._generation:
+      _LOGGER.debug(
+        "Discarded a post-reconnect stream validation from connection generation %d (current is %d)",
+        generation,
+        self._generation,
+      )
       return
     if outcome.ok:
       _LOGGER.info("Expected stream %r revalidated after reconnection", self._expected_stream)

@@ -20,12 +20,14 @@ Public API: ``StreamFacts``, ``ValidationFailureReason``, ``StreamValidationOutc
 ``validate_stream_facts``, and ``expected_event_subject_pattern``.
 """
 
-import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-# docs/20-NATS-Producer.md, Subject and Stream Model: bridgeId must occupy exactly one subject token.
-_BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+from xmpp_api_bridge.config import BRIDGE_ID_PATTERN
+
+# docs/20-NATS-Producer.md, Subject and Stream Model: bridgeId must occupy exactly one subject token. The
+# compiled charset lives at its single home in config.py (BRIDGE_ID_PATTERN), next to the bridge_id rule that
+# first enforces it at parse time; this module applies the same rule when it builds the subject pattern.
 
 # Raw JetStream wire values of StreamFacts.retention and StreamFacts.storage, kept as plain strings so an
 # unknown server-reported value flows through the projection and fails validation loudly with the server's
@@ -44,6 +46,9 @@ class ValidationFailureReason(StrEnum):
   not serve the request at all; nats-py reports both as an unanswered request (see ``wire.InspectionError``).
   It is therefore not proof of a permission gap, and a consumer MUST NOT treat it as a terminal
   configuration verdict.
+
+  ``NOT_CONNECTED`` is not a stream deviation: it reports that no inspection ran because the wrapper had no
+  live connection (``NatsConnection.validate_expected_stream``), so nothing was validated for any connection.
   """
 
   MISSING = "MISSING"
@@ -52,6 +57,7 @@ class ValidationFailureReason(StrEnum):
   UNSUPPORTED_STORAGE = "UNSUPPORTED_STORAGE"
   INSPECTION_UNAUTHORIZED = "INSPECTION_UNAUTHORIZED"
   INSPECTION_FAILURE = "INSPECTION_FAILURE"
+  NOT_CONNECTED = "NOT_CONNECTED"
 
 
 def expected_event_subject_pattern(bridge_id: str) -> str:
@@ -61,7 +67,7 @@ def expected_event_subject_pattern(bridge_id: str) -> str:
   Model); a value outside the documented charset is rejected instead of producing a pattern for the
   wrong subject hierarchy.
   """
-  if _BRIDGE_ID_PATTERN.fullmatch(bridge_id) is None:
+  if BRIDGE_ID_PATTERN.fullmatch(bridge_id) is None:
     raise ValueError(f"bridgeId must match [A-Za-z0-9_-]+ so it occupies one subject token: {bridge_id!r}")
   return f"xmpp.v1.event.{bridge_id}.>"
 
