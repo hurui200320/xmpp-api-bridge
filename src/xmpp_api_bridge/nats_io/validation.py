@@ -17,7 +17,7 @@ inspection itself succeeded and no stream carries the expected name.
 Package-internal module: other packages import the public names from ``xmpp_api_bridge.nats_io``.
 
 Public API: ``StreamFacts``, ``ValidationFailureReason``, ``StreamValidationOutcome``,
-``validate_stream_facts``, and ``expected_event_subject_pattern``.
+``validate_stream_facts``, ``event_subject``, and ``expected_event_subject_pattern``.
 """
 
 from dataclasses import dataclass
@@ -27,7 +27,8 @@ from xmpp_api_bridge.config import BRIDGE_ID_PATTERN
 
 # docs/20-NATS-Producer.md, Subject and Stream Model: bridgeId must occupy exactly one subject token. The
 # compiled charset lives at its single home in config.py (BRIDGE_ID_PATTERN), next to the bridge_id rule that
-# first enforces it at parse time; this module applies the same rule when it builds the subject pattern.
+# first enforces it at parse time; this module applies the same rule when it builds the event subjects and the
+# subject pattern.
 
 # Raw JetStream wire values of StreamFacts.retention and StreamFacts.storage, kept as plain strings so an
 # unknown server-reported value flows through the projection and fails validation loudly with the server's
@@ -60,16 +61,41 @@ class ValidationFailureReason(StrEnum):
   NOT_CONNECTED = "NOT_CONNECTED"
 
 
+def _require_subject_token(value: str, name: str) -> None:
+  """Reject a subject component outside the documented one-token charset (docs/20-NATS-Producer.md)."""
+  if BRIDGE_ID_PATTERN.fullmatch(value) is None:
+    raise ValueError(f"{name} must match [A-Za-z0-9_-]+ so it occupies one subject token: {value!r}")
+
+
+def _bridge_subject_prefix(bridge_id: str) -> str:
+  """The event hierarchy's bridge-scoped prefix; this helper is the single home of its literal shape.
+
+  ``bridge_id`` must occupy exactly one subject token (docs/20-NATS-Producer.md, Subject and Stream
+  Model); a value outside the documented charset is rejected instead of building subjects for the
+  wrong subject hierarchy.
+  """
+  _require_subject_token(bridge_id, "bridgeId")
+  return f"xmpp.v1.event.{bridge_id}."
+
+
+def event_subject(bridge_id: str, kind: str) -> str:
+  """The exact event subject of one event kind for one bridge (docs/20-NATS-Producer.md, Subject and Stream Model).
+
+  Both components must occupy exactly one subject token each. The publisher passes its literal kind
+  ("connection" in this slice), so a malformed kind is a programming bug and is rejected instead of
+  producing a subject the events could not be consumed under.
+  """
+  _require_subject_token(kind, "the event kind")
+  return f"{_bridge_subject_prefix(bridge_id)}{kind}"
+
+
 def expected_event_subject_pattern(bridge_id: str) -> str:
   """The exact subject pattern the expected stream must capture (docs/20-NATS-Producer.md).
 
-  ``bridge_id`` must occupy exactly one subject token (docs/20-NATS-Producer.md, Subject and Stream
-  Model); a value outside the documented charset is rejected instead of producing a pattern for the
-  wrong subject hierarchy.
+  Built from the same prefix as ``event_subject``, so the pattern captures every event kind of the
+  bridge and cannot drift from the concrete event subjects.
   """
-  if BRIDGE_ID_PATTERN.fullmatch(bridge_id) is None:
-    raise ValueError(f"bridgeId must match [A-Za-z0-9_-]+ so it occupies one subject token: {bridge_id!r}")
-  return f"xmpp.v1.event.{bridge_id}.>"
+  return f"{_bridge_subject_prefix(bridge_id)}>"
 
 
 @dataclass(frozen=True, slots=True)

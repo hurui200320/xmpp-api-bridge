@@ -38,6 +38,7 @@ from xmpp_api_bridge.config import PublicationRetryConfig
 from xmpp_api_bridge.events import ConnectionEvent
 from xmpp_api_bridge.nats_io import wire
 from xmpp_api_bridge.nats_io.connection import NatsConnection
+from xmpp_api_bridge.nats_io.validation import event_subject
 from xmpp_api_bridge.runtime_status import RuntimeStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -69,9 +70,9 @@ class EventPublisher:
     status: RuntimeStatus,
   ) -> None:
     self._connection = connection
-    # Subject per docs/20-NATS-Producer.md, Subject and Stream Model; the bridgeId occupies exactly
-    # one NATS subject token, guaranteed by config validation (BRIDGE_ID_PATTERN, config.py).
-    self._subject = f"xmpp.v1.event.{bridge_id}.connection"
+    # The connection subject; the subject shape's single home is the builder in validation.py
+    # (docs/20-NATS-Producer.md, Subject and Stream Model).
+    self._subject = event_subject(bridge_id, "connection")
     self._retry = retry
     self._status = status
     self._lock = asyncio.Lock()

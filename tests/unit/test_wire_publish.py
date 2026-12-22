@@ -71,6 +71,22 @@ class PublishClassificationTest(unittest.IsolatedAsyncioTestCase):
     self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.REJECTED)
     self.assertIn("wrong expected stream", attempt.detail)
 
+  async def test_a_temporary_server_error_is_transient_unconfirmed(self) -> None:
+    # A 5xx-class JetStream API error reports a temporarily unserviceable server, not a verdict on
+    # the event: retrying with the same identity can confirm it, so it must not latch a definitive
+    # publication failure (wire.PublishAttemptOutcome).
+    client, _ = _client(raises=APIError(code=503, description="JetStream not currently available"))
+    attempt = await _attempt(client)
+    self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.TRANSIENT_UNCONFIRMED)
+    self.assertIn("temporary", attempt.detail)
+
+  async def test_a_server_error_without_a_classifiable_code_is_a_definitive_rejection(self) -> None:
+    # The 5xx rule reads the server's numeric code; an APIError without one keeps the definitive
+    # classification instead of guessing.
+    client, _ = _client(raises=APIError(description="malformed"))
+    attempt = await _attempt(client)
+    self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.REJECTED)
+
   async def test_a_timeout_is_transient_unconfirmed(self) -> None:
     client, _ = _client(raises=NatsTimeoutError())
     attempt = await _attempt(client)

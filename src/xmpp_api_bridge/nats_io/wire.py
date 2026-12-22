@@ -71,18 +71,20 @@ class PublishAttemptOutcome(StrEnum):
 
   ``TRANSIENT_UNCONFIRMED``: the attempt's result is indeterminate because no confirmation arrived in
   time (request timeout, including the permission-denied publish the server answers with ``-ERR`` and
-  never with an ack) or because nothing answered the publish at all (``NoStreamResponseError``, which
-  also covers a stream that stopped capturing the subject). Retrying with the same identity is the
-  only safe response, and these outcomes consume the configured retry budget.
+  never with an ack), because nothing answered the publish at all (``NoStreamResponseError``, which
+  also covers a stream that stopped capturing the subject), or because the server answered the publish
+  with a temporary 5xx-class JetStream API error (a temporarily unserviceable API, not a verdict on
+  the event). Retrying with the same identity is the only safe response, and these outcomes consume
+  the configured retry budget.
 
   ``TRANSPORT_UNAVAILABLE``: the client could not transmit at all (disconnected, reconnecting, closed,
   or not yet connected). The event is still unconfirmed, but the condition is a recoverable
   NATS_UNAVAILABLE state, not a publication verdict, so these outcomes suspend the ordered path on the
   publication gate without consuming its retry budget (docs/40-Health-Probe.md, State Transitions).
 
-  ``REJECTED``: the server definitively refused the event for the expected stream (a JetStream
+  ``REJECTED``: the server definitively refused the event for the expected stream (a non-5xx JetStream
   ``APIError``, for example a size or expected-stream violation). Retrying cannot help; this is a
-  definitive publication failure.
+  definitive publication failure. 5xx-class server errors are ``TRANSIENT_UNCONFIRMED`` instead.
   """
 
   CONFIRMED = "CONFIRMED"
@@ -216,6 +218,14 @@ async def publish(
       headers={Header.MSG_ID: message_id},
     )
   except APIError as exc:
+    if isinstance(exc.code, int) and 500 <= exc.code <= 599:
+      # A 5xx-class JetStream API error reports a temporarily unserviceable server (for example
+      # JetStream not yet ready), not a verdict on this event: retrying with the same identity can
+      # confirm it, so it stays indeterminate instead of latching a definitive publication failure.
+      return PublishAttempt(
+        PublishAttemptOutcome.TRANSIENT_UNCONFIRMED,
+        f"the JetStream API answered with temporary server error {exc.code}; the result is indeterminate: {exc}",
+      )
     return PublishAttempt(PublishAttemptOutcome.REJECTED, f"the server rejected the publish: {exc}", confirmation=None)
   except NatsTimeoutError as exc:
     return PublishAttempt(

@@ -440,7 +440,11 @@ class NatsConnection:
           # Retire the old client before adopting the fresh one (see the docstring): a nats-py client
           # that is not already CLOSED fires its disconnect/closed callbacks on close, and those
           # callbacks must not report against the new connection. Detaching first makes both inert
-          # (_on_disconnected / _on_closed).
+          # (_on_disconnected / _on_closed). The same guard keeps any transport callback of the fresh
+          # client itself inert while the retirement close runs, because the callbacks carry no client
+          # identity. That window is benign: the fresh connection has no validation yet, so the
+          # publication gate is closed and nothing publishes on it, and its own later callbacks and
+          # its revalidation task carry the reporting from here.
           self._client = None
           if old_client is not None:
             with contextlib.suppress(Exception):

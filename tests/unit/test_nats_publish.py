@@ -11,7 +11,6 @@ import asyncio
 import time
 import unittest
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import cast
 from unittest import mock
 from unittest.mock import MagicMock, create_autospec
@@ -34,7 +33,6 @@ _PATTERN = "xmpp.v1.event.bridge-test.>"
 _SERVERS = ("nats://localhost:4222",)
 _VALID_FACTS = StreamFacts(name=_STREAM, subjects=(_PATTERN,), retention="limits", storage="file")
 _EPOCH = "3f7d2c1a-9b4e-4f6a-8c2d-1e5f7a9b3c4d"
-_MOMENT = datetime(2026, 12, 22, 12, 34, 56, tzinfo=UTC)
 # The names the wrapper gives its self-spawned tasks; tests join them by name.
 _REVALIDATION_TASK_NAME = "nats-stream-revalidation"
 _REBUILD_TASK_NAME = "nats-client-rebuild"
