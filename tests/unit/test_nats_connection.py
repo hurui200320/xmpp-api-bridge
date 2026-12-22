@@ -366,6 +366,18 @@ class ConnectionObservationTest(NatsConnectionTest):
     # The transport is back, but this connection has no validated stream.
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
 
+  async def test_a_failed_revalidation_is_logged_exactly_once(self) -> None:
+    # The failure log has a single home: validate_expected_stream logs a reported failure for the current
+    # connection, and the revalidation task adds no second log for the same outcome (see its docstring).
+    await self.conn.connect()
+    self.stub.inspect_stream.return_value = None
+    with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
+      await self._callbacks()["reconnected_cb"]()
+      await self._wait_for_revalidation_to_finish()
+    self.assertEqual(len([line for line in captured.output if "Expected stream validation failed" in line]), 1)
+    self.assertEqual([line for line in captured.output if "revalidation failed after reconnection" in line], [])
+    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+
   async def test_a_crashing_revalidation_is_logged_and_does_not_raise(self) -> None:
     await self.conn.connect()
 

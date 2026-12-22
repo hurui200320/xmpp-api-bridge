@@ -108,6 +108,10 @@ class NatsConnection:
     Returns the typed outcome; the caller decides what a failed validation means for the process, while
     readiness follows from the reported conditions alone. When called without a live connection the outcome
     is NOT_CONNECTED and nothing is reported, because nothing was inspected or validated.
+
+    The error-level failure log for a reported outcome lives here, so a failed validation is logged exactly
+    once: the post-reconnect revalidation adds no failure log of its own, only its success and discard lines
+    (see ``_revalidate``).
     """
     generation = self._generation
     client = self._client
@@ -222,7 +226,11 @@ class NatsConnection:
     _LOGGER.error("NATS connection closed unexpectedly; this client will not reconnect again")
 
   async def _revalidate(self) -> None:
-    """Revalidate after a reconnect and log the outcome; the result reporting happens in validate_expected_stream."""
+    """Revalidate after a reconnect and log the outcome for the still-current connection.
+
+    validate_expected_stream reports the outcome and owns the failure log for the reported generation (its
+    docstring); this method adds only the success line and the superseded-discard marker.
+    """
     # The same generation the validation below captures (no await separates the two reads): comparing it
     # afterwards tells whether the reporting gate applied this outcome or discarded it as superseded, so
     # the log never claims a result for a connection that was already replaced (module docstring).
@@ -243,5 +251,4 @@ class NatsConnection:
       return
     if outcome.ok:
       _LOGGER.info("Expected stream %r revalidated after reconnection", self._expected_stream)
-    else:
-      _LOGGER.error("Expected stream revalidation failed after reconnection: %s", outcome.detail)
+    # else: the failure was already logged by validate_expected_stream when reported for this connection.
