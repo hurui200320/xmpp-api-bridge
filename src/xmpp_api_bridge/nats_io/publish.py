@@ -3,8 +3,10 @@
 The behavioral contract lives in docs/20-NATS-Producer.md (Unified Ingestion and Publication Order,
 Publication Failure, Readiness, and Recovery) and docs/40-Health-Probe.md (State Transitions); this
 module implements it on top of the wrapper's publication primitives (``NatsConnection.publish_once``
-and ``wait_publishable``, see connection.py). One ``EventPublisher`` serves every event kind, so the
-JetStream sequence is the bridge's committed ingestion order.
+and ``wait_publishable``, see connection.py). One ``EventPublisher`` owns that single ordered path for
+every event kind, so the JetStream sequence is the bridge's committed ingestion order; this slice
+publishes only the connection subject, and the message and presence subjects join the same path with
+their own slices.
 
 Path rules:
 
@@ -56,7 +58,8 @@ class PublicationFailure(RuntimeError):
 
 
 class EventPublisher:
-  """The single ordered publication path; one instance serves every event kind."""
+  """The single ordered publication path; the message and presence subjects join it with their own
+  slices, so this instance publishes only the connection subject for now (module docstring)."""
 
   def __init__(
     self,

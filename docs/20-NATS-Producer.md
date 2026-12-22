@@ -207,7 +207,16 @@ loss and restoration like any other transition, revalidates the expected stream 
 still-unconfirmed event under its original `eventId` once the new connection can carry publications again. Because a
 killed reconnection task reports no callback at all, its detection is a bounded watchdog over the client's sustained
 reconnecting state: the window is sized well beyond the client's normal retry cadence and additionally requires the
-absence of any client callback activity, so a live but failing reconnection loop cannot trigger it.
+absence of any client callback activity, so a live but failing reconnection loop cannot trigger it. A rebuild is
+single-flight, and an unexpected close that races a running rebuild is never lost: if the client a rebuild has just
+adopted is already closed, the completed rebuild starts the replacement rebuild itself.
+
+The stream validation that follows a reconnection or a client rebuild is retried by the wrapper itself on a bounded fixed
+cadence for as long as that connection lives: a failed or crashed validation leaves readiness withdrawn and keeps
+retrying, so an operator-fixed cause, for example a since-provisioned stream or a restored permission, recovers readiness
+without another transport transition. Every failed attempt is reported and logged, and a retry that outlives its own
+connection is discarded like any other stale validation. The startup validation stays caller-driven and fails fast,
+without this retry loop.
 
 Until a definitive `PubAck` arrives, the bridge MUST NOT acknowledge the source stanza as handled, skip the event, or
 claim that a particular delivery attempt was stored. Raw memory buffers are never presented as durable storage.

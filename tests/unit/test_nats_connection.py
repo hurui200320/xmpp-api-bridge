@@ -54,6 +54,9 @@ def _stub_wire() -> MagicMock:
   stub.PublishAttempt = wire.PublishAttempt
   stub.PublishAttemptOutcome = wire.PublishAttemptOutcome
   stub.is_reconnecting.return_value = False
+  # A healthy client by default; the rebuild's adoption check consults this (see _rebuild), and the
+  # tests that model a client closed at adoption time override it.
+  stub.is_closed.return_value = False
   return stub
 
 
@@ -380,32 +383,46 @@ class ConnectionObservationTest(NatsConnectionTest):
     await self.conn.connect()
     self.stub.inspect_stream.return_value = None
     await self._callbacks()["reconnected_cb"]()
-    await self._wait_for_revalidation_to_finish()
+    # Wait for the first attempt's report only: the retrying task keeps re-attempting in the
+    # background and is joined by close() (module docstring).
+    await self._wait_until(lambda: self.stub.inspect_stream.await_count >= 1, "the first revalidation attempt")
     # The transport is back, but this connection has no validated stream.
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
 
-  async def test_a_failed_revalidation_is_logged_exactly_once(self) -> None:
-    # The failure log has a single home: validate_expected_stream logs a reported failure for the current
-    # connection, and the revalidation task adds no second log for the same outcome (see its docstring).
+  async def test_a_failed_revalidation_is_retried_until_it_succeeds_and_logged_once_each(self) -> None:
+    # The failure log has a single home: validate_expected_stream logs each reported failure for the
+    # current connection, and the retrying task adds no second log for any attempt (see its docstring).
+    # Two failed attempts keep readiness withdrawn, and the third attempt's success recovers it
+    # without any further transport transition (docs/20-NATS-Producer.md, Publication Failure,
+    # Readiness, and Recovery).
     await self.conn.connect()
-    self.stub.inspect_stream.return_value = None
-    with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
-      await self._callbacks()["reconnected_cb"]()
-      await self._wait_for_revalidation_to_finish()
-    self.assertEqual(len([line for line in captured.output if "Expected stream validation failed" in line]), 1)
-    self.assertEqual([line for line in captured.output if "revalidation failed after reconnection" in line], [])
-    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+    self.stub.inspect_stream.side_effect = [None, None, _VALID_FACTS]
+    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+      with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
+        await self._callbacks()["reconnected_cb"]()
+        await self._wait_for_revalidation_to_finish()
+    self.assertEqual(len([line for line in captured.output if "Expected stream validation failed" in line]), 2)
+    self.assertEqual([line for line in captured.output if "revalidation failed" in line], [])
+    self.assertEqual(self.stub.inspect_stream.await_count, 3)
+    self.assertIsNone(self._snapshot_reason())
 
-  async def test_a_crashing_revalidation_is_logged_and_does_not_raise(self) -> None:
+  async def test_a_crashing_revalidation_is_logged_and_retried(self) -> None:
     await self.conn.connect()
+    calls = {"count": 0}
 
-    async def crashing_inspect(client: Client, stream: str) -> StreamFacts | None:
-      raise RuntimeError("validation bug")
+    async def crashing_then_valid(client: Client, stream: str) -> StreamFacts | None:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        raise RuntimeError("validation bug")
+      return _VALID_FACTS
 
-    self.stub.inspect_stream.side_effect = crashing_inspect
-    await self._callbacks()["reconnected_cb"]()
-    await self._wait_for_revalidation_to_finish()
-    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+    self.stub.inspect_stream.side_effect = crashing_then_valid
+    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+      with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
+        await self._callbacks()["reconnected_cb"]()
+        await self._wait_for_revalidation_to_finish()
+    self.assertEqual(len([line for line in captured.output if "revalidation crashed" in line]), 1)
+    self.assertIsNone(self._snapshot_reason())
 
   async def test_a_superseded_revalidation_is_never_logged_as_a_success(self) -> None:
     # A revalidation overtaken by another connection transition must not claim a result for a connection
@@ -444,18 +461,50 @@ class ConnectionObservationTest(NatsConnectionTest):
       await first_task
       second_release.set()
       await self._wait_for_revalidation_to_finish()
-    self.assertEqual(len([line for line in captured.output if "revalidated after reconnection" in line]), 1)
+    self.assertEqual(len([line for line in captured.output if "revalidated on connection generation" in line]), 1)
     self.assertEqual(
-      len([line for line in captured.output if "Discarded a post-reconnect stream validation" in line]), 1
+      len([line for line in captured.output if "Discarded a stream validation from connection generation" in line]), 1
     )
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_a_retrying_revalidation_is_superseded_by_a_newer_transition(self) -> None:
+    # A revalidation retrying a failed attempt ends as soon as another transition supersedes its
+    # connection, without a further attempt: the replacement connection's own revalidation task
+    # carries recovery, and the superseded result is never reported (module docstring).
+    await self.conn.connect()
+    first_started = asyncio.Event()
+    first_release = asyncio.Event()
+    calls = {"count": 0}
+
+    async def failing_once_then_valid(client: Client, stream: str) -> StreamFacts | None:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        first_started.set()
+        await first_release.wait()
+        return None  # missing stream: the first attempt fails
+      return _VALID_FACTS
+
+    self.stub.inspect_stream.side_effect = failing_once_then_valid
+    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+      callbacks = self._callbacks()
+      await callbacks["reconnected_cb"]()
+      await first_started.wait()
+      await callbacks["disconnected_cb"]()
+      await callbacks["reconnected_cb"]()
+      first_release.set()
+      await self._wait_for_revalidation_to_finish()
+    # The superseded task made no second attempt; the replacement connection's single attempt succeeded.
+    self.assertEqual(self.stub.inspect_stream.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
 
   async def test_an_unexpected_close_triggers_a_rebuild_and_recovery(self) -> None:
     await self._connect_and_validate()
     await self._callbacks()["closed_cb"]()
-    # The closed client is replaced by a fresh one, which is revalidated for its own generation and
-    # restores readiness (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+    # The closed client is replaced by a fresh one, whose validation runs in the shared revalidation
+    # task for its own generation and restores readiness (docs/20-NATS-Producer.md, Publication
+    # Failure, Readiness, and Recovery).
     await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     self.assertEqual(self.stub.connect.await_count, 2)
     self.assertEqual(self.stub.inspect_stream.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
@@ -504,8 +553,31 @@ class RebuildTest(NatsConnectionTest):
     await self._connect_and_validate()
     await self._callbacks()["closed_cb"]()
     await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     # The fresh client is connected, the stream revalidated for it, readiness restored.
     self.assertEqual(self.stub.connect.await_count, 2)
+    self.assertEqual(self.stub.inspect_stream.await_count, 2)
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_a_rebuild_adopting_an_already_closed_client_starts_a_replacement(self) -> None:
+    # The adoption window: a fresh client can reach CLOSED while the rebuild is still retiring the old
+    # one — its close-time callbacks are inert on the detached wrapper (see _rebuild), so nothing else
+    # reports the loss or triggers a rebuild. The completed rebuild must notice the closed client and
+    # start the replacement itself (docs/20-NATS-Producer.md, Publication Failure, Readiness, and
+    # Recovery); otherwise the wrapper would hold a dead client with the publication gate closed and
+    # no nats-py callback left to recover from.
+    await self._connect_and_validate()
+    closed = MagicMock(spec=Client)
+    healthy = MagicMock(spec=Client)
+    self.stub.connect.side_effect = [closed, healthy]
+    # The first consult is the completed rebuild checking its adopted client, the second the
+    # replacement rebuild checking the healthy one; no other code path calls wire.is_closed.
+    self.stub.is_closed.side_effect = [True, False]
+    await self._callbacks()["closed_cb"]()
+    await self._wait_until(lambda: self.stub.connect.await_count == 3, "the replacement rebuild to connect")
+    await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
+    self.assertEqual(self.stub.connect.await_count, 3)
     self.assertEqual(self.stub.inspect_stream.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
 
@@ -515,6 +587,7 @@ class RebuildTest(NatsConnectionTest):
     self.stub.connect.return_value = fresh_client
     await self._callbacks()["closed_cb"]()
     await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     # The wrapper adopts the fresh client for publication attempts and stops touching the dead one.
     await self.conn.publish_once(subject="s", payload=b"p", message_id="m", timeout=1.0)
     self.stub.publish.assert_awaited_once()
@@ -543,6 +616,7 @@ class RebuildTest(NatsConnectionTest):
     with mock.patch.object(connection_module, "_REBUILD_RETRY_DELAY_SECONDS", 0.01):
       await self._callbacks()["closed_cb"]()
       await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     self.assertEqual(attempts["count"], 2)
     self.assertIsNone(self._snapshot_reason())
 
@@ -559,7 +633,12 @@ class RebuildTest(NatsConnectionTest):
       await self._connect_and_validate()
       await self._callbacks()["disconnected_cb"]()
       await self._wait_until(lambda: self.stub.connect.await_count == 2, "the watchdog-triggered rebuild to connect")
+      # The rebuild has connected the replacement: stop modeling the dead-reconnection signature so
+      # the accelerated watchdog cannot re-trigger while the test waits for the rebuild and its
+      # delegated revalidation to finish.
+      self.stub.is_reconnecting.return_value = False
       await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     self.assertEqual(self.stub.connect.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
 
@@ -613,6 +692,7 @@ class RebuildTest(NatsConnectionTest):
       # dead-reconnection signature so the watchdog stays idle while the test finishes.
       self.stub.is_reconnecting.return_value = False
       await self._wait_for_rebuild_to_finish()
+    await self._wait_for_revalidation_to_finish()
     self.assertEqual(self.stub.connect.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
 
@@ -716,6 +796,17 @@ class CloseTest(NatsConnectionTest):
     await self._wait_for_revalidation_to_finish()
     self.stub.drain.assert_awaited_once_with(self.client)
     self.stub.close.assert_not_awaited()
+
+  async def test_close_stops_a_retrying_revalidation(self) -> None:
+    # A revalidation task sleeping between retry attempts is cancelled and joined by close() like any
+    # other wrapper task, so no retry loop outlives the connection (module docstring).
+    await self.conn.connect()
+    self.stub.inspect_stream.return_value = None  # every attempt fails: the task keeps retrying
+    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+      await self._callbacks()["reconnected_cb"]()
+      await self._wait_until(lambda: self.stub.inspect_stream.await_count >= 1, "the first revalidation attempt")
+      await self.conn.close()
+    await self._wait_for_revalidation_to_finish()
 
   async def test_close_falls_back_to_immediate_close_when_the_client_is_reconnecting(self) -> None:
     # nats-py's drain raises immediately while the client is reconnecting mid-outage.

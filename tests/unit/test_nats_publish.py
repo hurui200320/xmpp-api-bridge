@@ -74,6 +74,9 @@ def _stub_wire() -> MagicMock:
   # clause, which requires a genuine exception class even when a test makes inspect_stream raise.
   stub.InspectionError = wire.InspectionError
   stub.is_reconnecting.return_value = False
+  # The rebuild's adoption check consults this; the publish tests never rebuild, so a healthy
+  # client is the right default here too (mirrors test_nats_connection.py).
+  stub.is_closed.return_value = False
   return stub
 
 
