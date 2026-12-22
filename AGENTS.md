@@ -252,13 +252,14 @@ can report 100% while the integration suite exercises nothing against the real s
   `PubAck` / XMPP acknowledgement ordering against the real NATS and XMPP servers.
 
 Both gates are enforced independently and never merged into one number. The unit gate enforces its threshold from
-the first slice onward. While no integration test exercises integration-counted bridge code yet (`config.py` and
-`main.py` are omitted from the integration report, and `omemo_storage` has landed inside the counted scope but is
-not wired into any XMPP flow until the `xmpp/` wrapper registers the slixmpp-omemo plugin), integration coverage
-legitimately collects no data: the integration enforcement step then passes with a loud warning instead of failing.
-Coverage's exit codes make the distinction mechanical (1 = "No data to report.", 2 = total below fail-under). That
-escape hatch is transitional: it must be removed once the first integration test produces coverage data, so a suite
-error that collects no data can never pass the gate silently; the removal task is tracked in [99-TODO.md](99-TODO.md).
+the first slice onward. Since Phase 0.2.2 the integration suite exercises integration-counted bridge code (the
+`nats_io` wrapper against the real broker), so the integration run produces data and its threshold is enforced;
+`config.py` and `main.py` remain omitted as non-XMPP infrastructure, and the layers without an integration driver
+yet (`omemo_storage`, the `probe` listener, the future `xmpp/` wrapper) read 0% until their suites land, which is
+why the integration threshold starts calibrated low and ratchets up as those drivers arrive. A run that collects
+no data ("No data to report.") fails the gate loudly: the former no-data escape hatch was removed together with
+the first data-producing suite, so a suite error that fails before exercising counted code can never pass
+silently.
 
 ### Coverage rules for tests
 

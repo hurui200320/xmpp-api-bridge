@@ -145,20 +145,40 @@ per-test stream/consumer fixtures, see that directory's README). When implementa
   against the probe routes as directed by
   [40-Health-Probe.md, Container and Orchestrator Use](40-Health-Probe.md#container-and-orchestrator-use).
 
-## Integration Coverage No-Data Escape Hatch
+## NATS Stream Inspection Failure Classification
 
-The `Enforce integration coverage threshold` step in `.github/workflows/tests.yml` currently passes with a warning
-when coverage reports "No data to report." (coverage exit 1); the interim behavior is described in AGENTS.md,
-"Coverage gates". This escape hatch is transitional only, and until it is removed a broken integration suite can
-pass CI silently: a collection or import error, or tests failing before any counted module is imported, leaves
-coverage without data, and the escape hatch turns what must be a loud gate failure into a warning.
+`ValidationFailureReason.INSPECTION_UNAUTHORIZED` currently covers both a missing stream-info permission and a
+JetStream API that could not serve the request at all: nats-py surfaces a denied request as silence (a timeout) and
+an unavailable API as a `ServiceUnavailableError`, so the bridge cannot tell the two causes apart (see
+`src/xmpp_api_bridge/nats_io/wire.py`). No consumer branches on the reason today, so the classification is
+diagnostic only and the enum docstring forbids treating the reason as a definitive permission verdict. If a later
+slice must act differently on a permission gap versus a transient outage, split the reason at that point using a
+cause signal the inspection path actually provides, and update the enum and wire seam together.
 
-`src/xmpp_api_bridge/omemo_storage/` already falls inside the integration-counted scope (AGENTS.md, "Coverage
-gates": OMEMO and its local storage), but no integration test exercises integration-counted bridge code yet, so
-coverage still legitimately reports no data. When the `xmpp/` wrapper registers the slixmpp-omemo XEP-0384 plugin
-against this storage, add integration tests that drive the storage through the real XMPP stack and remove the
-exit-1 branch in the same change, so the gate fails unconditionally on missing data from then on and cannot
-silently lose the new module's coverage.
+## NATS Client Permanent Unavailability in a Live Process
+
+The pinned reconnection policy (`allow_reconnect=True`, `max_reconnect_attempts=-1`; see
+`src/xmpp_api_bridge/nats_io/wire.py`) keeps nats-py retrying ordinary connection failures for the process lifetime,
+and the wrapper reports every disconnect and reconnect. Two rarer nats-py paths still defeat in-process recovery:
+the client can reach `CLOSED` unexpectedly, and a `PermissionError` during the reconnection handshake kills the
+reconnection task while the client stays `RECONNECTING`. The wrapper logs these loudly and readiness stays
+`NOT_READY` with `NATS_UNAVAILABLE` for the rest of the process lifetime, which is safe (no silent data loss) but no
+longer the recoverable loop described by `docs/40-Health-Probe.md`. When the publication layer lands and
+`INGESTION_DELIVERY_FAILURE` exists, decide whether these states rebuild a fresh client or latch a terminal failure,
+updating the producer and probe documents first.
+
+## Integration Coverage Threshold Ratchet
+
+The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first
+integration-counted bridge code driven against the real broker; the former no-data escape hatch was removed in the
+same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
+
+The threshold is calibrated to the first data-producing suite (32%) because the layers without an integration driver
+yet still read 0%: `omemo_storage` until the `xmpp/` wrapper registers the slixmpp-omemo plugin and integration
+tests drive the storage through the real XMPP stack, and the `probe` listener until its stack-level suite exists.
+When those drivers land, raise the `--fail-under` value in the `Enforce integration coverage threshold` step of
+`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module instead
+of letting untested layers hide behind the low initial number.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 
