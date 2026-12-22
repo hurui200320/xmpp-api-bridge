@@ -587,6 +587,35 @@ class RebuildTest(NatsConnectionTest):
       self.assertEqual(self.stub.connect.await_count, 1)
       self.assertIsNone(self._snapshot_reason())
 
+  async def test_closing_the_retired_client_does_not_report_against_the_new_connection(self) -> None:
+    # Real nats-py fires the disconnect/closed callbacks when close() runs on a client that is not
+    # already CLOSED, and the watchdog path's client sits in RECONNECTING (not CLOSED) when the
+    # rebuild retires it. The wrapper must detach the old client before adopting the fresh one so
+    # those close-time callbacks stay inert; otherwise the retirement would report a transport loss
+    # after the new connection's restoration and readiness would stay at NATS_UNAVAILABLE forever
+    # (see _rebuild).
+    await self._connect_and_validate()
+    callbacks = self._callbacks()
+
+    async def close_fires_callbacks(client: Client) -> None:
+      await callbacks["disconnected_cb"]()
+      await callbacks["closed_cb"]()
+
+    self.stub.close.side_effect = close_fires_callbacks
+    self.stub.is_reconnecting.return_value = True
+    with (
+      mock.patch.object(connection_module, "_WATCHDOG_INTERVAL_SECONDS", 0.01),
+      mock.patch.object(connection_module, "_RECONNECT_DEAD_WINDOW_SECONDS", 0.1),
+    ):
+      await self._callbacks()["disconnected_cb"]()
+      await self._wait_until(lambda: self.stub.connect.await_count == 2, "the watchdog rebuild to connect")
+      # The rebuilt client connected successfully, so it is not reconnecting: stop modeling the
+      # dead-reconnection signature so the watchdog stays idle while the test finishes.
+      self.stub.is_reconnecting.return_value = False
+      await self._wait_for_rebuild_to_finish()
+    self.assertEqual(self.stub.connect.await_count, 2)
+    self.assertIsNone(self._snapshot_reason())
+
   async def test_publish_once_without_a_connection_reports_transport_unavailable(self) -> None:
     attempt = await self.conn.publish_once(subject="s", payload=b"p", message_id="m", timeout=1.0)
     self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.TRANSPORT_UNAVAILABLE)

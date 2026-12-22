@@ -187,6 +187,9 @@ class EventPublisher:
 
     A call still inside an attempt finishes it, then the next loop iteration converts the shutdown
     into the typed non-terminal failure; the source stanza stays unacknowledged either way
-    (PublicationFailure docstring). The composition root calls this during graceful shutdown.
+    (PublicationFailure docstring). The composition root calls this during graceful shutdown, and it
+    must run before ``NatsConnection.close``: the connection's close only clears the publication gate
+    (which never wakes a waiter), so this close is what releases suspended callers (connection.py,
+    ``NatsConnection.close``).
     """
     self._closed_event.set()

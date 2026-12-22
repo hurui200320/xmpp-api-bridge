@@ -91,7 +91,8 @@ class ShapeTest(unittest.TestCase):
     self.assertIsNone(payload["rawXml"])
     self.assertEqual(payload["kind"], "CONNECTION")
     self.assertEqual(payload["connection"], {"state": "RESUMED", "reason": "test reason"})
-    self.assertEqual(payload["receivedAt"], _MOMENT.isoformat())
+    # Pydantic serializes a UTC datetime with the RFC 3339 "Z" designator, not isoformat's +00:00.
+    self.assertEqual(payload["receivedAt"], "2026-12-22T12:34:56.789012Z")
 
   def test_the_payload_is_compact_utf8_json(self) -> None:
     raw = _make(ConnectionState.CONNECTED).to_json_bytes()

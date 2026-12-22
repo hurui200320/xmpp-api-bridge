@@ -23,7 +23,6 @@ ConnectionEvent family only.
 Public API: ``ConnectionState``, ``ConnectionProjection``, and ``ConnectionEvent``.
 """
 
-import json
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -62,10 +61,10 @@ class ConnectionEvent(_FrozenModel):
   complete accepted stanza there. ``kind`` is fixed so only connection events can be built.
   """
 
-  event_id: str = Field(min_length=1)
-  stream_epoch: str
-  received_at: datetime
-  raw_xml: None = None
+  event_id: str = Field(min_length=1, serialization_alias="eventId")
+  stream_epoch: str = Field(serialization_alias="streamEpoch")
+  received_at: datetime = Field(serialization_alias="receivedAt")
+  raw_xml: None = Field(default=None, serialization_alias="rawXml")
   kind: Literal["CONNECTION"] = "CONNECTION"
   connection: ConnectionProjection
 
@@ -116,16 +115,11 @@ class ConnectionEvent(_FrozenModel):
     return self.connection.state is not ConnectionState.DISCONNECTED
 
   def to_json_bytes(self) -> bytes:
-    """Serialize to the schema's exact ConnectionEvent shape as compact UTF-8 JSON."""
-    payload = {
-      "eventId": self.event_id,
-      "streamEpoch": self.stream_epoch,
-      "receivedAt": self.received_at.isoformat(),
-      "rawXml": None,
-      "kind": "CONNECTION",
-      "connection": {
-        "state": self.connection.state.value,
-        "reason": self.connection.reason,
-      },
-    }
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    """Serialize to the schema's exact ConnectionEvent shape as compact UTF-8 JSON.
+
+    The serialization aliases above are the single home of the wire field-name mapping
+    (docs/nats-schema.yaml), so the model definition is the only place a payload field can drift from
+    the value objects; this method only fixes the encoding (compact UTF-8 JSON, by-alias key order =
+    declaration order). Pydantic serializes a UTC ``received_at`` with the RFC 3339 "Z" designator.
+    """
+    return self.model_dump_json(by_alias=True).encode()

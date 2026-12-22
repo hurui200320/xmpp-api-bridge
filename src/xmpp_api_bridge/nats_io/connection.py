@@ -29,7 +29,10 @@ handshake PermissionError in nats-py 2.17 raises out of the task silently), is h
 client with a fresh one in-process instead of latching a terminal failure (docs/20-NATS-Producer.md,
 Publication Failure, Readiness, and Recovery). ``_on_closed`` triggers it directly; a single watchdog task
 detects the killed-reconnection signature (sustained reconnecting state with no callback activity). The
-rebuild retries connect failures for the process lifetime, mirroring the pinned reconnection policy.
+rebuild retires the old client before adopting the fresh one: a nats-py client that is not already CLOSED
+fires its disconnect/closed callbacks when close() runs on it, so the old client is detached first, which
+makes those close-time callbacks inert (see ``_on_disconnected`` and ``_on_closed``). The rebuild retries
+connect failures for the process lifetime, mirroring the pinned reconnection policy.
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 nats-py invokes the connection callbacks on that same loop.
@@ -191,6 +194,11 @@ class NatsConnection:
 
   async def close(self) -> None:
     """Close the connection and join every task this wrapper created; idempotent and shutdown-safe.
+
+    Shutdown ordering: the composition root must close the ``EventPublisher`` before this wrapper. The
+    publisher's callers suspend on the publication gate (only cleared here, which never wakes a waiter)
+    or on the publisher's own closed event, so closing the connection alone would leave an in-flight
+    publication suspended forever (publish.py, ``EventPublisher.close``).
 
     Readiness is withdrawn by the caller's shutdown sequence (runtime_status.mark_shutting_down), so this
     wrapper stops reporting transport transitions once closing begins and a close-time disconnect cannot
@@ -362,11 +370,13 @@ class NatsConnection:
   async def _rebuild(self) -> None:
     """Replace a dead or stuck client with a fresh one, then revalidate on it (module docstring).
 
-    Single flight: one rebuild task at a time, inert while closing. The replaced client produces no
-    further callbacks in the two states that trigger a rebuild (its reconnection task is already dead,
-    or it is closed), and it is closed best-effort after the fresh client is connected so no nats-py
-    task survives either way. A failing rebuild keeps retrying for the process lifetime, mirroring the
-    pinned reconnection policy; cancellation (close) propagates to the caller after cleanup.
+    Single flight: one rebuild task at a time, inert while closing. The old client is retired before the
+    fresh one is adopted (detached, then closed best-effort): a nats-py client that is not already CLOSED
+    fires its disconnect/closed callbacks when close() runs on it (the watchdog path's client sits in
+    RECONNECTING, not CLOSED), and detaching first makes those callbacks inert (see ``_on_disconnected``
+    and ``_on_closed``), so the retirement cannot report a transport loss against the new connection. No
+    nats-py task survives either way. A failing rebuild keeps retrying for the process lifetime, mirroring
+    the pinned reconnection policy; cancellation (close) propagates to the caller after cleanup.
     """
     self._rebuilding = True
     try:
@@ -384,11 +394,10 @@ class NatsConnection:
             reconnected_cb=self._on_reconnected,
             closed_cb=self._on_closed,
           )
-        except asyncio.CancelledError:
-          raise
         except Exception as exc:
-          # wire.connect only raises on a non-retried handshake error or cancellation; keep trying to
-          # rebuild for the process lifetime, mirroring the pinned reconnection policy.
+          # wire.connect only raises on a non-retried handshake error; cancellation (a BaseException)
+          # propagates to the caller. Keep trying to rebuild for the process lifetime, mirroring the
+          # pinned reconnection policy.
           _LOGGER.error("NATS client rebuild failed (%s); retrying", exc)
           await asyncio.sleep(_REBUILD_RETRY_DELAY_SECONDS)
           continue
@@ -397,16 +406,18 @@ class NatsConnection:
           # nats-py task survives it, and nothing reports for a closing wrapper.
           await wire.close(client)
           return
-        # The replaced client produces no further callbacks in the two states that trigger a rebuild
-        # (its reconnection task is already dead, or it is closed); it is closed below so no nats-py
-        # task survives either way.
+        # Retire the old client before adopting the fresh one (see the docstring): a nats-py client
+        # that is not already CLOSED fires its disconnect/closed callbacks on close, and those
+        # callbacks must not report against the new connection. Detaching first makes both inert
+        # (_on_disconnected / _on_closed).
+        self._client = None
+        if old_client is not None:
+          with contextlib.suppress(Exception):
+            await wire.close(old_client)
         self._client = client
         self._generation += 1
         self._last_activity = asyncio.get_running_loop().time()
         self._status.set_nats_transport_available(True)
-        if old_client is not None:
-          with contextlib.suppress(Exception):
-            await wire.close(old_client)
         await self.validate_expected_stream()
         return
     finally:

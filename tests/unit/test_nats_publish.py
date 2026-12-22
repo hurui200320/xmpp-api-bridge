@@ -70,6 +70,9 @@ def _stub_wire() -> MagicMock:
   """An autospec'd stand-in for the wire module, this package's declared nats-py seam (AGENTS.md)."""
   stub = cast("MagicMock", create_autospec(wire, spec_set=True))
   stub.Client = wire.Client
+  # InspectionError keeps its real class object: validate_expected_stream names it in an except
+  # clause, which requires a genuine exception class even when a test makes inspect_stream raise.
+  stub.InspectionError = wire.InspectionError
   stub.is_reconnecting.return_value = False
   return stub
 
