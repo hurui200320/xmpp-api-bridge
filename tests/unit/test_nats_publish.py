@@ -250,6 +250,45 @@ class RetryTest(EventPublisherTest):
     await self.publisher.publish(_event(ConnectionState.RESUMED))
     self.assertIsNone(self.status.snapshot().degraded_reason)
 
+  async def test_a_retry_after_a_transient_outcome_honors_the_publication_gate(self) -> None:
+    # After a transient unconfirmed attempt the transport can transition before the retry: the gate
+    # is re-checked before every attempt, so the retry never transmits on the replacement connection
+    # while its stream validation keeps failing — a failed validation stays the recoverable
+    # NATS_UNAVAILABLE state instead of burning the retry budget into the terminal latch
+    # (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+    await self._connect_and_validate()
+    calls: list[dict[str, object]] = []
+    callbacks = self._callbacks()
+
+    async def transient_with_transition(client: Client, **kwargs: object) -> wire.PublishAttempt:
+      calls.append(kwargs)
+      if len(calls) == 1:
+        # The transition happens under the unconfirmed first attempt; the replacement connection's
+        # validation keeps failing (no stream), so its gate stays closed.
+        self.stub.inspect_stream.return_value = None
+        await callbacks["disconnected_cb"]()
+        await callbacks["reconnected_cb"]()
+        return _transient()
+      return _confirmed(len(calls))
+
+    self.stub.publish.side_effect = transient_with_transition
+    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+      task = asyncio.create_task(self.publisher.publish(_event(ConnectionState.CONNECTED)))
+      await asyncio.sleep(0.05)
+      # The retry stayed suspended on the gate: the unvalidated replacement connection was never
+      # asked to carry the event.
+      self.assertEqual(self.stub.publish.await_count, 1)
+      with self.assertRaises(asyncio.TimeoutError):
+        await asyncio.wait_for(self.conn.wait_publishable(), timeout=0.05)
+      # The operator fixes the cause; the retrying revalidation reopens the gate and the same
+      # identity confirms.
+      self.stub.inspect_stream.return_value = _VALID_FACTS
+      await self._wait_for_revalidation_to_finish()
+      await asyncio.wait_for(task, timeout=2.0)
+    self.assertEqual(self.stub.publish.await_count, 2)
+    self.assertEqual(calls[0]["message_id"], calls[1]["message_id"])
+    self.assertIsNone(self.status.snapshot().degraded_reason)
+
   async def test_budget_exhaustion_latches_a_terminal_failure(self) -> None:
     await self._connect_and_validate()
     self.stub.publish.return_value = _transient()

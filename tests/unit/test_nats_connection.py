@@ -696,6 +696,49 @@ class RebuildTest(NatsConnectionTest):
     self.assertEqual(self.stub.connect.await_count, 2)
     self.assertIsNone(self._snapshot_reason())
 
+  async def test_a_close_cancelling_the_retirement_closes_the_fresh_client(self) -> None:
+    # close() lands its cancellation wherever the rebuild is suspended; when that is the old client's
+    # retirement close, the already-connected fresh client's close never started and it must be
+    # closed before the cancellation propagates (NatsConnection.close, "no nats-py task survives the
+    # call"; see the handler in _rebuild).
+    await self._connect_and_validate()
+    fresh_client = MagicMock(spec=Client)
+    fresh_connected = asyncio.Event()
+    retire_started = asyncio.Event()
+    fresh_closed = asyncio.Event()
+
+    async def connect_fresh_second(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      if self.stub.connect.await_count >= 2:
+        fresh_connected.set()
+        return fresh_client
+      return self.client
+
+    async def close_with_hanging_retirement(client: Client) -> None:
+      if client is fresh_client:
+        fresh_closed.set()
+        return
+      retire_started.set()
+      await asyncio.Event().wait()  # the retirement hangs until close()'s cancellation lands here
+
+    self.stub.connect.side_effect = connect_fresh_second
+    self.stub.close.side_effect = close_with_hanging_retirement
+    await self._callbacks()["closed_cb"]()
+    await fresh_connected.wait()
+    await retire_started.wait()
+    await self.conn.close()
+    await self._wait_for_rebuild_to_finish()
+    # The fresh client was neither adopted nor leaked: the cancellation handler closed it, and the
+    # retirement had already detached the old client, so close() had no client left to drain.
+    self.assertTrue(fresh_closed.is_set())
+    self.stub.drain.assert_not_awaited()
+
   async def test_publish_once_without_a_connection_reports_transport_unavailable(self) -> None:
     attempt = await self.conn.publish_once(subject="s", payload=b"p", message_id="m", timeout=1.0)
     self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.TRANSPORT_UNAVAILABLE)

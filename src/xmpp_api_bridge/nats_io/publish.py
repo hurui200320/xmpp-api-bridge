@@ -111,10 +111,12 @@ class EventPublisher:
         raise PublicationFailure(
           f"the publisher was closed before event {event.event_id} was confirmed", terminal=False
         )
-      if attempts == 0:
-        # The first attempt waits for the publication gate: a publication never runs on a connection
-        # whose expected stream has not been validated (connection.py, Publication gate).
-        await self._wait_publishable()
+      # Every attempt, including a retry after a transient unconfirmed outcome, waits for the
+      # publication gate (connection.py, Publication gate): the wait returns immediately while the
+      # gate is set, so the bounded retry cadence is unchanged, and a transport transition suspends
+      # the retry until the fresh validation reopens it instead of transmitting on the unvalidated
+      # replacement connection.
+      await self._wait_publishable()
       attempt = await self._connection.publish_once(
         subject=self._subject,
         payload=payload,
@@ -144,7 +146,7 @@ class EventPublisher:
           event.event_id,
           attempt.detail,
         )
-        await self._wait_publishable()
+        # The loop top waits for the publication gate before the next attempt.
         continue
       if attempt.outcome is wire.PublishAttemptOutcome.REJECTED:
         self._fail_terminal(event.event_id, attempt.detail)
