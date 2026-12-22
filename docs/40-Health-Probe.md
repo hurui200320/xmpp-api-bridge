@@ -148,6 +148,11 @@ A bounded number of publication timeouts does not itself define terminal failure
 transport unavailable, the `NATS_UNAVAILABLE` row applies until reconnection. Exhausting the configured publication retry
 budget subsequently transitions to the terminal ingestion-failure row rather than back to transient unavailability.
 
+Client-internal unrecoverable states, such as an unexpectedly closed NATS client or a reconnection loop that died
+without reporting a callback, follow the same `NATS_UNAVAILABLE` row: recovery additionally includes rebuilding a fresh
+client in-process, and a killed reconnection loop is detected by a bounded watchdog because the client reports no
+callback for it (20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+
 ## Detailed Diagnostics Versus Probes
 
 `status.get` remains a Core NATS operation defined in [30-NATS-RPC.md](30-NATS-RPC.md). Its `BridgeStatus.state` is

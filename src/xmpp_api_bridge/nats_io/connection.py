@@ -18,6 +18,19 @@ Initial validation versus reconnection: the caller drives ``connect`` and then `
 so startup can fail fast on an unusable stream; after a reconnect nobody is there to ask, so the wrapper
 revalidates itself in a task and only reports the result to the runtime status.
 
+Publication gate: an asyncio event that is set exactly when the current connection's expected stream is
+validated, and cleared on every transport transition (disconnect, reconnect, unexpected close, rebuild,
+close). The publisher awaits it before attempting and after every transport-class outcome, so a publication
+never runs on a connection whose stream has not been validated (docs/20-NATS-Producer.md, Publication
+Failure, Readiness, and Recovery).
+
+Client rebuild: an unexpectedly closed client, or a reconnection task killed without any callback (a
+handshake PermissionError in nats-py 2.17 raises out of the task silently), is handled by replacing the
+client with a fresh one in-process instead of latching a terminal failure (docs/20-NATS-Producer.md,
+Publication Failure, Readiness, and Recovery). ``_on_closed`` triggers it directly; a single watchdog task
+detects the killed-reconnection signature (sustained reconnecting state with no callback activity). The
+rebuild retries connect failures for the process lifetime, mirroring the pinned reconnection policy.
+
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 nats-py invokes the connection callbacks on that same loop.
 
@@ -27,6 +40,7 @@ Public API: ``NatsConnection``.
 """
 
 import asyncio
+import contextlib
 import logging
 
 from xmpp_api_bridge.config import NatsConfig
@@ -45,14 +59,33 @@ _LOGGER = logging.getLogger(__name__)
 # draining, while the final flush can block on a stalled broker, and shutdown must complete either way;
 # the fallback closes the client immediately.
 _DRAIN_TIMEOUT_SECONDS = 5.0
+# A live nats-py reconnection loop retries on a fixed cadence (2s by default) and reports every failed
+# attempt through the error callback, so it produces continuous callback activity. A reconnection task
+# killed by a handshake PermissionError (nats-py 2.17: the error raises out of the task, no callback, no
+# client shutdown) leaves the client silently RECONNECTING. The window below must cover many cadence
+# periods of total silence before the watchdog declares the reconnection dead.
+_RECONNECT_DEAD_WINDOW_SECONDS = 60.0
+# How often the watchdog samples the client state.
+_WATCHDOG_INTERVAL_SECONDS = 5.0
+# Pause between two rebuild attempts when wire.connect itself fails (non-retried handshake error).
+_REBUILD_RETRY_DELAY_SECONDS = 5.0
 
 
 class NatsConnection:
-  """One bridge connection to NATS with expected-stream validation and runtime-status reporting.
+  """One bridge connection to NATS: expected-stream validation, publication gate, runtime-status reporting.
 
-  The wrapper never exposes the client or JetStream context beyond this package, never publishes events
-  or registers RPC subscriptions (later slices own those), and never creates or mutates streams or
-  consumers: validation is read-only by construction (wire.inspect_stream).
+  The wrapper never exposes the client or JetStream context beyond this package, and never creates or
+  mutates streams or consumers: validation is read-only by construction (wire.inspect_stream). It exposes
+  three package-public publication primitives for the publisher (``publish.py``): ``publish_once``, a
+  single raw attempt on the current client, ``wait_publishable``, blocking on the publication gate, and
+  ``expected_stream``. Ordering, retries, and the terminal latch live in the publisher.
+
+  Publication gate: ``wait_publishable`` blocks while the current connection's expected stream is not
+  validated; every transport transition (disconnect, reconnect, unexpected close, rebuild, close) and
+  every failed validation clears it. A killed reconnection task (no callback at all, e.g. a handshake
+  PermissionError in nats-py 2.17) is detected by a single watchdog task and triggers ``_rebuild``,
+  which connects a fresh client and revalidates; ``_on_closed`` triggers the same rebuild directly
+  (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
   """
 
   def __init__(self, nats_config: NatsConfig, bridge_id: str, status: RuntimeStatus) -> None:
@@ -64,7 +97,12 @@ class NatsConnection:
     self._generation = 0
     self._closing = False
     self._connecting = False
+    self._rebuilding = False
     self._revalidations: set[asyncio.Task[None]] = set()
+    self._publishable = asyncio.Event()
+    self._watchdog: asyncio.Task[None] | None = None
+    self._rebuild_task: asyncio.Task[None] | None = None
+    self._last_activity = 0.0
 
   async def connect(self) -> None:
     """Connect to the configured servers; the caller then validates the expected stream (module docstring).
@@ -100,7 +138,10 @@ class NatsConnection:
       return
     self._client = client
     self._generation += 1
+    self._last_activity = asyncio.get_running_loop().time()
     self._status.set_nats_transport_available(True)
+    if self._watchdog is None or self._watchdog.done():
+      self._watchdog = asyncio.create_task(self._watch_reconnection_death(), name="nats-reconnect-watchdog")
 
   async def validate_expected_stream(self) -> StreamValidationOutcome:
     """Validate the expected stream on the current connection and report the result for it.
@@ -136,7 +177,11 @@ class NatsConnection:
         )
     if generation == self._generation:
       self._status.set_stream_validated(outcome.ok)
-      if not outcome.ok:
+      if outcome.ok:
+        # The current connection's stream is validated: publications may start (module docstring).
+        self._publishable.set()
+      else:
+        self._publishable.clear()
         _LOGGER.error("Expected stream validation failed: %s", outcome.detail)
     else:
       _LOGGER.debug(
@@ -157,9 +202,16 @@ class NatsConnection:
       return
     self._closing = True
     # Supersede every in-flight validation before cancelling it: nothing may report after close
-    # (module docstring).
+    # (module docstring). The publication gate is cleared with the rest of the transport state.
     self._generation += 1
-    tasks = list(self._revalidations)
+    self._publishable.clear()
+    tasks: list[asyncio.Task[None]] = list(self._revalidations)
+    if self._watchdog is not None:
+      tasks.append(self._watchdog)
+      self._watchdog = None
+    if self._rebuild_task is not None:
+      tasks.append(self._rebuild_task)
+      self._rebuild_task = None
     for task in tasks:
       task.cancel()
     if tasks:
@@ -183,8 +235,46 @@ class NatsConnection:
     finally:
       self._client = None
 
+  # Publication primitives for the publisher (publish.py): a single raw attempt on the current client,
+  # and blocking on the publication gate. Ordering, retries, and the terminal latch live in the
+  # publisher (module docstring).
+
+  async def publish_once(self, *, subject: str, payload: bytes, message_id: str, timeout: float) -> wire.PublishAttempt:
+    """One raw publish attempt on the current client; the publisher owns ordering and retries.
+
+    The attempt always names the wrapper's expected stream and carries ``message_id`` as
+    ``Nats-Msg-Id`` (wire.publish). Without a live client (never connected, or close() already
+    dismantled it) the attempt is reported TRANSPORT_UNAVAILABLE instead of raising, so the
+    publisher suspends on the publication gate rather than crashing on a race with close().
+    """
+    client = self._client
+    if client is None:
+      return wire.PublishAttempt(
+        outcome=wire.PublishAttemptOutcome.TRANSPORT_UNAVAILABLE,
+        detail="no live NATS client on this wrapper",
+      )
+    return await wire.publish(
+      client,
+      subject=subject,
+      payload=payload,
+      stream=self._expected_stream,
+      message_id=message_id,
+      timeout=timeout,
+    )
+
+  async def wait_publishable(self) -> None:
+    """Block until the current connection's expected stream is validated (module docstring).
+
+    Returns when a validation reported for the current generation succeeded; every transport
+    transition and every failed validation clears the gate, so a waiter blocked here is woken only
+    by a fresh validation on a live connection. Never returns while the wrapper is closing.
+    """
+    await self._publishable.wait()
+
   # Connection observations: nats-py calls these on the bridge's event loop. A redundant report of an
-  # unchanged value is not a transition (runtime_status.py), so every observed event is reported.
+  # unchanged value is not a transition (runtime_status.py), so every observed event is reported. Each
+  # one refreshes ``_last_activity`` (the watchdog's liveness signal) and clears the publication gate,
+  # since every transport transition invalidates the current validation (module docstring).
 
   async def _on_error(self, error: Exception) -> None:
     if self._closing:
@@ -193,7 +283,9 @@ class NatsConnection:
     # and restoration are reported by the disconnect/reconnect callbacks, so errors stay log-only. During
     # startup the wire seam's connect retries a refused connection or rejected handshake through this
     # callback, so errors are logged before the client is assigned as well: the warning is how an operator
-    # sees why startup is still waiting, and the runtime status is untouched either way.
+    # sees why startup is still waiting, and the runtime status is untouched either way. During a
+    # reconnection loop the same errors are the liveness signal the watchdog relies on.
+    self._last_activity = asyncio.get_running_loop().time()
     _LOGGER.warning("NATS connection error: %s", error)
 
   async def _on_disconnected(self) -> None:
@@ -202,6 +294,8 @@ class NatsConnection:
     # Every observed loss is reported individually (docs/20-NATS-Producer.md): an unreported loss would
     # preserve the previously validated state and let readiness stay READY across the outage.
     self._generation += 1
+    self._publishable.clear()
+    self._last_activity = asyncio.get_running_loop().time()
     self._status.set_nats_transport_available(False)
     _LOGGER.warning("NATS transport lost; readiness requires reconnection and fresh stream validation")
 
@@ -209,6 +303,8 @@ class NatsConnection:
     if self._closing or self._client is None:
       return
     self._generation += 1
+    self._publishable.clear()
+    self._last_activity = asyncio.get_running_loop().time()
     self._status.set_nats_transport_available(True)
     # Reconnection only restores transport; publication readiness needs fresh validation for THIS
     # connection, which nobody external can drive here, so the wrapper revalidates itself (module docstring).
@@ -220,10 +316,103 @@ class NatsConnection:
     if self._closing or self._client is None:
       return
     # With infinite reconnection attempts the client reaches CLOSED only unexpectedly (close() is guarded
-    # above); report the loss so readiness cannot stay validated on a dead connection.
+    # above): report the loss so readiness cannot stay validated on a dead connection, then replace the
+    # client with a fresh one instead of letting the wrapper die on it (docs/20-NATS-Producer.md,
+    # Publication Failure, Readiness, and Recovery).
     self._generation += 1
+    self._publishable.clear()
+    self._last_activity = asyncio.get_running_loop().time()
     self._status.set_nats_transport_available(False)
-    _LOGGER.error("NATS connection closed unexpectedly; this client will not reconnect again")
+    _LOGGER.error("NATS connection closed unexpectedly; rebuilding a fresh client")
+    self._start_rebuild()
+
+  async def _watch_reconnection_death(self) -> None:
+    """Detect a reconnection task killed without any callback, and trigger a client rebuild.
+
+    Signature watched (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery): the
+    client sits in RECONNECTING while ``_last_activity`` has not moved for the whole death window.
+    nats-py's live reconnection loop reports every failed attempt through the error callback on a fixed
+    cadence, so this combination can only mean the task is dead. Runs for the wrapper's lifetime and
+    triggers at most one rebuild at a time.
+    """
+    loop = asyncio.get_running_loop()
+    while not self._closing:
+      await asyncio.sleep(_WATCHDOG_INTERVAL_SECONDS)
+      if self._closing or self._rebuilding:
+        continue
+      client = self._client
+      if client is None or not wire.is_reconnecting(client):
+        continue
+      if loop.time() - self._last_activity <= _RECONNECT_DEAD_WINDOW_SECONDS:
+        continue
+      _LOGGER.error(
+        "NATS client stuck reconnecting for %.0fs with no callback activity; rebuilding a fresh client",
+        loop.time() - self._last_activity,
+      )
+      self._start_rebuild()
+
+  def _start_rebuild(self) -> None:
+    """Launch the client rebuild, one at a time; inert while closing (module docstring)."""
+    if self._closing or self._rebuilding:
+      return
+    if self._rebuild_task is not None and not self._rebuild_task.done():
+      return
+    self._rebuild_task = asyncio.create_task(self._rebuild(), name="nats-client-rebuild")
+
+  async def _rebuild(self) -> None:
+    """Replace a dead or stuck client with a fresh one, then revalidate on it (module docstring).
+
+    Single flight: one rebuild task at a time, inert while closing. The replaced client produces no
+    further callbacks in the two states that trigger a rebuild (its reconnection task is already dead,
+    or it is closed), and it is closed best-effort after the fresh client is connected so no nats-py
+    task survives either way. A failing rebuild keeps retrying for the process lifetime, mirroring the
+    pinned reconnection policy; cancellation (close) propagates to the caller after cleanup.
+    """
+    self._rebuilding = True
+    try:
+      # Supersede every validation of the broken connection before replacing it: nothing may report
+      # for a connection generation that is about to end (module docstring).
+      self._generation += 1
+      self._publishable.clear()
+      old_client = self._client
+      while not self._closing:
+        try:
+          client = await wire.connect(
+            self._nats_config,
+            error_cb=self._on_error,
+            disconnected_cb=self._on_disconnected,
+            reconnected_cb=self._on_reconnected,
+            closed_cb=self._on_closed,
+          )
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          # wire.connect only raises on a non-retried handshake error or cancellation; keep trying to
+          # rebuild for the process lifetime, mirroring the pinned reconnection policy.
+          _LOGGER.error("NATS client rebuild failed (%s); retrying", exc)
+          await asyncio.sleep(_REBUILD_RETRY_DELAY_SECONDS)
+          continue
+        if self._closing:
+          # A close that ran during the rebuild owns the shutdown; the fresh client is closed so no
+          # nats-py task survives it, and nothing reports for a closing wrapper.
+          await wire.close(client)
+          return
+        # The replaced client produces no further callbacks in the two states that trigger a rebuild
+        # (its reconnection task is already dead, or it is closed); it is closed below so no nats-py
+        # task survives either way.
+        self._client = client
+        self._generation += 1
+        self._last_activity = asyncio.get_running_loop().time()
+        self._status.set_nats_transport_available(True)
+        if old_client is not None:
+          with contextlib.suppress(Exception):
+            await wire.close(old_client)
+        await self.validate_expected_stream()
+        return
+    finally:
+      self._rebuilding = False
+      if self._rebuild_task is not None and self._rebuild_task.done():
+        self._rebuild_task = None
 
   async def _revalidate(self) -> None:
     """Revalidate after a reconnect and log the outcome for the still-current connection.

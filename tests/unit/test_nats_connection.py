@@ -34,19 +34,26 @@ _STREAM = "bridge-test-events"
 _PATTERN = "xmpp.v1.event.bridge-test.>"
 _SERVERS = ("nats://localhost:4222",)
 _VALID_FACTS = StreamFacts(name=_STREAM, subjects=(_PATTERN,), retention="limits", storage="file")
-# The name the wrapper gives its self-spawned revalidation tasks; tests join them by name.
+# The names the wrapper gives its self-spawned tasks; tests join them by name.
 _REVALIDATION_TASK_NAME = "nats-stream-revalidation"
+_REBUILD_TASK_NAME = "nats-client-rebuild"
 
 
 def _stub_wire() -> MagicMock:
   """An autospec'd stand-in for the wire module, this wrapper's declared nats-py seam (AGENTS.md).
 
   ``InspectionError`` keeps its real class object because the wrapper names it in an except clause,
-  which requires a genuine exception class even on a stand-in.
+  which requires a genuine exception class even on a stand-in. ``is_reconnecting`` defaults to False:
+  a healthy client, until a test models the dead-reconnection signature.
   """
   stub = cast("MagicMock", create_autospec(wire, spec_set=True))
   stub.InspectionError = wire.InspectionError
   stub.Client = wire.Client
+  # The publish result types keep their real class objects too: the wrapper constructs a
+  # PublishAttempt in publish_once's no-client branch, and tests assert on its typed outcome.
+  stub.PublishAttempt = wire.PublishAttempt
+  stub.PublishAttemptOutcome = wire.PublishAttemptOutcome
+  stub.is_reconnecting.return_value = False
   return stub
 
 
@@ -73,6 +80,11 @@ class NatsConnectionTest(unittest.IsolatedAsyncioTestCase):
     self.client = MagicMock(spec=Client)
     self.stub.connect.return_value = self.client
 
+  async def asyncTearDown(self) -> None:
+    # close() is idempotent and inert without a connection; it joins the wrapper's own tasks
+    # (revalidations, watchdog, rebuild) so no task outlives the test (AGENTS.md, coverage rules).
+    await self.conn.close()
+
   def _callbacks(self) -> dict[str, Callable[..., Awaitable[None]]]:
     """The callbacks the wrapper registered with wire.connect, exactly as nats-py would hold them."""
     await_args = self.stub.connect.await_args
@@ -94,6 +106,12 @@ class NatsConnectionTest(unittest.IsolatedAsyncioTestCase):
     await self._wait_until(
       lambda: not any(task.get_name() == _REVALIDATION_TASK_NAME for task in asyncio.all_tasks()),
       "the revalidation task to finish",
+    )
+
+  async def _wait_for_rebuild_to_finish(self) -> None:
+    await self._wait_until(
+      lambda: not any(task.get_name() == _REBUILD_TASK_NAME for task in asyncio.all_tasks()),
+      "the rebuild task to finish",
     )
 
   async def _connect_and_validate(self) -> None:
@@ -432,15 +450,207 @@ class ConnectionObservationTest(NatsConnectionTest):
     )
     self.assertIsNone(self._snapshot_reason())
 
-  async def test_an_unexpected_close_reports_the_loss(self) -> None:
+  async def test_an_unexpected_close_triggers_a_rebuild_and_recovery(self) -> None:
     await self._connect_and_validate()
     await self._callbacks()["closed_cb"]()
-    self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
+    # The closed client is replaced by a fresh one, which is revalidated for its own generation and
+    # restores readiness (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+    await self._wait_for_rebuild_to_finish()
+    self.assertEqual(self.stub.connect.await_count, 2)
+    self.assertEqual(self.stub.inspect_stream.await_count, 2)
+    self.assertIsNone(self._snapshot_reason())
 
   async def test_connection_errors_are_log_only(self) -> None:
     await self._connect_and_validate()
     await self._callbacks()["error_cb"](RuntimeError("permissions violation"))
     self.assertIsNone(self._snapshot_reason())
+
+
+class PublicationGateTest(NatsConnectionTest):
+  """The publication gate follows the validation lifecycle of the current connection."""
+
+  async def test_the_gate_opens_after_a_successful_validation(self) -> None:
+    await self._connect_and_validate()
+    await asyncio.wait_for(self.conn.wait_publishable(), timeout=1.0)
+
+  async def test_the_gate_stays_closed_until_the_stream_is_validated(self) -> None:
+    await self.conn.connect()
+    with self.assertRaises(asyncio.TimeoutError):
+      await asyncio.wait_for(self.conn.wait_publishable(), timeout=0.05)
+
+  async def test_a_disconnect_closes_the_gate_until_fresh_validation(self) -> None:
+    await self._connect_and_validate()
+    callbacks = self._callbacks()
+    await callbacks["disconnected_cb"]()
+    with self.assertRaises(asyncio.TimeoutError):
+      await asyncio.wait_for(self.conn.wait_publishable(), timeout=0.05)
+    await callbacks["reconnected_cb"]()
+    await self._wait_for_revalidation_to_finish()
+    await asyncio.wait_for(self.conn.wait_publishable(), timeout=1.0)
+
+  async def test_a_failed_validation_keeps_the_gate_closed(self) -> None:
+    await self.conn.connect()
+    self.stub.inspect_stream.return_value = None
+    outcome = await self.conn.validate_expected_stream()
+    self.assertFalse(outcome.ok)
+    with self.assertRaises(asyncio.TimeoutError):
+      await asyncio.wait_for(self.conn.wait_publishable(), timeout=0.05)
+
+
+class RebuildTest(NatsConnectionTest):
+  """Client-internal unrecoverable states are replaced by a fresh client (module docstring)."""
+
+  async def test_an_unexpected_close_is_rebuilt_and_revalidated(self) -> None:
+    await self._connect_and_validate()
+    await self._callbacks()["closed_cb"]()
+    await self._wait_for_rebuild_to_finish()
+    # The fresh client is connected, the stream revalidated for it, readiness restored.
+    self.assertEqual(self.stub.connect.await_count, 2)
+    self.assertEqual(self.stub.inspect_stream.await_count, 2)
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_the_rebuilt_client_is_what_the_wrapper_uses_afterwards(self) -> None:
+    await self._connect_and_validate()
+    fresh_client = MagicMock(spec=Client)
+    self.stub.connect.return_value = fresh_client
+    await self._callbacks()["closed_cb"]()
+    await self._wait_for_rebuild_to_finish()
+    # The wrapper adopts the fresh client for publication attempts and stops touching the dead one.
+    await self.conn.publish_once(subject="s", payload=b"p", message_id="m", timeout=1.0)
+    self.stub.publish.assert_awaited_once()
+    self.assertIs(self.stub.publish.await_args.args[0], fresh_client)
+    self.stub.close.assert_any_await(self.client)  # the replaced client was closed best-effort
+
+  async def test_a_failing_rebuild_connect_is_retried_until_it_succeeds(self) -> None:
+    await self._connect_and_validate()
+    attempts = {"count": 0}
+    settled_client = self.stub.connect.return_value
+
+    async def failing_then_ok(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      attempts["count"] += 1
+      if attempts["count"] == 1:
+        raise NatsError("handshake aborted")
+      return settled_client
+
+    self.stub.connect.side_effect = failing_then_ok
+    with mock.patch.object(connection_module, "_REBUILD_RETRY_DELAY_SECONDS", 0.01):
+      await self._callbacks()["closed_cb"]()
+      await self._wait_for_rebuild_to_finish()
+    self.assertEqual(attempts["count"], 2)
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_the_watchdog_rebuilds_a_silently_dead_reconnection(self) -> None:
+    # Model the killed-reconnection signature (nats-py 2.17: a handshake PermissionError raises out
+    # of the reconnection task with no callback and no client shutdown): the client sits RECONNECTING
+    # and no callback fires anymore. The watchdog bounds are accelerated before connect(), so the
+    # task's own sleep uses them; the wrapper must replace the client on its own.
+    self.stub.is_reconnecting.return_value = True
+    with (
+      mock.patch.object(connection_module, "_WATCHDOG_INTERVAL_SECONDS", 0.01),
+      mock.patch.object(connection_module, "_RECONNECT_DEAD_WINDOW_SECONDS", 0.1),
+    ):
+      await self._connect_and_validate()
+      await self._callbacks()["disconnected_cb"]()
+      await self._wait_until(lambda: self.stub.connect.await_count == 2, "the watchdog-triggered rebuild to connect")
+      await self._wait_for_rebuild_to_finish()
+    self.assertEqual(self.stub.connect.await_count, 2)
+    self.assertIsNone(self._snapshot_reason())
+
+  async def test_the_watchdog_spares_a_reconnecting_client_with_fresh_activity(self) -> None:
+    # A live reconnection loop reports every failed attempt through the error callback; that activity
+    # must keep the watchdog idle (module docstring).
+    self.stub.is_reconnecting.return_value = True
+    with (
+      mock.patch.object(connection_module, "_WATCHDOG_INTERVAL_SECONDS", 0.01),
+      mock.patch.object(connection_module, "_RECONNECT_DEAD_WINDOW_SECONDS", 0.1),
+    ):
+      await self._connect_and_validate()
+      callbacks = self._callbacks()
+      await callbacks["disconnected_cb"]()
+      for _ in range(30):
+        await asyncio.sleep(0.01)
+        await callbacks["error_cb"](RuntimeError("reconnection attempt failed"))
+      # No rebuild was started while the error callback kept refreshing the activity marker.
+      self.assertEqual(self.stub.connect.await_count, 1)
+
+  async def test_the_watchdog_spares_a_connected_client(self) -> None:
+    with mock.patch.object(connection_module, "_WATCHDOG_INTERVAL_SECONDS", 0.02):
+      await self._connect_and_validate()
+      await asyncio.sleep(0.08)
+      self.assertEqual(self.stub.connect.await_count, 1)
+      self.assertIsNone(self._snapshot_reason())
+
+  async def test_publish_once_without_a_connection_reports_transport_unavailable(self) -> None:
+    attempt = await self.conn.publish_once(subject="s", payload=b"p", message_id="m", timeout=1.0)
+    self.assertIs(attempt.outcome, wire.PublishAttemptOutcome.TRANSPORT_UNAVAILABLE)
+    self.stub.publish.assert_not_awaited()
+
+  async def test_a_close_racing_a_completing_rebuild_close_abandons_the_fresh_client(self) -> None:
+    # close() cancels the rebuild while its connect is in flight; a handshake that completes anyway
+    # (cancellation swallowed by the transport) must be closed by the rebuild's closing check instead
+    # of being adopted for a closing wrapper.
+    await self._connect_and_validate()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stubborn_connect(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      started.set()
+      try:
+        await release.wait()
+      except asyncio.CancelledError:
+        # close() lands its cancellation here; the handshake completes regardless.
+        pass
+      return self.client
+
+    self.stub.connect.side_effect = stubborn_connect
+    await self._callbacks()["closed_cb"]()
+    await started.wait()
+    await self.conn.close()
+    release.set()
+    await self._wait_for_rebuild_to_finish()
+    # The rebuild saw the closing wrapper and closed the fresh client instead of adopting it.
+    self.stub.close.assert_awaited_once_with(self.client)
+    self.stub.drain.assert_awaited_once_with(self.client)
+
+  async def test_close_joins_and_stops_an_in_flight_rebuild(self) -> None:
+    await self._connect_and_validate()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_connect(
+      config: NatsConfig,
+      *,
+      error_cb: Callable[[Exception], Awaitable[None]],
+      disconnected_cb: Callable[[], Awaitable[None]],
+      reconnected_cb: Callable[[], Awaitable[None]],
+      closed_cb: Callable[[], Awaitable[None]],
+    ) -> Client:
+      started.set()
+      await release.wait()
+      return self.client
+
+    self.stub.connect.side_effect = gated_connect
+    await self._callbacks()["closed_cb"]()
+    await started.wait()
+    await self.conn.close()
+    # close() cancelled and joined the rebuild, and its own teardown drained the current client; no
+    # wrapper task survives the call.
+    await self._wait_for_rebuild_to_finish()
+    self.stub.drain.assert_awaited_once_with(self.client)
 
 
 class CloseTest(NatsConnectionTest):

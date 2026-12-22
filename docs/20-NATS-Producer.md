@@ -199,6 +199,16 @@ flight when the connection drops, MUST NOT be reported after the replacement con
 runtime status owner cannot distinguish connections and would otherwise accept the stale result as the fresh validation
 that recovery requires.
 
+The NATS client can also reach states from which its own reconnection loop never recovers, for example an unexpectedly
+closed connection despite unlimited reconnection attempts, or a reconnection task that dies on a handshake permission
+error without reporting any callback. These are client-internal failures rather than broker outages, so the bridge
+rebuilds a fresh client within the live process instead of latching a terminal failure. Rebuilding reports the transport
+loss and restoration like any other transition, revalidates the expected stream on the new connection, and retries the
+still-unconfirmed event under its original `eventId` once the new connection can carry publications again. Because a
+killed reconnection task reports no callback at all, its detection is a bounded watchdog over the client's sustained
+reconnecting state: the window is sized well beyond the client's normal retry cadence and additionally requires the
+absence of any client callback activity, so a live but failing reconnection loop cannot trigger it.
+
 Until a definitive `PubAck` arrives, the bridge MUST NOT acknowledge the source stanza as handled, skip the event, or
 claim that a particular delivery attempt was stored. Raw memory buffers are never presented as durable storage.
 
