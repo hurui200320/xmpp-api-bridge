@@ -33,9 +33,8 @@ _PATTERN = "xmpp.v1.event.bridge-test.>"
 _SERVERS = ("nats://localhost:4222",)
 _VALID_FACTS = StreamFacts(name=_STREAM, subjects=(_PATTERN,), retention="limits", storage="file")
 _EPOCH = "3f7d2c1a-9b4e-4f6a-8c2d-1e5f7a9b3c4d"
-# The names the wrapper gives its self-spawned tasks; tests join them by name.
+# The name the wrapper gives its self-spawned revalidation task; tests join it by name.
 _REVALIDATION_TASK_NAME = "nats-stream-revalidation"
-_REBUILD_TASK_NAME = "nats-client-rebuild"
 
 _CONFIRMED = wire.PublishAttempt(
   wire.PublishAttemptOutcome.CONFIRMED,
@@ -134,14 +133,6 @@ class EventPublisherTest(unittest.IsolatedAsyncioTestCase):
         return
       await asyncio.sleep(0.01)
     self.fail("the revalidation task did not finish within 5s")
-
-  async def _wait_for_rebuild_to_finish(self) -> None:
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-      if not any(task.get_name() == _REBUILD_TASK_NAME for task in asyncio.all_tasks()):
-        return
-      await asyncio.sleep(0.01)
-    self.fail("the rebuild task did not finish within 5s")
 
 
 class ConfirmedPublicationTest(EventPublisherTest):
