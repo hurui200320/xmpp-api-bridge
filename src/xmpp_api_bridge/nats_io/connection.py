@@ -95,9 +95,9 @@ class NatsConnection:
 
   The wrapper never exposes the client or JetStream context beyond this package, and never creates or
   mutates streams or consumers: validation is read-only by construction (wire.inspect_stream). It exposes
-  three package-public publication primitives for the publisher (``publish.py``): ``publish_once``, a
-  single raw attempt on the current client, ``wait_publishable``, blocking on the publication gate, and
-  ``expected_stream``. Ordering, retries, and the terminal latch live in the publisher.
+  two package-public publication primitives for the publisher (``publish.py``): ``publish_once``, a single
+  raw attempt on the current client, and ``wait_publishable``, blocking on the publication gate. Ordering,
+  retries, and the terminal latch live in the publisher.
 
   Publication gate: ``wait_publishable`` blocks while the current connection's expected stream is not
   validated; every transport transition (disconnect, reconnect, unexpected close, rebuild, close) and
@@ -213,10 +213,10 @@ class NatsConnection:
   async def close(self) -> None:
     """Close the connection and join every task this wrapper created; idempotent and shutdown-safe.
 
-    Shutdown ordering: the composition root must close the ``EventPublisher`` before this wrapper. The
-    publisher's callers suspend on the publication gate (only cleared here, which never wakes a waiter)
-    or on the publisher's own closed event, so closing the connection alone would leave an in-flight
-    publication suspended forever (publish.py, ``EventPublisher.close``).
+    Shutdown ordering: the composition root must close the ``EventPublisher`` before this wrapper
+    (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order). This close clears the publication gate
+    but never wakes a waiter; the publisher's close is what releases suspended callers (publish.py,
+    ``EventPublisher.close``).
 
     Readiness is withdrawn by the caller's shutdown sequence (runtime_status.mark_shutting_down), so this
     wrapper stops reporting transport transitions once closing begins and a close-time disconnect cannot

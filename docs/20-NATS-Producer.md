@@ -180,6 +180,11 @@ while any publish is unconfirmed, including ordinary successful publications. Th
 itself alter readiness. Connection boundary events use exactly the same path; a new stream boundary always precedes
 observations assigned to its `streamEpoch`.
 
+During graceful shutdown the composition root closes the ordered publication path (the event publisher) before it
+closes the NATS connection wrapper. Callers suspended on the publication gate are released only by the publisher's
+close; the connection wrapper's close clears the gate without waking waiters, so closing the connection first would
+leave an in-flight publication suspended for the remaining process lifetime.
+
 ### Publication Failure, Readiness, and Recovery
 
 A `PubAck` is the only positive proof that an event was stored. A timeout or disconnected publish has an indeterminate

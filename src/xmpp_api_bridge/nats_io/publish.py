@@ -177,8 +177,8 @@ class EventPublisher:
     re-checks the closed state and turns a shutdown into the typed failure. Both waiters are cancelled
     and joined here so no task outlives the call (AGENTS.md, coverage rules).
     """
-    gate_task = asyncio.create_task(self._connection.wait_publishable())
-    closed_task = asyncio.create_task(self._closed_event.wait())
+    gate_task = asyncio.create_task(self._connection.wait_publishable(), name="publisher-gate-wait")
+    closed_task = asyncio.create_task(self._closed_event.wait(), name="publisher-closed-wait")
     try:
       await asyncio.wait({gate_task, closed_task}, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -192,9 +192,8 @@ class EventPublisher:
 
     A call still inside an attempt finishes it, then the next loop iteration converts the shutdown
     into the typed non-terminal failure; the source stanza stays unacknowledged either way
-    (PublicationFailure docstring). The composition root calls this during graceful shutdown, and it
-    must run before ``NatsConnection.close``: the connection's close only clears the publication gate
-    (which never wakes a waiter), so this close is what releases suspended callers (connection.py,
-    ``NatsConnection.close``).
+    (PublicationFailure docstring). The composition root calls this during graceful shutdown, before
+    ``NatsConnection.close`` (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order);
+    this close is what releases callers suspended on the publication gate.
     """
     self._closed_event.set()
