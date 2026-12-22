@@ -9,3 +9,9 @@ indent-width = 2
 # implicit string concatenation (ISC), isort (I), flake8-bugbear (B)
 # and flake8-async (ASYNC) checks.
 select = ["E4", "E501", "E7", "E9", "F", "UP", "ISC", "ASYNC", "I", "B"]
+
+[lint.per-file-ignores]
+# ASYNC109: the nats_io seams forward their per-attempt timeout to nats-py's own
+# request timeout (js.publish / nc.request); asyncio.timeout() does not apply to
+# that pass-through parameter.
+"src/xmpp_api_bridge/nats_io/*" = ["ASYNC109"]

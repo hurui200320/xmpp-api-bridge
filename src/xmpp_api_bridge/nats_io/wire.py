@@ -2,9 +2,10 @@
 
 Every nats-py import in the package lives in this module (AGENTS.md, "NATS access through the wrapper"),
 and so does every call whose types strict pyright cannot infer (AGENTS.md, "Type checking"): the
-``connection`` and ``validation`` modules see only the typed functions and plain value objects exported
-here, and the one nats-py call that needs a suppression carries its justification at the single place the
-call appears. nats-py error types never cross this seam: inspection failures raise ``InspectionError``.
+``connection``, ``publish``, and ``validation`` modules see only the typed functions and plain value objects
+exported here, and the nats-py calls that need a suppression carry their justification at the single place each
+call appears. nats-py error types never cross this seam: publish attempts are classified into
+``PublishAttempt`` outcomes and inspection failures raise ``InspectionError``.
 
 Connection policy pinned here: the bridge reconnects for its whole process lifetime
 (``allow_reconnect=True``, ``max_reconnect_attempts=-1``). docs/40-Health-Probe.md defines
@@ -15,17 +16,22 @@ long broker outage into a permanently dead connection inside a live process.
 Package-internal module: other packages import the public names from ``xmpp_api_bridge.nats_io``.
 
 Public API: ``Client`` (nats-py's client type, re-exported for this package's own annotations),
-``InspectionError``, ``connect``, ``inspect_stream``, ``drain``, and ``close``.
+``InspectionError``, ``PublishAttemptOutcome``, ``PublishConfirmation``, ``PublishAttempt``, ``connect``,
+``inspect_stream``, ``publish``, ``is_closed``, ``is_reconnecting``, ``drain``, and ``close``.
 """
 
 import contextlib
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import StrEnum
 
 from nats.aio.client import Client
+from nats.errors import ConnectionClosedError, ConnectionReconnectingError
 from nats.errors import Error as NatsError
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js import JetStreamContext
-from nats.js.errors import APIError, NotFoundError, ServiceUnavailableError
+from nats.js.api import Header
+from nats.js.errors import APIError, NoStreamResponseError, NotFoundError, ServiceUnavailableError
 
 from xmpp_api_bridge.config import NatsConfig
 from xmpp_api_bridge.nats_io.validation import StreamFacts, ValidationFailureReason
@@ -52,6 +58,57 @@ class InspectionError(Exception):
     super().__init__(detail)
     self.reason = reason
     self.detail = detail
+
+
+class PublishAttemptOutcome(StrEnum):
+  """The classified result of one JetStream publish attempt (docs/20-NATS-Producer.md, Publication
+  Failure, Readiness, and Recovery). The retry budget semantics of each class are decided by the
+  publication layer; this classification is only the seam's error mapping.
+
+  ``CONFIRMED``: a PubAck arrived; ``confirmation`` carries the server's stream and sequence, and a
+  ``duplicate`` flag means the server had already stored the event under the same Nats-Msg-Id within
+  its duplicate window. Both variants prove the event is stored.
+
+  ``TRANSIENT_UNCONFIRMED``: the attempt's result is indeterminate because no confirmation arrived in
+  time (request timeout, including the permission-denied publish the server answers with ``-ERR`` and
+  never with an ack), because nothing answered the publish at all (``NoStreamResponseError``, which
+  also covers a stream that stopped capturing the subject), or because the server answered the publish
+  with a temporary 5xx-class JetStream API error (a temporarily unserviceable API, not a verdict on
+  the event). Retrying with the same identity is the only safe response, and these outcomes consume
+  the configured retry budget.
+
+  ``TRANSPORT_UNAVAILABLE``: the client could not transmit at all (disconnected, reconnecting, closed,
+  or not yet connected). The event is still unconfirmed, but the condition is a recoverable
+  NATS_UNAVAILABLE state, not a publication verdict, so these outcomes suspend the ordered path on the
+  publication gate without consuming its retry budget (docs/40-Health-Probe.md, State Transitions).
+
+  ``REJECTED``: the server definitively refused the event for the expected stream (a non-5xx JetStream
+  ``APIError``, for example a size or expected-stream violation). Retrying cannot help; this is a
+  definitive publication failure. 5xx-class server errors are ``TRANSIENT_UNCONFIRMED`` instead.
+  """
+
+  CONFIRMED = "CONFIRMED"
+  TRANSIENT_UNCONFIRMED = "TRANSIENT_UNCONFIRMED"
+  TRANSPORT_UNAVAILABLE = "TRANSPORT_UNAVAILABLE"
+  REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True, slots=True)
+class PublishConfirmation:
+  """The server's PubAck projected to plain values; the event is durably stored."""
+
+  stream: str
+  sequence: int
+  duplicate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PublishAttempt:
+  """One classified publish attempt. ``confirmation`` is present exactly when the outcome is CONFIRMED."""
+
+  outcome: PublishAttemptOutcome
+  detail: str
+  confirmation: PublishConfirmation | None = None
 
 
 async def connect(
@@ -137,6 +194,77 @@ async def inspect_stream(client: Client, stream: str) -> StreamFacts | None:
     retention=config.retention if config.retention is not None else "",
     storage=config.storage if config.storage is not None else "",
   )
+
+
+async def publish(
+  client: Client, *, subject: str, payload: bytes, stream: str, message_id: str, timeout: float
+) -> PublishAttempt:
+  """Perform one JetStream publish attempt and classify its outcome (see PublishAttemptOutcome).
+
+  The publish always carries the event's identity in the ``Nats-Msg-Id`` header so retries within the
+  stream's duplicate window deduplicate, and it always names the expected stream so the event cannot be
+  stored by a different stream (docs/20-NATS-Producer.md, Subject and Stream Model, Event Envelope and
+  Identity). The classification is this module's single home for mapping nats-py errors to the
+  publication semantics; unexpected non-nats-py exceptions propagate, because they are bugs rather than
+  broker answers.
+  """
+  js = _jetstream(client)
+  try:
+    ack = await js.publish(
+      subject,
+      payload,
+      timeout=timeout,
+      stream=stream,
+      headers={Header.MSG_ID: message_id},
+    )
+  except APIError as exc:
+    if isinstance(exc.code, int) and 500 <= exc.code <= 599:
+      # A 5xx-class JetStream API error reports a temporarily unserviceable server (for example
+      # JetStream not yet ready), not a verdict on this event: retrying with the same identity can
+      # confirm it, so it stays indeterminate instead of latching a definitive publication failure.
+      return PublishAttempt(
+        PublishAttemptOutcome.TRANSIENT_UNCONFIRMED,
+        f"the JetStream API answered with temporary server error {exc.code}; the result is indeterminate: {exc}",
+      )
+    return PublishAttempt(PublishAttemptOutcome.REJECTED, f"the server rejected the publish: {exc}", confirmation=None)
+  except NatsTimeoutError as exc:
+    return PublishAttempt(
+      PublishAttemptOutcome.TRANSIENT_UNCONFIRMED,
+      f"no PubAck within {timeout}s; the result is indeterminate: {exc}",
+    )
+  except NoStreamResponseError as exc:
+    return PublishAttempt(
+      PublishAttemptOutcome.TRANSIENT_UNCONFIRMED,
+      f"no responder for the publish; the result is indeterminate: {exc}",
+    )
+  except (ConnectionReconnectingError, ConnectionClosedError) as exc:
+    return PublishAttempt(
+      PublishAttemptOutcome.TRANSPORT_UNAVAILABLE,
+      f"the client cannot transmit right now: {exc}",
+    )
+  except NatsError as exc:
+    # An unclassified nats-py error is kept indeterminate instead of transport-unavailable so a
+    # permanent failure cannot suspend the ordered path forever: it consumes the retry budget and
+    # thereby fails loudly (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+    return PublishAttempt(
+      PublishAttemptOutcome.TRANSIENT_UNCONFIRMED,
+      f"unclassified NATS error during publish; the result is indeterminate: {exc}",
+    )
+  return PublishAttempt(
+    PublishAttemptOutcome.CONFIRMED,
+    "",
+    confirmation=PublishConfirmation(stream=ack.stream, sequence=ack.seq, duplicate=bool(ack.duplicate)),
+  )
+
+
+def is_closed(client: Client) -> bool:
+  """Whether the client has reached its final closed state (the rebuild detection inputs)."""
+  return client.is_closed
+
+
+def is_reconnecting(client: Client) -> bool:
+  """Whether the client is currently inside its reconnection loop (the rebuild detection inputs)."""
+  return client.is_reconnecting
 
 
 async def drain(client: Client) -> None:

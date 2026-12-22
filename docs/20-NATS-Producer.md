@@ -180,6 +180,11 @@ while any publish is unconfirmed, including ordinary successful publications. Th
 itself alter readiness. Connection boundary events use exactly the same path; a new stream boundary always precedes
 observations assigned to its `streamEpoch`.
 
+During graceful shutdown the composition root closes the ordered publication path (the event publisher) before it
+closes the NATS connection wrapper. Callers suspended on the publication gate are released only by the publisher's
+close; the connection wrapper's close clears the gate without waking waiters, so closing the connection first would
+leave an in-flight publication suspended for the remaining process lifetime.
+
 ### Publication Failure, Readiness, and Recovery
 
 A `PubAck` is the only positive proof that an event was stored. A timeout or disconnected publish has an indeterminate
@@ -198,6 +203,25 @@ connection it was performed on: a validation that outlives its own connection, f
 flight when the connection drops, MUST NOT be reported after the replacement connection's availability transition. The
 runtime status owner cannot distinguish connections and would otherwise accept the stale result as the fresh validation
 that recovery requires.
+
+The NATS client can also reach states from which its own reconnection loop never recovers, for example an unexpectedly
+closed connection despite unlimited reconnection attempts, or a reconnection task that dies on a handshake permission
+error without reporting any callback. These are client-internal failures rather than broker outages, so the bridge
+rebuilds a fresh client within the live process instead of latching a terminal failure. Rebuilding reports the transport
+loss and restoration like any other transition, revalidates the expected stream on the new connection, and retries the
+still-unconfirmed event under its original `eventId` once the new connection can carry publications again. Because a
+killed reconnection task reports no callback at all, its detection is a bounded watchdog over the client's sustained
+reconnecting state: the window is sized well beyond the client's normal retry cadence and additionally requires the
+absence of any client callback activity, so a live but failing reconnection loop cannot trigger it. A rebuild is
+single-flight, and an unexpected close that races a running rebuild is never lost: if the client a rebuild has just
+adopted is already closed, the completed rebuild starts the replacement rebuild itself.
+
+The stream validation that follows a reconnection or a client rebuild is retried by the wrapper itself on a bounded fixed
+cadence for as long as that connection lives: a failed or crashed validation leaves readiness withdrawn and keeps
+retrying, so an operator-fixed cause, for example a since-provisioned stream or a restored permission, recovers readiness
+without another transport transition. Every failed attempt is reported and logged, and a retry that outlives its own
+connection is discarded like any other stale validation. The startup validation stays caller-driven and fails fast,
+without this retry loop.
 
 Until a definitive `PubAck` arrives, the bridge MUST NOT acknowledge the source stanza as handled, skip the event, or
 claim that a particular delivery attempt was stored. Raw memory buffers are never presented as durable storage.

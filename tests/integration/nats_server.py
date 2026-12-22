@@ -41,6 +41,10 @@ _SERVER_VERSION = (2, 15)
 # explicit DiscardPolicy.OLD in ensure_static_stream, the oldest events are
 # discarded once the limit is reached. Per-test streams use their own limits.
 _STATIC_STREAM_MAX_BYTES = 16 * 1024 * 1024
+# Duplicate window of the shared static stream (seconds), explicit so the
+# Nats-Msg-Id deduplication the publication tests rely on is deterministic
+# (20-NATS-Producer.md, Event Envelope and Identity).
+_STATIC_STREAM_DUPLICATE_WINDOW_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -232,6 +236,12 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
         storage=StorageType.FILE,
         max_bytes=_STATIC_STREAM_MAX_BYTES,
         # Explicit instead of relying on the server default, so the drift
+        # check below can pin the duplicate window too; the publication tests
+        # retry a publish under the same Nats-Msg-Id and rely on the server
+        # deduplicating it within this window (20-NATS-Producer.md, Event
+        # Envelope and Identity).
+        duplicate_window=_STATIC_STREAM_DUPLICATE_WINDOW_SECONDS,
+        # Explicit instead of relying on the server default, so the drift
         # check below can pin the discard behavior too.
         discard=DiscardPolicy.OLD,
       )
@@ -249,6 +259,8 @@ async def ensure_static_stream(js: JetStreamContext) -> None:
     mismatches.append(f"discard={config.discard}")
   if config.max_bytes != _STATIC_STREAM_MAX_BYTES:
     mismatches.append(f"max_bytes={config.max_bytes}")
+  if config.duplicate_window != _STATIC_STREAM_DUPLICATE_WINDOW_SECONDS:
+    mismatches.append(f"duplicate_window={config.duplicate_window}")
   if mismatches:
     raise RuntimeError(
       f"stream {STATIC_STREAM} drifted from its expected config ({'; '.join(mismatches)}); "
