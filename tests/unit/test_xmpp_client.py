@@ -1,0 +1,375 @@
+"""Unit tests for the thin XMPP client wrapper (src/xmpp_api_bridge/xmpp/).
+
+Drives the real slixmpp client stack against the in-process fake server (fake_xmpp_server.py): no
+docker and no mocks, so connect behavior, the transport-TLS guard, error mapping, and teardown are
+exercised for real on real sockets. The JID tests probe slixmpp's normalization semantics that the
+bridge relies on (see the xmpp package docstring); they document library behavior instead of
+re-implementing it. Every test tears its client and server down and then requires event-loop
+quiescence, which is the task-leak criterion of issue #12.
+"""
+
+import asyncio
+import unittest
+from unittest.mock import create_autospec
+
+from pydantic import SecretStr
+from slixmpp import JID, ClientXMPP
+
+from xmpp_api_bridge.config import SaslMechanism, TlsMode, XmppConfig
+from xmpp_api_bridge.xmpp import (
+  SessionInfo,
+  XmppAuthenticationError,
+  XmppClient,
+  XmppClientError,
+  XmppConnectionError,
+  XmppTimeoutError,
+  XmppTlsError,
+)
+
+# White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
+from xmpp_api_bridge.xmpp.client import _ConnectOutcome, _tls_version  # pyright: ignore[reportPrivateUsage]
+
+from .fake_xmpp_server import FakeXmppServer
+
+_QUIESCENCE_SETTLE_ROUNDS = 50
+_QUIESCENCE_ROUND_SECONDS = 0.1
+
+
+async def assert_quiescent(test: unittest.TestCase) -> None:
+  """Require that no task except the test's own remains: connect/disconnect cycles leak nothing."""
+  for _ in range(_QUIESCENCE_SETTLE_ROUNDS):
+    tasks = {task for task in asyncio.all_tasks() if task is not asyncio.current_task()}
+    if not tasks:
+      return
+    await asyncio.wait(tasks, timeout=_QUIESCENCE_ROUND_SECONDS)
+  remaining = sorted(task.get_name() for task in asyncio.all_tasks() if task is not asyncio.current_task())
+  test.fail(f"background tasks remain after teardown: {remaining}")
+
+
+class JidNormalizationTest(unittest.TestCase):
+  """slixmpp JID semantics the bridge relies on; these probe the library instead of re-implementing it."""
+
+  def test_localpart_and_domainpart_lowercase_resourcepart_keeps_case(self) -> None:
+    jid = JID("User@XMPP.Test/Resource")
+    self.assertEqual(jid.local, "user")
+    self.assertEqual(jid.domain, "xmpp.test")
+    self.assertEqual(jid.resource, "Resource")
+    self.assertEqual(str(jid), "user@xmpp.test/Resource")
+
+  def test_bare_jids_compare_case_insensitively(self) -> None:
+    self.assertEqual(JID("User@XMPP.Test"), JID("user@xmpp.test"))
+    self.assertNotEqual(JID("User@XMPP.Test"), JID("user@xmpp.test/other"))
+
+  def test_full_jids_compare_resourcepart_exactly(self) -> None:
+    self.assertNotEqual(JID("user@xmpp.test/Res"), JID("user@xmpp.test/res"))
+
+
+class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
+  """Shared fixture: one fake server and one client per test, torn down before the quiescence check."""
+
+  async def asyncSetUp(self) -> None:
+    self._client: XmppClient | None = None
+    self._server: FakeXmppServer | None = None
+
+  async def asyncTearDown(self) -> None:
+    if self._client is not None:
+      await self._client.disconnect()
+    if self._server is not None:
+      await self._server.close()
+    await assert_quiescent(self)
+
+  async def start_server(
+    self,
+    *,
+    tls: str = "none",
+    advertise_mechanisms: bool = True,
+    reject_auth: bool = False,
+    close_after_header: bool = False,
+    drop_pings: bool = False,
+    ping_error: bool = False,
+  ) -> FakeXmppServer:
+    server = FakeXmppServer(
+      tls=tls,
+      advertise_mechanisms=advertise_mechanisms,
+      reject_auth=reject_auth,
+      close_after_header=close_after_header,
+      drop_pings=drop_pings,
+      ping_error=ping_error,
+    )
+    await server.start()
+    self._server = server
+    return server
+
+  def client(self, xmpp_config: XmppConfig) -> XmppClient:
+    self._client = XmppClient(xmpp_config)
+    return self._client
+
+  def config(
+    self,
+    server: FakeXmppServer,
+    *,
+    tls_mode: TlsMode = TlsMode.STARTTLS,
+    resource: str | None = None,
+    sasl_mechanism: SaslMechanism | None = None,
+    trust_server_cert: bool = True,
+    explicit_endpoint: bool = True,
+  ) -> XmppConfig:
+    tls_ca_file = str(server.cert_path) if trust_server_cert and server.tls != "none" else None
+    host = server.host if explicit_endpoint else None
+    port = server.port if explicit_endpoint else None
+    return XmppConfig(
+      jid=f"probe@{server.domain}",
+      password=SecretStr("secret-pw"),
+      tls_mode=tls_mode,
+      resource=resource,
+      tls_ca_file=tls_ca_file,
+      host=host,
+      port=port,
+      sasl_mechanism=sasl_mechanism,
+    )
+
+
+class ConnectLifecycleTest(XmppClientTestCase):
+  async def test_direct_tls_connect_ping_disconnect(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertEqual(session.resource, "srv-assigned")
+    self.assertEqual(session.bound_jid, f"probe@{server.domain}/srv-assigned")
+    self.assertIsNotNone(session.tls_version)
+    rtt = await client.ping()
+    self.assertGreaterEqual(rtt, 0.0)
+    await client.disconnect()
+    self.assertFalse(client.is_connected)
+
+  async def test_starttls_connect_ping_disconnect(self) -> None:
+    server = await self.start_server(tls="starttls")
+    client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertIsNotNone(session.tls_version)
+    rtt = await client.ping()
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_configured_resource_is_bound(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, resource="bridge-1"))
+    session = await client.connect()
+    self.assertEqual(session.resource, "bridge-1")
+    self.assertEqual(session.bound_jid, f"probe@{server.domain}/bridge-1")
+
+  async def test_pinned_sasl_mechanism(self) -> None:
+    # The fake server advertises PLAIN only, so pinning it exercises the sasl_mechanism passthrough.
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, sasl_mechanism=SaslMechanism.PLAIN))
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertIsInstance(session, SessionInfo)
+
+  async def test_ping_requires_connection(self) -> None:
+    server = await self.start_server()
+    client = self.client(self.config(server))
+    with self.assertRaises(XmppClientError):
+      await client.ping()
+
+  async def test_connect_while_connected_is_rejected(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    with self.assertRaises(XmppClientError):
+      await client.connect()
+
+  async def test_non_positive_timeouts_are_rejected(self) -> None:
+    server = await self.start_server()
+    client = self.client(self.config(server))
+    with self.assertRaises(ValueError):
+      await client.connect(timeout_seconds=0.0)
+    with self.assertRaises(ValueError):
+      await client.disconnect(timeout_seconds=0.0)
+    with self.assertRaises(ValueError):
+      await client.ping(timeout_seconds=0.0)
+
+
+class PingBehaviorTest(XmppClientTestCase):
+  async def test_unanswered_ping_times_out(self) -> None:
+    server = await self.start_server(tls="direct", drop_pings=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    with self.assertRaises(XmppTimeoutError):
+      await client.ping(timeout_seconds=0.5)
+
+  async def test_ping_error_reply_maps_to_client_error(self) -> None:
+    server = await self.start_server(tls="direct", ping_error=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    with self.assertRaises(XmppClientError) as caught:
+      await client.ping()
+    self.assertIn("IQ error", str(caught.exception))
+
+
+class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
+  """The connect settlement contract is package-internal; white-box tests may exercise it (AGENTS.md).
+
+  The settlement channel binds to the running event loop like production connect() does, so these run
+  under the async runner without touching the network.
+  """
+
+  _session = SessionInfo(bound_jid="probe@srv.unit.test/r", resource="r", tls_version=None)
+
+  async def test_success_is_single_shot(self) -> None:
+    outcome = _ConnectOutcome()
+    outcome.succeed(self._session)
+    outcome.fail(XmppClientError("late failure"))
+    outcome.record_transport_failure("late transport failure")
+    self.assertTrue(outcome.future.done())
+    self.assertIsNone(outcome.future.exception())
+    self.assertEqual(outcome.future.result(), self._session)
+
+  async def test_failure_wins_over_late_success(self) -> None:
+    outcome = _ConnectOutcome()
+    error = XmppClientError("first failure")
+    outcome.fail(error)
+    outcome.succeed(self._session)
+    outcome.record_transport_failure("late transport failure")
+    self.assertIs(outcome.future.exception(), error)
+    self.assertIsNone(outcome.last_transport_failure)
+
+  async def test_transport_failure_is_recorded_while_unsettled(self) -> None:
+    outcome = _ConnectOutcome()
+    outcome.record_transport_failure("connection refused")
+    self.assertEqual(outcome.last_transport_failure, "connection refused")
+    self.assertFalse(outcome.future.done())
+
+  async def test_tls_version_without_socket_is_none(self) -> None:
+    client = create_autospec(ClientXMPP, instance=True)
+    client.socket = None
+    self.assertIsNone(_tls_version(client))
+
+
+class ConnectFailureTest(XmppClientTestCase):
+  async def test_untrusted_certificate_is_rejected(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, trust_server_cert=False))
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
+
+  async def test_certificate_hostname_mismatch_is_rejected(self) -> None:
+    # slixmpp uses the JID domain as SNI and verification name: a JID domain the certificate does not
+    # cover must fail the TLS handshake on both transports (issue #12 negative tests).
+    server = await self.start_server(tls="direct")
+    client = self.client(
+      XmppConfig(
+        jid="probe@other.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.DIRECT_TLS,
+        tls_ca_file=str(server.cert_path),
+        host=server.host,
+        port=server.port,
+      )
+    )
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_starttls_hostname_mismatch_is_rejected(self) -> None:
+    server = await self.start_server(tls="starttls")
+    client = self.client(
+      XmppConfig(
+        jid="probe@other.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.STARTTLS,
+        tls_ca_file=str(server.cert_path),
+        host=server.host,
+        port=server.port,
+      )
+    )
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_rejected_authentication(self) -> None:
+    server = await self.start_server(tls="direct", reject_auth=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_pinned_mechanism_missing_on_server(self) -> None:
+    # The server offers PLAIN only; pinning SCRAM-SHA-256 leaves no usable mechanism.
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, sasl_mechanism=SaslMechanism.SCRAM_SHA_256))
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_unencrypted_session_is_rejected_by_guard(self) -> None:
+    # Bind-only features complete a session without any SASL round, the only way a session can end up
+    # unencrypted (slixmpp's SASL layer refuses plaintext on its own); the wrapper must refuse it.
+    server = await self.start_server(tls="none", advertise_mechanisms=False)
+    client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_stream_closed_before_session(self) -> None:
+    server = await self.start_server(tls="none", close_after_header=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
+    with self.assertRaises(XmppConnectionError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_unreachable_endpoint_times_out(self) -> None:
+    server = await self.start_server(tls="none")
+    port = server.port
+    await server.close()
+    client = self.client(
+      XmppConfig(
+        jid="probe@srv.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.STARTTLS,
+        host="127.0.0.1",
+        port=port,
+      )
+    )
+    with self.assertRaises(XmppTimeoutError) as caught:
+      await client.connect(timeout_seconds=1.5)
+    self.assertIn("no XMPP session within 1.5s", str(caught.exception))
+
+
+class AddressSelectionTest(XmppClientTestCase):
+  async def test_explicit_endpoint_bypasses_discovery(self) -> None:
+    # srv.unit.test has no DNS records: only the explicit host/port pair can reach the fake server,
+    # so a successful connect proves discovery was bypassed (issue #12 address-selection cases).
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    session = await client.connect(timeout_seconds=10.0)
+    self.assertEqual(session.bound_jid, f"probe@{server.domain}/srv-assigned")
+
+  async def test_production_discovery_delegates_to_slixmpp(self) -> None:
+    # Without host/port the wrapper calls connect() bare: address selection is slixmpp's SRV
+    # resolution (package docstring). No DNS exists for the .test domain, so the bounded window
+    # expires while slixmpp's retry loop keeps failing — and the cleanup must stop it.
+    client = self.client(
+      XmppConfig(jid="probe@srv.unit.test", password=SecretStr("secret-pw"), tls_mode=TlsMode.STARTTLS)
+    )
+    with self.assertRaises(XmppTimeoutError) as caught:
+      await client.connect(timeout_seconds=2.0)
+    self.assertIn("no XMPP session within 2.0s", str(caught.exception))
+
+
+class DisconnectCycleTest(XmppClientTestCase):
+  async def test_disconnect_is_idempotent_and_the_wrapper_reconnects(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    await client.disconnect()
+    self.assertFalse(client.is_connected)
+    await client.disconnect()
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertEqual(session.resource, "srv-assigned")
+
+  async def test_repeated_cycles_leak_nothing(self) -> None:
+    server = await self.start_server(tls="direct")
+    for _ in range(3):
+      client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+      await client.connect()
+      await client.ping()
+      await client.disconnect()
+      await assert_quiescent(self)

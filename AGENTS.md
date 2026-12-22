@@ -170,7 +170,7 @@ uv run python -m unittest discover -s tests -p 'test_nats_schema.py'   # NATS pa
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
-uv run coverage run -m unittest discover -s tests/unit   # unit suite under coverage
+uv run coverage run -m unittest discover -s tests/unit -t tests   # unit suite under coverage
 uv run coverage report               # enforce the 95% unit coverage gate
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
@@ -199,7 +199,7 @@ by CI unless a discovery step covers it.
 During development iterations, run only the unit tests (they never touch docker):
 
 ```bash
-uv run python -m unittest discover -s tests/unit
+uv run python -m unittest discover -s tests/unit -t tests
 ```
 
 The full suite above must still run before finishing any change.
@@ -237,7 +237,7 @@ can report 100% while the integration suite exercises nothing against the real s
 
 - Unit gate: at least 95% branch coverage over all of `src/xmpp_api_bridge`, measured on the `tests/unit` run alone.
   Scope and threshold live in `[tool.coverage.run]` / `[tool.coverage.report]` of `pyproject.toml`; CI runs
-  `uv run coverage run -m unittest discover -s tests/unit` followed by `uv run coverage report`.
+  `uv run coverage run -m unittest discover -s tests/unit -t tests` followed by `uv run coverage report`.
 - Integration gate: measured on the `tests/integration` run alone, with its own threshold, to be calibrated from the
   first integration suite that exercises bridge code. The wiring (the threshold and the omit pattern, in the `Run
   integration tests with coverage` and `Enforce integration coverage threshold` steps) lives in

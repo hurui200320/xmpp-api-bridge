@@ -161,12 +161,13 @@ The integration coverage gate produces data since Phase 0.2.2, when the `nats_io
 integration-counted bridge code driven against the real broker; the former no-data escape hatch was removed in the
 same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
 
-The threshold is calibrated to the first data-producing suite (32%) because the layers without an integration driver
-yet still read 0%: `omemo_storage` until the `xmpp/` wrapper registers the slixmpp-omemo plugin and integration
-tests drive the storage through the real XMPP stack, and the `probe` listener until its stack-level suite exists.
-When those drivers land, raise the `--fail-under` value in the `Enforce integration coverage threshold` step of
-`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module instead
-of letting untested layers hide behind the low initial number.
+The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
+`nats_io` wrapper counted, and Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver, raising it to 50%
+(`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
+waits for the `xmpp/` wrapper to register the slixmpp-omemo plugin, and the probe listener for its own suite).
+Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
+`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
+instead of letting untested layers hide behind a stale number.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 

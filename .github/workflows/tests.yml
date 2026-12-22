@@ -91,7 +91,7 @@ jobs:
       # Fails when unit branch coverage drops below the threshold (see
       # AGENTS.md, "Coverage gates").
       - name: Run unit tests with coverage
-        run: uv run coverage run -m unittest discover -s tests/unit
+        run: uv run coverage run -m unittest discover -s tests/unit -t tests
 
       - name: Enforce coverage threshold
         run: uv run coverage report
@@ -128,7 +128,7 @@ jobs:
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=32 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=50 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"

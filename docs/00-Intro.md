@@ -71,7 +71,10 @@ those callers MUST account for the effective deployment contract.
   default (STARTTLS, or direct TLS per XEP-0368). An operator MAY explicitly disable transport TLS for an isolated
   deployment that protects the path by other means, but this is strongly discouraged: account credentials and stanza
   plaintext then cross the network unencrypted. The bridge emits a clear warning at startup whenever it runs with
-  transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy.
+  transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy. Whenever
+  transport TLS is configured, the XMPP client wrapper verifies that the negotiated session is actually encrypted
+  before accepting it: a server that completes stream negotiation without STARTTLS or Direct TLS produces a
+  transport-TLS failure instead of an authenticated plaintext session.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

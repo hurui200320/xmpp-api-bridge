@@ -19,6 +19,7 @@ from xmpp_api_bridge.config import (
   BridgeConfig,
   ConfigurationError,
   InitialPresenceMode,
+  SaslMechanism,
   StorageConfig,
   TlsMode,
   load_config,
@@ -154,6 +155,11 @@ class ValidConfigTest(ConfigTestCase):
     config = load_config(self.write_config(_MINIMAL_TOML))
     self.assertIs(config.initial_presence_mode, InitialPresenceMode.BRIDGE)
     self.assertIs(config.xmpp.tls_mode, TlsMode.STARTTLS)
+    self.assertIsNone(config.xmpp.resource)
+    self.assertIsNone(config.xmpp.tls_ca_file)
+    self.assertIsNone(config.xmpp.host)
+    self.assertIsNone(config.xmpp.port)
+    self.assertIsNone(config.xmpp.sasl_mechanism)
     self.assertEqual(config.probe.max_request_bytes, 8192)
     self.assertEqual(config.probe.max_header_count, 64)
     self.assertEqual(config.probe.read_timeout_seconds, 5.0)
@@ -655,6 +661,69 @@ class DirectModelTest(ConfigTestCase):
 
   def test_state_dir_accepts_absolute_path(self) -> None:
     self.assertEqual(StorageConfig(state_dir="/var/lib/state").state_dir, "/var/lib/state")
+
+
+class XmppConnectSettingsTest(ConfigTestCase):
+  """resource, tls_ca_file, host/port, and sasl_mechanism connect settings (issue #12)."""
+
+  def _with_xmpp_line(self, line: str) -> str:
+    return _MINIMAL_TOML.replace('password = "${XAB_TEST_PASSWORD}"', f'password = "${{XAB_TEST_PASSWORD}}"\n{line}')
+
+  def assert_xmpp_rejected(self, line: str, needle: str) -> None:
+    message = self.load_failure(self.write_config(self._with_xmpp_line(line)))
+    self.assertIn(needle, message)
+
+  def test_resource_is_accepted(self) -> None:
+    config = load_config(self.write_config(self._with_xmpp_line('resource = "bridge"')))
+    self.assertEqual(config.xmpp.resource, "bridge")
+
+  def test_resource_conflicts_with_jid_resource(self) -> None:
+    toml = self._with_xmpp_line('resource = "bridge"').replace(
+      'jid = "bot@example.com"', 'jid = "bot@example.com/bridge"'
+    )
+    self.assertIn("either jid's resource or resource", self.load_failure(self.write_config(toml)))
+
+  def test_resource_rejects_whitespace(self) -> None:
+    self.assert_xmpp_rejected('resource = "has space"', "must not contain whitespace, '@', or '/'")
+
+  def test_resource_rejects_at_sign(self) -> None:
+    self.assert_xmpp_rejected('resource = "re@source"', "must not contain whitespace, '@', or '/'")
+
+  def test_resource_rejects_over_1023_bytes(self) -> None:
+    self.assert_xmpp_rejected(f'resource = "{"a" * 1024}"', "1023 bytes")
+
+  def test_tls_ca_file_requires_absolute_path(self) -> None:
+    self.assert_xmpp_rejected('tls_ca_file = "ca.pem"', "must be an absolute path")
+
+  def test_tls_ca_file_rejects_nul_bytes(self) -> None:
+    self.assert_xmpp_rejected('tls_ca_file = "a\\u0000b"', "must not contain NUL bytes")
+
+  def test_tls_ca_file_conflicts_with_disabled_tls(self) -> None:
+    toml = self._with_xmpp_line('tls_ca_file = "/etc/ca.pem"\ntls_mode = "DISABLED"')
+    self.assertIn("no effect with tls_mode DISABLED", self.load_failure(self.write_config(toml)))
+
+  def test_host_without_port_is_rejected(self) -> None:
+    self.assert_xmpp_rejected('host = "xmpp.example.com"', "set together")
+
+  def test_port_without_host_is_rejected(self) -> None:
+    self.assert_xmpp_rejected("port = 5222", "set together")
+
+  def test_host_and_port_are_accepted(self) -> None:
+    toml = self._with_xmpp_line('host = "xmpp.example.com"\nport = 5222')
+    config = load_config(self.write_config(toml))
+    self.assertEqual(config.xmpp.host, "xmpp.example.com")
+    self.assertEqual(config.xmpp.port, 5222)
+
+  def test_port_bounds(self) -> None:
+    self.assert_xmpp_rejected("port = 0", "port")
+    self.assert_xmpp_rejected("port = 65536", "port")
+
+  def test_sasl_mechanism_is_accepted(self) -> None:
+    config = load_config(self.write_config(self._with_xmpp_line('sasl_mechanism = "SCRAM-SHA-256"')))
+    self.assertIs(config.xmpp.sasl_mechanism, SaslMechanism.SCRAM_SHA_256)
+
+  def test_sasl_mechanism_outside_allowlist_is_rejected(self) -> None:
+    self.assert_xmpp_rejected('sasl_mechanism = "OAUTHBEARER"', "SCRAM-SHA-256")
 
 
 if __name__ == "__main__":

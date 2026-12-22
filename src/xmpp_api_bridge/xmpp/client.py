@@ -1,0 +1,338 @@
+"""The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement, ping probe.
+
+The behavioral contract lives in the package docstring (verified library behavior) and in
+docs/00-Intro.md (mandatory transport TLS); this module implements it. One ``XmppClient`` drives one
+account through successive fresh slixmpp clients: every ``connect`` builds a new ``ClientXMPP``, and a
+finished or failed attempt tears it down completely before the state returns to disconnected, so no
+retry loop, transport, or filter task survives a connect/disconnect cycle. Runtime-status reporting and
+the process-level reconnect policy arrive with their own slices; this module neither reports nor retries
+on its own.
+
+All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
+slixmpp invokes its event handlers on that same loop, synchronously for plain-function handlers, which
+is what the single-shot settlement below relies on.
+
+Package-internal module: other packages import the public names from ``xmpp_api_bridge.xmpp``.
+
+Public API: ``XmppClient``.
+"""
+
+import asyncio
+import contextlib
+import logging
+import ssl
+import time
+from enum import StrEnum
+from typing import cast
+
+from slixmpp import ClientXMPP
+from slixmpp.exceptions import IqError, IqTimeout
+from slixmpp.stanza import Iq
+from slixmpp.xmlstream import ElementBase, register_stanza_plugin
+
+from xmpp_api_bridge.config import TlsMode, XmppConfig
+from xmpp_api_bridge.xmpp.errors import (
+  XmppAuthenticationError,
+  XmppClientError,
+  XmppConnectionError,
+  XmppTimeoutError,
+  XmppTlsError,
+)
+from xmpp_api_bridge.xmpp.values import SessionInfo
+
+_LOGGER = logging.getLogger(__name__)
+
+# Explicit bounded waits for startup and teardown outcomes (issue #12). The connect window must cover
+# TCP, TLS, SASL, and binding against a reachable server; the close window bounds the server's
+# stream-footer acknowledgement before the fallback closes the transport.
+_CONNECT_TIMEOUT_SECONDS = 30.0
+_DISCONNECT_TIMEOUT_SECONDS = 5.0
+_PING_TIMEOUT_SECONDS = 10.0
+# Upper bound for awaiting slixmpp's `disconnected` future inside the close fallback.
+_CLOSE_WAIT_SECONDS = 5.0
+
+
+class _ClientState(StrEnum):
+  """Lifecycle states of the wrapper; every transition happens inside connect/disconnect."""
+
+  DISCONNECTED = "disconnected"
+  CONNECTING = "connecting"
+  CONNECTED = "connected"
+
+
+class _PingPayload(ElementBase):
+  """The `urn:xmpp:ping` IQ payload (XEP-0199), registered on Iq once at import time.
+
+  A hand-registered payload keeps the wrapper free of plugin policy: XEP-0199's keepalive scheduling is
+  a later slice's decision, while the ping capability probe needs only this stanza.
+  """
+
+  name = "ping"
+  namespace = "urn:xmpp:ping"
+  plugin_attrib = "ping"
+
+
+# register_stanza_plugin mutates slixmpp's shared stanza plugin maps; registering once per process (like
+# slixmpp's own plugin registrations) keeps repeated XmppClient construction side-effect free.
+register_stanza_plugin(Iq, _PingPayload)
+
+
+class _ConnectOutcome:
+  """Single-shot settlement channel between slixmpp's synchronous event handlers and ``connect``.
+
+  Exactly one of ``set_result``/``set_exception`` settles the future; after settlement (including the
+  cancellation ``asyncio.wait_for`` performs on timeout) every setter becomes a no-op, so late events
+  from a torn-down attempt can never crash inside slixmpp's event dispatch.
+  """
+
+  def __init__(self) -> None:
+    self.future: asyncio.Future[SessionInfo] = asyncio.Future()
+    self.last_transport_failure: str | None = None
+
+  def succeed(self, session: SessionInfo) -> None:
+    if self.future.done():
+      return
+    self.future.set_result(session)
+
+  def fail(self, error: XmppClientError) -> None:
+    if self.future.done():
+      return
+    self.future.set_exception(error)
+
+  def record_transport_failure(self, data: object) -> None:
+    # Retryable transport failures stay non-terminal: slixmpp's retry loop keeps working the bounded
+    # connect window, and the recorded detail explains a timeout if one arrives (see connect()).
+    if self.future.done():
+      return
+    self.last_transport_failure = str(data)
+
+
+class XmppClient:
+  """One XMPP account connection: typed connect/disconnect/ping over a privately owned slixmpp client.
+
+  The slixmpp client never leaves this class. ``connect`` waits a bounded time for session
+  establishment and returns a ``SessionInfo``; every failure mode maps to a typed error from
+  ``xmpp_api_bridge.xmpp.errors``. Concurrent use from multiple tasks is not supported: the owner
+  drives ``connect``/``disconnect``/``ping`` sequentially.
+  """
+
+  def __init__(self, xmpp_config: XmppConfig) -> None:
+    self._config = xmpp_config
+    self._client: ClientXMPP | None = None
+    self._state = _ClientState.DISCONNECTED
+
+  @property
+  def is_connected(self) -> bool:
+    """Whether a session is currently established."""
+    return self._state is _ClientState.CONNECTED
+
+  async def connect(self, timeout_seconds: float = _CONNECT_TIMEOUT_SECONDS) -> SessionInfo:
+    """Connect, authenticate, and bind, waiting at most ``timeout_seconds`` for the session.
+
+    With ``host``/``port`` configured, the explicit endpoint is used and discovery is bypassed;
+    otherwise address selection delegates to slixmpp's SRV resolution (package docstring). With
+    transport TLS configured, a session that completed without encryption is torn down and reported as
+    ``XmppTlsError`` instead of being accepted. ``connect`` returns at session establishment; stream
+    liveness afterwards is the caller's concern (no keepalive or reconnect policy exists yet).
+    """
+    if timeout_seconds <= 0:
+      raise ValueError("timeout_seconds must be positive")
+    if self._state is not _ClientState.DISCONNECTED:
+      raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
+    client = self._build_client()
+    self._client = client
+    self._state = _ClientState.CONNECTING
+    outcome = self._register_handlers(client)
+    _LOGGER.debug("connecting %s (tls_mode=%s)", self._config.jid, self._config.tls_mode.value)
+    self._start_connect(client)
+    try:
+      session = await asyncio.wait_for(outcome.future, timeout_seconds)
+    except TimeoutError as exc:
+      await self._abandon(client)
+      detail = (
+        f"; last transport failure: {outcome.last_transport_failure}"
+        if outcome.last_transport_failure is not None
+        else ""
+      )
+      raise XmppTimeoutError(f"no XMPP session within {timeout_seconds:.1f}s{detail}") from exc
+    except XmppClientError:
+      await self._abandon(client)
+      raise
+    self._state = _ClientState.CONNECTED
+    _LOGGER.info("XMPP session established for %s (tls=%s)", session.bound_jid, session.tls_version)
+    return session
+
+  async def disconnect(self, timeout_seconds: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
+    """Close the session gracefully, or tear down a still-connecting attempt; idempotent afterwards."""
+    if timeout_seconds <= 0:
+      raise ValueError("timeout_seconds must be positive")
+    client = self._client
+    if client is None:
+      return
+    # A connect() in progress must not keep retrying behind the caller's back.
+    client.cancel_connection_attempt()
+    await self._close_client(client)
+    self._state = _ClientState.DISCONNECTED
+    self._client = None
+    _LOGGER.debug("XMPP client for %s disconnected", self._config.jid)
+
+  async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS) -> float:
+    """Send one XEP-0199 ping IQ to the server's domain and return the round-trip seconds."""
+    if timeout_seconds <= 0:
+      raise ValueError("timeout_seconds must be positive")
+    client = self._client
+    if client is None or self._state is not _ClientState.CONNECTED:
+      raise XmppClientError("ping() requires a connected client")
+    iq = client.make_iq_get(ito=client.boundjid.domain)
+    iq.enable("ping")
+    started = time.monotonic()
+    try:
+      # iq.send returns an unparameterized Future (slixmpp 1.18 typing); a result resolves to the
+      # response Iq (which needs no inspection), an error answer raises IqError, a missing answer
+      # IqTimeout.
+      await iq.send(timeout=timeout_seconds)  # pyright: ignore[reportUnknownMemberType]
+    except IqTimeout as exc:
+      raise XmppTimeoutError(f"no ping answer within {timeout_seconds:.1f}s") from exc
+    except IqError as exc:
+      # IqError.iq is untyped in slixmpp 1.18; the condition names the server's answer.
+      condition = str(exc.iq["error"]["condition"])  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+      raise XmppClientError(f"ping() was answered with an IQ error ({condition})") from exc
+    return time.monotonic() - started
+
+  def _build_client(self) -> ClientXMPP:
+    """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper)."""
+    config = self._config
+    jid = f"{config.jid}/{config.resource}" if config.resource is not None else config.jid
+    # A custom context changes only the trust roots: slixmpp's default context and this one both keep
+    # check_hostname and CERT_REQUIRED, and no code path may weaken that (issue #12 non-goals).
+    ssl_context = ssl.create_default_context(cafile=config.tls_ca_file) if config.tls_ca_file is not None else None
+    client = ClientXMPP(
+      jid,
+      config.password.get_secret_value(),
+      ssl_context=ssl_context,
+      sasl_mech=config.sasl_mechanism.value if config.sasl_mechanism is not None else None,
+    )
+    client.enable_starttls = config.tls_mode is TlsMode.STARTTLS
+    client.enable_direct_tls = config.tls_mode is TlsMode.DIRECT_TLS
+    client.enable_plaintext = config.tls_mode is TlsMode.DISABLED
+    return client
+
+  def _start_connect(self, client: ClientXMPP) -> None:
+    # The returned attempt future is owned by slixmpp (it tracks it internally); dropping it here is
+    # deliberate. The bare-Future return type is unknown to strict pyright (slixmpp 1.18).
+    if self._config.host is not None and self._config.port is not None:
+      client.connect(self._config.host, self._config.port)  # pyright: ignore[reportUnknownMemberType]
+    else:
+      client.connect()  # pyright: ignore[reportUnknownMemberType]
+
+  def _register_handlers(self, client: ClientXMPP) -> _ConnectOutcome:
+    """Register the connect-window event handlers and return their settlement channel.
+
+    Handlers only record outcomes: cleanup runs in ``connect``/``_abandon`` after the wait returns, so
+    no handler ever re-enters slixmpp's connection machinery from inside an event dispatch.
+    """
+    outcome = _ConnectOutcome()
+
+    def on_session_start(event: object) -> None:
+      # Transport-TLS enforcement (package docstring): slixmpp would happily authenticate on a stream
+      # whose server never offered STARTTLS, so the wrapper refuses the session itself.
+      if self._config.tls_mode is not TlsMode.DISABLED and not _stream_is_encrypted(client):
+        outcome.fail(XmppTlsError("server completed stream negotiation without transport TLS"))
+        return
+      outcome.succeed(
+        SessionInfo(
+          bound_jid=str(client.boundjid),
+          resource=client.boundjid.resource,
+          tls_version=_tls_version(client),
+        )
+      )
+
+    def on_auth_failed(event: object) -> None:
+      outcome.fail(XmppAuthenticationError("server rejected authentication (credentials or pinned SASL mechanism)"))
+
+    def on_failed_all_auth(event: object) -> None:
+      # Fires when slixmpp cannot attempt any mechanism at all: credentials unusable, the pinned
+      # mechanism missing, or every mechanism refusing the stream's security state (an unencrypted
+      # stream cancels PLAIN/SCRAM inside slixmpp). slixmpp disconnects on its own afterwards.
+      outcome.fail(XmppAuthenticationError("no usable SASL mechanism or the server rejected authentication"))
+
+    def on_connection_failed(data: object) -> None:
+      if isinstance(data, ssl.SSLError):
+        # Certificate and handshake failures are deterministic; slixmpp's retry loop would keep
+        # re-failing them forever, so they terminate the attempt immediately.
+        outcome.fail(XmppTlsError(f"TLS connection failed: {data}"))
+      else:
+        outcome.record_transport_failure(data)
+
+    def on_disconnected(reason: object) -> None:
+      # Fires for every stream end, including our own cleanup and later operational drops; only a
+      # pre-session loss during the connect window is a connect failure. A failed TLS upgrade
+      # surfaces here first: the event loop aborts the transport (connection_lost carries the
+      # SSLError into this event) before XMLStream.start_tls's own handler runs, so classify the
+      # reason instead of relying on the later ssl_invalid_chain event.
+      if outcome.future.done():
+        return
+      if isinstance(reason, ssl.SSLError):
+        outcome.fail(XmppTlsError(f"TLS connection failed: {reason}"))
+        return
+      outcome.fail(XmppConnectionError("stream closed before a session was established"))
+
+    client.add_event_handler("session_start", on_session_start)
+    client.add_event_handler("failed_auth", on_auth_failed)
+    client.add_event_handler("failed_all_auth", on_failed_all_auth)
+    client.add_event_handler("connection_failed", on_connection_failed)
+    client.add_event_handler("disconnected", on_disconnected)
+    return outcome
+
+  async def _abandon(self, client: ClientXMPP) -> None:
+    """Tear down a failed connect attempt and return the wrapper to the disconnected state."""
+    # The first cancel stops the in-flight attempt (and its rescheduled retry sleeps); the second is a
+    # safety net for an attempt rescheduled between the failure event and this cleanup.
+    client.cancel_connection_attempt()
+    await self._close_client(client)
+    client.cancel_connection_attempt()
+    self._state = _ClientState.DISCONNECTED
+    self._client = None
+    _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
+
+  async def _close_client(self, client: ClientXMPP) -> None:
+    # Mirrors the proven disconnect sequence of tests/integration/xmpp_server.py: slixmpp 1.18 only
+    # cancels a pending connection attempt when a transport exists, and only cancels its outbound
+    # filter loop in XMLStream.__del__, so both are handled explicitly here.
+    if client.transport is None:
+      client.cancel_connection_attempt()
+    # slixmpp 1.18 leaves `disconnected` as a bare (unparameterized) Future; strict pyright cannot
+    # infer its result type. Capture it before disconnect(): the no-transport branch resolves it and
+    # replaces the attribute immediately.
+    disconnected = client.disconnected  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    client.disconnect()  # pyright: ignore[reportUnknownMemberType]
+    try:
+      await asyncio.wait_for(
+        disconnected,  # pyright: ignore[reportUnknownArgumentType]
+        timeout=_CLOSE_WAIT_SECONDS,
+      )
+    except TimeoutError:
+      # The close fallback: a stalled server must not block teardown; abort() runs inside slixmpp.
+      pass
+    # slixmpp only cancels its outbound filter loop in XMLStream.__del__, which leaves a pending task
+    # when the loop closes; cancel it explicitly so a cycle leaks no task.
+    out_filters = cast("asyncio.Future[object] | None", client._run_out_filters)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+    if out_filters is not None and not out_filters.done():
+      out_filters.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await out_filters
+
+
+def _stream_is_encrypted(client: ClientXMPP) -> bool:
+  # Same signal slixmpp's own SASL security callback uses (feature_mechanisms): a completed STARTTLS
+  # upgrade is recorded in the negotiated feature set, and Direct TLS exposes an SSL socket object from
+  # the first transport byte. asyncio's TLS transport exposes an SSLObject (not an SSLSocket), so both
+  # types must be accepted.
+  return "starttls" in client.features or isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject))
+
+
+def _tls_version(client: ClientXMPP) -> str | None:
+  socket_obj = client.socket
+  if socket_obj is None:
+    return None
+  return socket_obj.version()

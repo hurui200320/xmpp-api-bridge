@@ -36,7 +36,11 @@ Configuration surface
 - top level: ``bridge_id`` (required, must match ``[A-Za-z0-9_-]+``) and ``initial_presence_mode`` (required,
   ``BRIDGE`` or ``CLIENT`` per 30-NATS-RPC.md);
 - ``[xmpp]``: ``jid`` (required), ``password`` (required), ``tls_mode`` (``STARTTLS`` default, ``DIRECT_TLS``,
-  or ``DISABLED``);
+  or ``DISABLED``), ``resource`` (optional resourcepart for resource binding; conflicts with a resource embedded in
+  ``jid``), ``tls_ca_file`` (optional absolute path of a PEM CA bundle that replaces the system trust store; rejected
+  together with ``tls_mode = "DISABLED"``), ``host`` and ``port`` (optional explicit connect endpoint, both or
+  neither; when unset, address selection delegates to slixmpp's SRV discovery per the ``xmpp`` package docstring),
+  and ``sasl_mechanism`` (optional pinned SASL mechanism, ``SaslMechanism``);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -65,7 +69,7 @@ errors never contain input values. Server URLs may carry credentials as ``user:p
 stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
 any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
-Public API: ``TlsMode``, ``InitialPresenceMode``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
 ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
 ``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token charset
 of 20-NATS-Producer.md, shared with ``nats_io.validation``).
@@ -95,6 +99,8 @@ BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # Light RFC 7622 syntax check only; PRECIS normalization stays with the XMPP layer at connect time.
 _JID_PATTERN = re.compile(r"[^@/\s]+@[^@/\s]+(?:/[^@/\s]+)?")
+# Resourcepart charset shared by _JID_PATTERN's optional resource and XmppConfig.resource.
+_RESOURCE_PART_PATTERN = re.compile(r"[^@/\s]+")
 _REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WHITESPACE_PATTERN = re.compile(r"\s")
 # Scheme-shaped guard for _redact_url's degraded display; the full URL rules live in NatsConfig.
@@ -134,6 +140,15 @@ class TlsMode(StrEnum):
   DISABLED = "DISABLED"
 
 
+class SaslMechanism(StrEnum):
+  """SASL mechanisms the bridge can pin. The allowlist keeps operator intent predictable: SCRAM
+  mechanisms avoid sending reusable credentials (RFC 7590), PLAIN is the universal TLS-only fallback."""
+
+  SCRAM_SHA_256 = "SCRAM-SHA-256"
+  SCRAM_SHA_1 = "SCRAM-SHA-1"
+  PLAIN = "PLAIN"
+
+
 class InitialPresenceMode(StrEnum):
   """Who sends the first available presence after each fresh, non-resumed XMPP stream (30-NATS-RPC.md)."""
 
@@ -148,11 +163,21 @@ class _FrozenModel(BaseModel):
 
 
 class XmppConfig(_FrozenModel):
-  """XMPP account authentication and transport security."""
+  """XMPP account authentication, transport security, and connect addressing.
+
+  ``resource`` and the JID-embedded resourcepart are mutually exclusive spellings of the same protocol value,
+  so a configuration may carry either but not both. ``host``/``port`` override address selection as a pair; the
+  unset pair delegates to slixmpp's SRV discovery (see the ``xmpp`` package docstring).
+  """
 
   jid: str
   password: SecretStr = Field(min_length=1)
   tls_mode: TlsMode = TlsMode.STARTTLS
+  resource: str | None = Field(default=None, min_length=1)
+  tls_ca_file: str | None = Field(default=None, min_length=1)
+  host: str | None = Field(default=None, min_length=1)
+  port: int | None = Field(default=None, ge=1, le=65535)
+  sasl_mechanism: SaslMechanism | None = None
 
   @field_validator("jid")
   @classmethod
@@ -165,6 +190,51 @@ class XmppConfig(_FrozenModel):
     if any(len(part.encode()) > _JID_PART_LIMIT for part in (localpart, domainpart, resourcepart)):
       raise ValueError(f"each JID part must be at most {_JID_PART_LIMIT} bytes")
     return value
+
+  @field_validator("resource")
+  @classmethod
+  def _validate_resource(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    # Same conservative charset as the resourcepart of _JID_PATTERN; the JID grammar is the single home of
+    # the bridge's JID syntax decisions, and this field reuses its resourcepart rules.
+    if _RESOURCE_PART_PATTERN.fullmatch(value) is None:
+      raise ValueError("resource must not contain whitespace, '@', or '/'")
+    if len(value.encode()) > _JID_PART_LIMIT:
+      raise ValueError(f"resource must be at most {_JID_PART_LIMIT} bytes")
+    return value
+
+  @field_validator("tls_ca_file")
+  @classmethod
+  def _validate_tls_ca_file(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    if "\0" in value:
+      raise ValueError("tls_ca_file must not contain NUL bytes")
+    if not Path(value).is_absolute():
+      raise ValueError("tls_ca_file must be an absolute path")
+    return value
+
+  @field_validator("host")
+  @classmethod
+  def _validate_host(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    if _WHITESPACE_PATTERN.search(value):
+      raise ValueError("host must not contain whitespace")
+    return value
+
+  @model_validator(mode="after")
+  def _validate_combinations(self) -> XmppConfig:
+    _, _, remainder = self.jid.partition("@")
+    _, _, jid_resource = remainder.partition("/")
+    if jid_resource and self.resource is not None:
+      raise ValueError("jid already carries a resourcepart; set either jid's resource or resource, not both")
+    if (self.host is None) != (self.port is None):
+      raise ValueError("host and port must be set together as an explicit connect endpoint, or both unset")
+    if self.tls_ca_file is not None and self.tls_mode is TlsMode.DISABLED:
+      raise ValueError("tls_ca_file has no effect with tls_mode DISABLED; remove it or re-enable transport TLS")
+    return self
 
 
 class NatsConfig(_FrozenModel):
