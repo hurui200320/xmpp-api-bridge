@@ -222,6 +222,8 @@ class XmppConfig(_FrozenModel):
   def _validate_host(cls, value: str | None) -> str | None:
     if value is None:
       return None
+    if "\0" in value:
+      raise ValueError("host must not contain NUL bytes")
     if _WHITESPACE_PATTERN.search(value):
       raise ValueError("host must not contain whitespace")
     return value

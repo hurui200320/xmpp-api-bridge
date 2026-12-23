@@ -154,7 +154,7 @@ class ConnectLifecycleTest(XmppClientTestCase):
     client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, sasl_mechanism=SaslMechanism.PLAIN))
     session = await client.connect()
     self.assertTrue(client.is_connected)
-    self.assertIsInstance(session, SessionInfo)
+    self.assertIsNotNone(session.tls_version)
 
   async def test_disabled_tls_authenticates_over_plaintext_plain(self) -> None:
     # DISABLED is the documented opt-out (docs/00-Intro.md): the wrapper permits unencrypted PLAIN

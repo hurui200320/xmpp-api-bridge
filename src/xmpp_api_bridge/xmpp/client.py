@@ -158,10 +158,10 @@ class XmppClient:
     instead of success (class docstring). ``connect`` returns at session establishment; stream
     liveness afterwards is the caller's concern (no keepalive or reconnect policy exists yet).
     """
-    if timeout_seconds <= 0:
-      raise ValueError("timeout_seconds must be positive")
     if self._state is not _ClientState.DISCONNECTED:
       raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
+    if timeout_seconds <= 0:
+      raise ValueError("timeout_seconds must be positive")
     try:
       client = self._build_client()
     except OSError as exc:
