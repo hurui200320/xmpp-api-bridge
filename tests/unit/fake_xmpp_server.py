@@ -25,6 +25,7 @@ import shutil
 import ssl
 import tempfile
 from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -276,23 +277,28 @@ class FakeXmppServer:
     return context
 
   async def _serve_iqs(self, peer: _ScriptedPeer) -> None:
-    """Answer bind and ping IQs until the connection closes."""
+    """Answer bind and ping IQs until the connection closes.
+
+    Ids and the decoded credentials are client-controlled input, so attribute and text values are
+    escaped before they are echoed back into the scripted XML.
+    """
     while True:
       block = await peer.take_iq()
       iq_id = _extract_attribute(block, b"id")
       if b"<bind" in block:
         match = re.search(rb"<resource>(.*?)</resource>", block)
         resource = match.group(1).decode() if match else self.assigned_resource
+        bound_jid = escape(f"{self._bound_localpart}@{self.domain}/{resource}")
         await peer.send(
-          f'<iq id="{iq_id}" type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
-          f"<jid>{self._bound_localpart}@{self.domain}/{resource}</jid></bind></iq>"
+          f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
+          f"<jid>{bound_jid}</jid></bind></iq>"
         )
       elif self.drop_pings:
         pass
       elif self.ping_error:
         await peer.send(
-          f'<iq id="{iq_id}" type="error"><error type="cancel">'
+          f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
           f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
         )
       else:
-        await peer.send(f'<iq id="{iq_id}" type="result"/>')
+        await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')

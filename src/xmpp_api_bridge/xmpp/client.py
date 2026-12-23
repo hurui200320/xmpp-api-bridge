@@ -253,10 +253,14 @@ class XmppClient:
     finally:
       # A cancellation (or any unexpected close failure) must still restore the lifecycle state, so
       # the wrapper is never left wedged while slixmpp's abort fallback finishes the stream teardown.
-      self._state = _ClientState.DISCONNECTED
-      self._client = None
-      self._outcome = None
+      # _disconnecting belongs to this call; the owned triple is reset only while this disconnect
+      # still owns the wrapper (the same ownership rule as connect() and _abandon), so a stale
+      # teardown never clobbers a newer attempt's registration.
       self._disconnecting = False
+      if self._client is client:
+        self._state = _ClientState.DISCONNECTED
+        self._client = None
+        self._outcome = None
       _LOGGER.debug("XMPP client for %s disconnected", self._config.jid)
 
   async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS) -> float:
@@ -397,10 +401,13 @@ class XmppClient:
     finally:
       # A cancellation arriving during the close await interrupts the slixmpp-side teardown (its own
       # abort fallback still completes independently); the lifecycle state must be restored
-      # synchronously so the wrapper is never left wedged in connecting (class docstring).
-      self._state = _ClientState.DISCONNECTED
-      self._client = None
-      self._outcome = None
+      # synchronously so the wrapper is never left wedged in connecting (class docstring). The
+      # ownership check mirrors connect(): a concurrent disconnect() may already have completed the
+      # reset, and a stale teardown must never clobber a newer attempt's registration.
+      if self._client is client:
+        self._state = _ClientState.DISCONNECTED
+        self._client = None
+        self._outcome = None
       _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
 
   async def _close_client(self, client: ClientXMPP, close_wait_seconds: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
@@ -415,8 +422,13 @@ class XmppClient:
     disconnected = client.disconnected  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
     client.disconnect()  # pyright: ignore[reportUnknownMemberType]
     try:
+      # The shield isolates this window's timeout from the shared future: an aborting disconnect()
+      # and the aborted connect's own _abandon() may wait on the same `disconnected` future, and a
+      # plain wait_for's timeout cancellation would cancel the future out from under the sibling,
+      # surfacing as a spurious CancelledError in the sibling's caller instead of the documented
+      # typed outcome. A genuine cancellation of this task still propagates through the shield.
       await asyncio.wait_for(
-        disconnected,  # pyright: ignore[reportUnknownArgumentType]
+        asyncio.shield(disconnected),  # pyright: ignore[reportUnknownArgumentType]
         timeout=close_wait_seconds,
       )
     except TimeoutError:

@@ -184,6 +184,8 @@ class XmppConfig(_FrozenModel):
   @field_validator("jid")
   @classmethod
   def _validate_jid(cls, value: str) -> str:
+    if "\0" in value:
+      raise ValueError("jid must not contain NUL bytes")
     match = _JID_PATTERN.fullmatch(value)
     if match is None:
       raise ValueError("jid must be localpart@domainpart or localpart@domainpart/resourcepart without whitespace")

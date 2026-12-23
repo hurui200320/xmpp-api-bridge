@@ -227,6 +227,9 @@ class MalformedValuesTest(ConfigTestCase):
     oversized = "a" * 1024
     self.assert_rejected('jid = "bot@example.com"', f'jid = "{oversized}@example.com"', "1023 bytes")
 
+  def test_jid_rejects_nul_bytes(self) -> None:
+    self.assert_rejected('jid = "bot@example.com"', 'jid = "a\\u0000b@example.com"', "must not contain NUL bytes")
+
   def test_expected_stream_charset(self) -> None:
     self.assert_rejected(
       'expected_stream = "XMPP_EVENTS"',

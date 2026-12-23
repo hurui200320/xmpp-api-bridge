@@ -288,10 +288,12 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
   teardown paths are covered by the suites above.
   """
 
-  def _wedged_client(self) -> ClientXMPP:
+  def _wedged_client(self, disconnected: asyncio.Future[None] | None = None) -> ClientXMPP:
     inner = create_autospec(ClientXMPP, instance=True)
     inner.transport = None
-    inner.disconnected = asyncio.Future()  # never resolves: the scripted pathological server
+    # A future that never resolves stands in for the pathological server; a test may hand in its
+    # own instance to observe it.
+    inner.disconnected = disconnected if disconnected is not None else asyncio.Future()
     inner._run_out_filters = None
     return inner
 
@@ -354,6 +356,82 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(outcome.future.done())
     self.assertIsInstance(outcome.future.exception(), XmppConnectionError)
     self.assertIsNone(client._outcome)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+
+  async def test_concurrent_close_waits_do_not_cancel_the_shared_disconnected_future(self) -> None:
+    # Regression (shared-future poisoning): an aborting disconnect() and the aborted connect's own
+    # teardown may wait on the same `disconnected` future concurrently. One waiter's close-window
+    # timeout must never cancel the future out from under the sibling — with a plain wait_for, the
+    # first timeout cancelled the shared future and the sibling died with a spurious
+    # CancelledError nobody requested.
+    client = self.client()
+    shared: asyncio.Future[None] = asyncio.Future()  # never resolves
+    inner = self._wedged_client(shared)
+    short = asyncio.create_task(client._close_client(inner, 0.2))  # pyright: ignore[reportPrivateUsage]
+    long = asyncio.create_task(client._close_client(inner, 5.5))  # pyright: ignore[reportPrivateUsage]
+    await short
+    # The short window elapsed while the sibling's window was still running: the shared future
+    # must be untouched (a cancelled future would immediately fail the sibling's wait).
+    self.assertFalse(shared.done())
+    long.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await long
+    await assert_quiescent(self)
+
+  async def test_disconnect_survives_a_concurrent_connect_teardown_close_timeout(self) -> None:
+    # Direction A of the poisoning: the aborted connect's teardown uses the fixed 5s close window
+    # while the aborting disconnect waits a longer caller-supplied window. The teardown's timeout
+    # must not cancel the disconnect's wait: disconnect() returns normally after its own window
+    # (nobody cancelled it), and the pending connect keeps its documented XmppConnectionError.
+    client = self.client()
+    inner = self._wedged_client()
+    client._client = inner  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTING  # pyright: ignore[reportPrivateUsage]
+    outcome = _ConnectOutcome()
+    client._outcome = outcome  # pyright: ignore[reportPrivateUsage]
+
+    async def connect_except_path() -> None:
+      # Mirrors connect()'s cleanup after the abort settlement: `await self._abandon(client)`,
+      # then re-raise the typed error exactly as connect() does.
+      try:
+        await outcome.future
+      except BaseException:
+        await client._abandon(inner)  # pyright: ignore[reportPrivateUsage]
+        raise
+
+    aborted = asyncio.create_task(connect_except_path())
+    await asyncio.sleep(0)  # park the aborted connect on its settlement future
+    await client.disconnect(timeout_seconds=5.5)
+    self.assertFalse(client.is_connected)
+    with self.assertRaises(XmppConnectionError):
+      await aborted
+    await assert_quiescent(self)
+
+  async def test_aborted_connect_reports_the_typed_error_when_the_disconnect_close_window_expires_first(self) -> None:
+    # Direction B of the poisoning: the aborting disconnect's close window (0.2s) expires before
+    # the aborted connect's fixed teardown window (5s). The pending connect must still surface the
+    # documented XmppConnectionError instead of the CancelledError the poisoned shared future
+    # produced (class docstring: the abort settles the pending connect's outcome deterministically).
+    client = self.client()
+    inner = self._wedged_client()
+    client._client = inner  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTING  # pyright: ignore[reportPrivateUsage]
+    outcome = _ConnectOutcome()
+    client._outcome = outcome  # pyright: ignore[reportPrivateUsage]
+
+    async def connect_except_path() -> None:
+      # connect()'s cleanup after the abort settlement: `_abandon`, then re-raise the typed error.
+      try:
+        await outcome.future
+      except BaseException:
+        await client._abandon(inner)  # pyright: ignore[reportPrivateUsage]
+        raise
+
+    aborted = asyncio.create_task(connect_except_path())
+    await client.disconnect(timeout_seconds=0.2)
+    with self.assertRaises(XmppConnectionError):
+      await aborted
+    self.assertFalse(client.is_connected)
     await assert_quiescent(self)
 
 
