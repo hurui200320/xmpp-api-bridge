@@ -186,11 +186,12 @@ class XmppClient:
     _LOGGER.debug("connecting %s (tls_mode=%s)", self._config.jid, self._config.tls_mode.value)
     try:
       self._start_connect(client)
-    except BaseException:
+    except BaseException:  # pragma: no cover
       # A synchronous start failure must tear the attempt down exactly like a failure during the
       # bounded wait (module docstring: nothing survives a connect/disconnect cycle); without it
       # the wrapper would stay wedged in connecting. Unreachable with slixmpp 1.18, whose
       # connect() only schedules the attempt task; kept for teardown symmetry with that guarantee.
+      # The pragma marks the unreachability the comment above establishes.
       await self._abandon(client)
       raise
     try:

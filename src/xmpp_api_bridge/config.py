@@ -198,6 +198,8 @@ class XmppConfig(_FrozenModel):
   def _validate_resource(cls, value: str | None) -> str | None:
     if value is None:
       return None
+    if "\0" in value:
+      raise ValueError("resource must not contain NUL bytes")
     # Same conservative charset as the resourcepart of _JID_PATTERN; the JID grammar is the single home of
     # the bridge's JID syntax decisions, and this field reuses its resourcepart rules.
     if _RESOURCE_PART_PATTERN.fullmatch(value) is None:

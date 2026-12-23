@@ -692,6 +692,9 @@ class XmppConnectSettingsTest(ConfigTestCase):
   def test_resource_rejects_over_1023_bytes(self) -> None:
     self.assert_xmpp_rejected(f'resource = "{"a" * 1024}"', "1023 bytes")
 
+  def test_resource_rejects_nul_bytes(self) -> None:
+    self.assert_xmpp_rejected('resource = "a\\u0000b"', "must not contain NUL bytes")
+
   def test_tls_ca_file_requires_absolute_path(self) -> None:
     self.assert_xmpp_rejected('tls_ca_file = "ca.pem"', "must be an absolute path")
 
