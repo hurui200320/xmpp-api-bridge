@@ -74,7 +74,10 @@ those callers MUST account for the effective deployment contract.
   transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy. Whenever
   transport TLS is configured, the XMPP client wrapper verifies that the negotiated session is actually encrypted
   before accepting it: a server that completes stream negotiation without STARTTLS or Direct TLS produces a
-  transport-TLS failure instead of an authenticated plaintext session. When transport TLS is disabled, the bridge
+  transport-TLS failure instead of an authenticated plaintext session. The wrapper also refuses any session that
+  completed without authentication in every mode: SASL negotiation is mandatory before resource binding, so a
+  server that offers binding without any SASL mechanism produces an authentication failure instead of an
+  unauthenticated session. When transport TLS is disabled, the bridge
   permits the PLAIN SASL mechanism on the plaintext stream (the XMPP library refuses every mechanism there by
   default): the account password then crosses the network unprotected by any challenge mechanism, which is part of
   why the opt-out is strongly discouraged. The SCRAM mechanisms remain TLS-only in every mode.

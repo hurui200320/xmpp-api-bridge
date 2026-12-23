@@ -6,9 +6,10 @@ PLAIN (optionally with SCRAM-SHA-1 advertised for client-side policy probes), re
 XEP-0199 ping answers. The certificates are self-signed, generated per server with cryptography; a
 client configured with ``cert_path`` as its CA bundle verifies the server, while the system trust
 store rejects it. A server with ``advertise_mechanisms=False`` offers bind without any SASL round,
-which is the only way a session can complete without authentication — that is how the wrapper's
-transport-TLS enforcement is exercised, because slixmpp's SASL layer refuses unencrypted mechanisms
-on its own unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
+so a session can complete without authentication — the scripted shape that exercises the wrapper's
+session guards (transport-TLS enforcement for the TLS modes, authentication enforcement in every
+mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own unless the wrapper
+relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
 
 Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``domain``, ``cert_path``).
 """
@@ -16,6 +17,7 @@ Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``doma
 import asyncio
 import base64
 import binascii
+import contextlib
 import datetime
 import ipaddress
 import re
@@ -111,6 +113,11 @@ class _ScriptedPeer:
           block = self._buffer[start : end + 5]
           self._buffer = self._buffer[:start] + self._buffer[end + 5 :]
           return block
+      if b"</stream:stream>" in self._buffer:
+        # The client sent its stream footer (a graceful disconnect): close immediately so the
+        # client's close wait resolves through the footer acknowledgement instead of slixmpp's
+        # two-second abort fallback.
+        raise ConnectionError("fake XMPP client closed the stream with a footer")
       chunk = await asyncio.wait_for(self.reader.read(4096), timeout=_READ_TIMEOUT_SECONDS)
       if not chunk:
         raise ConnectionError("fake XMPP client closed while waiting for an IQ")
@@ -233,6 +240,12 @@ class FakeXmppServer:
     except ConnectionError, TimeoutError, asyncio.IncompleteReadError, OSError:
       # The wrapper's guard or a test timeout closed the socket mid-script; expected in several scenarios.
       pass
+    finally:
+      # A session task that ends without closing its writer leaks an open transport (the unit
+      # suite would surface it as ResourceWarning); close it on every exit path.
+      peer.writer.close()
+      with contextlib.suppress(ConnectionError, OSError):
+        await peer.writer.wait_closed()
 
   async def _run_sasl(self, peer: _ScriptedPeer) -> None:
     """Decode the PLAIN blob; with reject_auth, answer failure and close so the client sees both."""

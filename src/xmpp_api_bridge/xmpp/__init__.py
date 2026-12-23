@@ -22,6 +22,9 @@ sources (only the delegation itself is probed):
   steps aside), so the wrapper guards session establishment: with transport TLS configured, an
   unencrypted session is torn down and reported as ``XmppTlsError`` (docs/00-Intro.md, mandatory
   transport TLS).
+- slixmpp skips SASL and binds directly when a server advertises no mechanisms at all, so the wrapper
+  refuses any session that completed without authentication as ``XmppAuthenticationError`` in every
+  mode; SASL negotiation is mandatory before resource binding (RFC 6120).
 - slixmpp's SASL security policy refuses every mechanism on a plaintext stream by default, so with
   ``tls_mode = DISABLED`` the wrapper permits unencrypted PLAIN — the only mechanism allowed off TLS
   (SaslMechanism) — to keep the documented opt-out operational (docs/00-Intro.md); SCRAM stays

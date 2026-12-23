@@ -128,9 +128,10 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(session.resource, "it-1")
 
   async def test_pinned_mechanism_not_advertised_is_rejected(self) -> None:
-    # The test server does not advertise SCRAM-SHA-256: pinning it must fail authentication instead
-    # of silently falling back to another mechanism. The mechanism choice fails before any
-    # credential is checked, so no account registration is needed.
+    # Pinning a mechanism for an unregistered account must fail authentication instead of silently
+    # falling back to another mechanism. The negative outcome is robust either way: the failure is
+    # an authentication failure whether Prosody omits the pinned mechanism from its advertised set
+    # or rejects the credential check for the nonexistent account, so no registration is needed.
     client = self.client(
       self.config(
         "probe",

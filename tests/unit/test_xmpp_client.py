@@ -1,11 +1,11 @@
 """Unit tests for the thin XMPP client wrapper (src/xmpp_api_bridge/xmpp/).
 
 Drives the real slixmpp client stack against the in-process fake server (fake_xmpp_server.py): no
-docker and no mocks, so connect behavior, the transport-TLS guard, error mapping, and teardown are
-exercised for real on real sockets. The JID tests probe slixmpp's normalization semantics that the
-bridge relies on (see the xmpp package docstring); they document library behavior instead of
-re-implementing it. Every test tears its client and server down and then requires event-loop
-quiescence, which is the task-leak criterion of issue #12.
+docker and no mocks, so connect behavior, the transport-TLS and authentication guards, error
+mapping, and teardown are exercised for real on real sockets. The JID tests probe slixmpp's
+normalization semantics that the bridge relies on (see the xmpp package docstring); they document
+library behavior instead of re-implementing it. Every test tears its client and server down and then
+requires event-loop quiescence, which is the task-leak criterion of issue #12.
 """
 
 import asyncio
@@ -179,16 +179,15 @@ class ConnectLifecycleTest(XmppClientTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(session.resource, "srv-assigned")
 
-  async def test_disabled_tls_accepts_a_bind_only_plaintext_stream(self) -> None:
-    # The bind-only round is the only way a session completes without SASL; with TLS disabled the
-    # wrapper accepts it, and the plain socket must report tls_version None instead of failing
-    # (SessionInfo: tls_version is None exactly when transport TLS is disabled by configuration).
+  async def test_disabled_tls_rejects_an_unauthenticated_bind_only_stream(self) -> None:
+    # A bind-only round completes a session without any SASL round. Authentication is mandatory
+    # before binding (RFC 6120), so the wrapper refuses the session in every tls_mode — with TLS
+    # disabled the refusal is an authentication failure, not a transport-TLS one.
     server = await self.start_server(tls="none", advertise_mechanisms=False)
     client = self.client(self.config(server, tls_mode=TlsMode.DISABLED))
-    session = await client.connect()
-    self.assertTrue(client.is_connected)
-    self.assertEqual(session.resource, "srv-assigned")
-    self.assertIsNone(session.tls_version)
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
 
   async def test_ping_requires_connection(self) -> None:
     server = await self.start_server()
@@ -317,6 +316,22 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
     await assert_quiescent(self)
 
+  async def test_cancellation_during_disconnect_restores_the_lifecycle_state(self) -> None:
+    # disconnect() must hold the same teardown-resilience guarantee as _abandon: a cancellation
+    # arriving while the close waits propagates after the lifecycle state is restored (class
+    # docstring), leaving the wrapper disconnected instead of wedged in connected.
+    client = self.client()
+    client._client = self._wedged_client()  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTED  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(client.disconnect(timeout_seconds=5.0))
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await task
+    self.assertIs(client._state, _ClientState.DISCONNECTED)  # pyright: ignore[reportPrivateUsage]
+    self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+
 
 class ConnectFailureTest(XmppClientTestCase):
   async def test_untrusted_certificate_is_rejected(self) -> None:
@@ -387,6 +402,16 @@ class ConnectFailureTest(XmppClientTestCase):
     client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
     with self.assertRaises(XmppTlsError):
       await client.connect(timeout_seconds=10.0)
+
+  async def test_encrypted_session_without_authentication_is_rejected(self) -> None:
+    # The authentication refusal is independent of the transport-TLS guard: an encrypted stream
+    # whose server skips SASL entirely completes no authentication, and the wrapper must reject the
+    # session as an authentication failure rather than accept a bound-but-unauthenticated session.
+    server = await self.start_server(tls="direct", advertise_mechanisms=False)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
 
   async def test_stream_closed_before_session(self) -> None:
     server = await self.start_server(tls="none", close_after_header=True)
