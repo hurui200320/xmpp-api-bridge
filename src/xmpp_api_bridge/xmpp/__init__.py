@@ -19,6 +19,10 @@ Verified slixmpp 1.18 behavior this wrapper relies on (probes live in tests/unit
   steps aside), so the wrapper guards session establishment: with transport TLS configured, an
   unencrypted session is torn down and reported as ``XmppTlsError`` (docs/00-Intro.md, mandatory
   transport TLS).
+- slixmpp's SASL security policy refuses every mechanism on a plaintext stream by default, so with
+  ``tls_mode = DISABLED`` the wrapper permits unencrypted PLAIN — the only mechanism allowed off TLS
+  (SaslMechanism) — to keep the documented opt-out operational (docs/00-Intro.md); SCRAM stays
+  TLS-only in every mode.
 
 Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
 ``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``client``, ``values``,

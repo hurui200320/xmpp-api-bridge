@@ -5,9 +5,8 @@ docs/00-Intro.md (mandatory transport TLS); this module implements it. One ``Xmp
 account through successive fresh slixmpp clients: every ``connect`` builds a new ``ClientXMPP``, and a
 finished, failed, or cancelled attempt tears it down completely before the state returns to
 disconnected, so no retry loop, transport, or filter task survives a connect/disconnect cycle.
-Runtime-status reporting and
-the process-level reconnect policy arrive with their own slices; this module neither reports nor retries
-on its own.
+Runtime-status reporting and the process-level reconnect policy arrive with their own slices; this
+module neither reports nor retries on its own.
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 slixmpp invokes its event handlers on that same loop, synchronously for plain-function handlers, which
@@ -49,8 +48,6 @@ _LOGGER = logging.getLogger(__name__)
 _CONNECT_TIMEOUT_SECONDS = 30.0
 _DISCONNECT_TIMEOUT_SECONDS = 5.0
 _PING_TIMEOUT_SECONDS = 10.0
-# Upper bound for awaiting slixmpp's `disconnected` future inside the close fallback.
-_CLOSE_WAIT_SECONDS = 5.0
 
 
 class _ClientState(StrEnum):
@@ -116,7 +113,9 @@ class XmppClient:
   ``xmpp_api_bridge.xmpp.errors``. ``connect`` and ``ping`` are driven sequentially by the owner;
   ``disconnect`` may additionally be called from another task to abort a ``connect`` in progress,
   in which case the pending ``connect`` fails with ``XmppConnectionError``. A cancelled ``connect``
-  tears the attempt down completely before the cancellation propagates.
+  tears the attempt down completely before the cancellation propagates; a cancellation arriving
+  while that teardown runs propagates immediately after the lifecycle state is restored, and the
+  slixmpp-side close still completes through slixmpp's own abort fallback.
   """
 
   def __init__(self, xmpp_config: XmppConfig) -> None:
@@ -146,7 +145,17 @@ class XmppClient:
       raise ValueError("timeout_seconds must be positive")
     if self._state is not _ClientState.DISCONNECTED:
       raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
-    client = self._build_client()
+    try:
+      client = self._build_client()
+    except OSError as exc:
+      # A missing, unreadable, or unparsable tls_ca_file fails inside ssl.create_default_context
+      # (FileNotFoundError, ssl.SSLError) before any network I/O; the class docstring requires
+      # typed errors, so the trust-configuration failure maps onto the TLS failure type.
+      raise XmppTlsError(f"TLS trust configuration is unusable: {exc}") from exc
+    except ValueError as exc:
+      # slixmpp's JID parser (InvalidJID, a ValueError subclass) rejects characters the config's
+      # conservative charset still admits; PRECIS validation happens here, at connect time.
+      raise XmppClientError(f"the configured JID is not usable: {exc}") from exc
     self._client = client
     self._state = _ClientState.CONNECTING
     outcome = self._register_handlers(client)
@@ -177,7 +186,9 @@ class XmppClient:
     """Close the session gracefully, or tear down a still-connecting attempt; idempotent afterwards.
 
     May be called from another task while ``connect`` is in progress (class docstring): the pending
-    ``connect`` then fails with ``XmppConnectionError``.
+    ``connect`` then fails with ``XmppConnectionError``. ``timeout_seconds`` bounds the wait for the
+    server's stream-footer acknowledgement; if it elapses, teardown continues through slixmpp's own
+    abort fallback instead of blocking the caller.
     """
     if timeout_seconds <= 0:
       raise ValueError("timeout_seconds must be positive")
@@ -186,7 +197,7 @@ class XmppClient:
       return
     # A connect() in progress must not keep retrying behind the caller's back.
     client.cancel_connection_attempt()
-    await self._close_client(client)
+    await self._close_client(client, timeout_seconds)
     self._state = _ClientState.DISCONNECTED
     self._client = None
     _LOGGER.debug("XMPP client for %s disconnected", self._config.jid)
@@ -221,9 +232,15 @@ class XmppClient:
     # A custom context changes only the trust roots: slixmpp's default context and this one both keep
     # check_hostname and CERT_REQUIRED, and no code path may weaken that (issue #12 non-goals).
     ssl_context = ssl.create_default_context(cafile=config.tls_ca_file) if config.tls_ca_file is not None else None
+    # slixmpp's SASL security policy refuses every mechanism on a plaintext stream by default
+    # (unencrypted_plain: False), which would leave the documented DISABLED opt-out unable to
+    # authenticate at all (docs/00-Intro.md). Permit PLAIN there — the only mechanism allowed off
+    # TLS, per the SaslMechanism allowlist; SCRAM stays TLS-only in every mode.
+    plugin_config = {"feature_mechanisms": {"unencrypted_plain": True}} if config.tls_mode is TlsMode.DISABLED else None
     client = ClientXMPP(
       jid,
       config.password.get_secret_value(),
+      plugin_config=plugin_config,
       ssl_context=ssl_context,
       sasl_mech=config.sasl_mechanism.value if config.sasl_mechanism is not None else None,
     )
@@ -303,14 +320,19 @@ class XmppClient:
     """Tear down a failed connect attempt and return the wrapper to the disconnected state."""
     # The first cancel stops the in-flight attempt (and its rescheduled retry sleeps); the second is a
     # safety net for an attempt rescheduled between the failure event and this cleanup.
-    client.cancel_connection_attempt()
-    await self._close_client(client)
-    client.cancel_connection_attempt()
-    self._state = _ClientState.DISCONNECTED
-    self._client = None
-    _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
+    try:
+      client.cancel_connection_attempt()
+      await self._close_client(client)
+      client.cancel_connection_attempt()
+    finally:
+      # A cancellation arriving during the close await interrupts the slixmpp-side teardown (its own
+      # abort fallback still completes independently); the lifecycle state must be restored
+      # synchronously so the wrapper is never left wedged in connecting (class docstring).
+      self._state = _ClientState.DISCONNECTED
+      self._client = None
+      _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
 
-  async def _close_client(self, client: ClientXMPP) -> None:
+  async def _close_client(self, client: ClientXMPP, close_wait_seconds: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
     # Mirrors the proven disconnect sequence of tests/integration/xmpp_server.py: slixmpp 1.18 only
     # cancels a pending connection attempt when a transport exists, and only cancels its outbound
     # filter loop in XMLStream.__del__, so both are handled explicitly here.
@@ -324,7 +346,7 @@ class XmppClient:
     try:
       await asyncio.wait_for(
         disconnected,  # pyright: ignore[reportUnknownArgumentType]
-        timeout=_CLOSE_WAIT_SECONDS,
+        timeout=close_wait_seconds,
       )
     except TimeoutError:
       # The close fallback: a stalled server must not block teardown; abort() runs inside slixmpp.
@@ -347,7 +369,9 @@ def _stream_is_encrypted(client: ClientXMPP) -> bool:
 
 
 def _tls_version(client: ClientXMPP) -> str | None:
-  socket_obj = client.socket
-  if socket_obj is None:
-    return None
-  return socket_obj.version()
+  # Only SSL sockets carry a negotiated version: asyncio exposes the TLS peer as an SSLObject (not an
+  # SSLSocket, despite slixmpp's declared attribute type), and a plaintext stream's socket is neither
+  # (SessionInfo: tls_version is None exactly when transport TLS is disabled by configuration).
+  if isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject)):
+    return client.socket.version()
+  return None

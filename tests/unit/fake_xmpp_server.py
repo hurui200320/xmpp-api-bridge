@@ -6,8 +6,9 @@ PLAIN, resource binding, and XEP-0199 ping answers. The certificates are self-si
 server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
 while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
 without any SASL round, which is the only way a session can complete without authentication — that is
-how the wrapper's transport-TLS enforcement is exercised, because slixmpp's SASL layer already refuses
-unencrypted PLAIN/SCRAM on its own (see the xmpp package docstring).
+how the wrapper's transport-TLS enforcement is exercised, because slixmpp's SASL layer refuses
+unencrypted mechanisms on its own unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the
+xmpp package docstring).
 
 Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``domain``, ``cert_path``).
 """

@@ -15,6 +15,7 @@ from unittest.mock import create_autospec
 from pydantic import SecretStr
 from slixmpp import JID, ClientXMPP
 
+from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import SaslMechanism, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import (
   SessionInfo,
@@ -30,20 +31,6 @@ from xmpp_api_bridge.xmpp import (
 from xmpp_api_bridge.xmpp.client import _ClientState, _ConnectOutcome, _tls_version  # pyright: ignore[reportPrivateUsage]
 
 from .fake_xmpp_server import FakeXmppServer
-
-_QUIESCENCE_SETTLE_ROUNDS = 50
-_QUIESCENCE_ROUND_SECONDS = 0.1
-
-
-async def assert_quiescent(test: unittest.TestCase) -> None:
-  """Require that no task except the test's own remains: connect/disconnect cycles leak nothing."""
-  for _ in range(_QUIESCENCE_SETTLE_ROUNDS):
-    tasks = {task for task in asyncio.all_tasks() if task is not asyncio.current_task()}
-    if not tasks:
-      return
-    await asyncio.wait(tasks, timeout=_QUIESCENCE_ROUND_SECONDS)
-  remaining = sorted(task.get_name() for task in asyncio.all_tasks() if task is not asyncio.current_task())
-  test.fail(f"background tasks remain after teardown: {remaining}")
 
 
 class JidNormalizationTest(unittest.TestCase):
@@ -167,6 +154,31 @@ class ConnectLifecycleTest(XmppClientTestCase):
     self.assertTrue(client.is_connected)
     self.assertIsInstance(session, SessionInfo)
 
+  async def test_disabled_tls_authenticates_over_plaintext_plain(self) -> None:
+    # DISABLED is the documented opt-out (docs/00-Intro.md): the wrapper permits unencrypted PLAIN
+    # (slixmpp's SASL security policy refuses every mechanism on a plaintext stream by default) and
+    # reports no TLS version for the session.
+    server = await self.start_server(tls="none")
+    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED))
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertIsNone(session.tls_version)
+    rtt = await client.ping()
+    self.assertGreaterEqual(rtt, 0.0)
+    await client.disconnect()
+    self.assertFalse(client.is_connected)
+
+  async def test_disabled_tls_accepts_a_bind_only_plaintext_stream(self) -> None:
+    # The bind-only round is the only way a session completes without SASL; with TLS disabled the
+    # wrapper accepts it, and the plain socket must report tls_version None instead of failing
+    # (SessionInfo: tls_version is None exactly when transport TLS is disabled by configuration).
+    server = await self.start_server(tls="none", advertise_mechanisms=False)
+    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED))
+    session = await client.connect()
+    self.assertTrue(client.is_connected)
+    self.assertEqual(session.resource, "srv-assigned")
+    self.assertIsNone(session.tls_version)
+
   async def test_ping_requires_connection(self) -> None:
     server = await self.start_server()
     client = self.client(self.config(server))
@@ -245,6 +257,54 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
     client = create_autospec(ClientXMPP, instance=True)
     client.socket = None
     self.assertIsNone(_tls_version(client))
+
+
+class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
+  """White-box teardown tests against a slixmpp client whose close never completes.
+
+  A client whose ``disconnected`` future never resolves stands in for a pathological server that
+  accepts the stream footer but never closes the transport — a state no scripted real server can
+  hold, because slixmpp's own abort fallback fires after two seconds. Mocking the slixmpp client
+  object is the declared seam of this wrapper layer (AGENTS.md, "Mock hygiene"); the real-client
+  teardown paths are covered by the suites above.
+  """
+
+  def _wedged_client(self) -> ClientXMPP:
+    inner = create_autospec(ClientXMPP, instance=True)
+    inner.transport = None
+    inner.disconnected = asyncio.Future()  # never resolves: the scripted pathological server
+    inner._run_out_filters = None
+    return inner
+
+  def client(self) -> XmppClient:
+    return XmppClient(XmppConfig(jid="probe@srv.unit.test", password=SecretStr("secret-pw"), tls_mode=TlsMode.STARTTLS))
+
+  async def test_disconnect_fallback_terminates_when_the_stream_never_confirms(self) -> None:
+    # The close window bounds the wait for the server's footer acknowledgement: with a client whose
+    # `disconnected` future never resolves, disconnect() must still return through the TimeoutError
+    # fallback and leave the wrapper disconnected (module docstring: teardown is bounded).
+    client = self.client()
+    client._client = self._wedged_client()  # pyright: ignore[reportPrivateUsage]
+    await client.disconnect(timeout_seconds=0.2)
+    self.assertFalse(client.is_connected)
+    self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+
+  async def test_cancellation_during_teardown_restores_the_lifecycle_state(self) -> None:
+    # A cancellation arriving while the teardown waits must propagate after the lifecycle state is
+    # restored (class docstring), leaving the wrapper disconnected instead of wedged in connecting.
+    client = self.client()
+    inner = self._wedged_client()
+    client._client = inner  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTING  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(client._abandon(inner))  # pyright: ignore[reportPrivateUsage]
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await task
+    self.assertIs(client._state, _ClientState.DISCONNECTED)  # pyright: ignore[reportPrivateUsage]
+    self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
 
 
 class ConnectFailureTest(XmppClientTestCase):
@@ -330,6 +390,41 @@ class ConnectFailureTest(XmppClientTestCase):
     with self.assertRaises(XmppTimeoutError) as caught:
       await client.connect(timeout_seconds=1.5)
     self.assertIn("no XMPP session within 1.5s", str(caught.exception))
+
+  async def test_missing_ca_file_maps_to_typed_tls_error(self) -> None:
+    # The CA bundle is read during client construction, before any network I/O; the failure must
+    # surface through the typed error hierarchy (class docstring), not as a raw OSError.
+    client = self.client(
+      XmppConfig(
+        jid="probe@srv.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.DIRECT_TLS,
+        tls_ca_file="/nonexistent/ca.pem",
+        host="127.0.0.1",
+        port=5223,
+      )
+    )
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
+    # A wedged wrapper would reject the retry with the "invalid while connecting" lifecycle error;
+    # the typed failure repeating proves the state returned to disconnected.
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=10.0)
+
+  async def test_unusable_jid_maps_to_typed_client_error(self) -> None:
+    # The config's conservative charset admits characters slixmpp's JID parser rejects; PRECIS
+    # validation happens at connect time and must surface as a typed error (class docstring).
+    client = self.client(
+      XmppConfig(
+        jid="probe\x01@srv.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.STARTTLS,
+      )
+    )
+    with self.assertRaises(XmppClientError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
 
   async def test_cancelled_connect_is_torn_down_completely(self) -> None:
     # Regression: cancelling the task awaiting connect() must tear the attempt down exactly like a

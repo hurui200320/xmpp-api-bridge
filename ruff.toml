@@ -15,3 +15,8 @@ select = ["E4", "E501", "E7", "E9", "F", "UP", "ISC", "ASYNC", "I", "B"]
 # request timeout (js.publish / nc.request); asyncio.timeout() does not apply to
 # that pass-through parameter.
 "src/xmpp_api_bridge/nats_io/*" = ["ASYNC109"]
+
+[lint.isort]
+# The test-support package lives under tests/ (outside ruff's src-based first-party detection) and
+# is imported across the unit and integration test packages.
+known-first-party = ["support"]

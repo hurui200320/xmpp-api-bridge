@@ -142,7 +142,9 @@ class TlsMode(StrEnum):
 
 class SaslMechanism(StrEnum):
   """SASL mechanisms the bridge can pin. The allowlist keeps operator intent predictable: SCRAM
-  mechanisms avoid sending reusable credentials (RFC 7590), PLAIN is the universal TLS-only fallback."""
+  mechanisms avoid sending reusable credentials (RFC 7590) and stay TLS-only in every mode; PLAIN is
+  the universal fallback and the only mechanism permitted on a plaintext stream (docs/00-Intro.md,
+  transport-TLS opt-out)."""
 
   SCRAM_SHA_256 = "SCRAM-SHA-256"
   SCRAM_SHA_1 = "SCRAM-SHA-1"

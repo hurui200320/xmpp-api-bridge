@@ -10,11 +10,11 @@ Every test uses its own ephemeral account (test isolation rules in AGENTS.md); t
 tests need no account at all because TLS fails before authentication.
 """
 
-import asyncio
 import unittest
 
 from pydantic import SecretStr
 
+from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import SaslMechanism, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import (
   XmppAuthenticationError,
@@ -34,20 +34,7 @@ from .xmpp_server import (
   get_test_server,
 )
 
-_QUIESCENCE_SETTLE_ROUNDS = 50
-_QUIESCENCE_ROUND_SECONDS = 0.1
 _CYCLE_COUNT = 3
-
-
-async def assert_quiescent(test: unittest.TestCase) -> None:
-  """Require that no task except the test's own remains: connect/disconnect cycles leak nothing."""
-  for _ in range(_QUIESCENCE_SETTLE_ROUNDS):
-    tasks = {task for task in asyncio.all_tasks() if task is not asyncio.current_task()}
-    if not tasks:
-      return
-    await asyncio.wait(tasks, timeout=_QUIESCENCE_ROUND_SECONDS)
-  remaining = sorted(task.get_name() for task in asyncio.all_tasks() if task is not asyncio.current_task())
-  test.fail(f"background tasks remain after teardown: {remaining}")
 
 
 @unittest.skipUnless(docker_compose_available(), "docker compose is not available")
@@ -142,11 +129,11 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_pinned_mechanism_not_advertised_is_rejected(self) -> None:
     # The test server does not advertise SCRAM-SHA-256: pinning it must fail authentication instead
-    # of silently falling back to another mechanism.
-    user, _ = await get_test_server().register_ephemeral_account()
+    # of silently falling back to another mechanism. The mechanism choice fails before any
+    # credential is checked, so no account registration is needed.
     client = self.client(
       self.config(
-        user,
+        "probe",
         SecretStr("not-needed"),
         tls_mode=TlsMode.STARTTLS,
         port=STARTTLS_PORT,
