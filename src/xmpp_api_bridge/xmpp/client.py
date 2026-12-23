@@ -103,9 +103,12 @@ class _ConnectOutcome:
     # connect window, and the recorded detail explains a timeout if one arrives (see connect()).
     if self.future.done():
       return
-    # Some connection_failed events carry no payload; render that plainly instead of the literal
-    # "None" in the timeout detail.
-    self.last_transport_failure = str(data) if data is not None else "transport failure without a reason"
+    # Some connection_failed events carry no payload or an empty message (e.g. a bare exception
+    # instance); render that plainly instead of "None" or a blank detail in the timeout error.
+    if data is None or data == "":
+      self.last_transport_failure = "transport failure without a reason"
+    else:
+      self.last_transport_failure = str(data) or type(data).__name__
 
 
 class XmppClient:

@@ -263,6 +263,15 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(outcome.last_transport_failure, "connection refused")
     self.assertFalse(outcome.future.done())
 
+  async def test_empty_transport_failure_renders_without_blank_detail(self) -> None:
+    outcome = _ConnectOutcome()
+    outcome.record_transport_failure(None)
+    self.assertEqual(outcome.last_transport_failure, "transport failure without a reason")
+    outcome.record_transport_failure("")
+    self.assertEqual(outcome.last_transport_failure, "transport failure without a reason")
+    outcome.record_transport_failure(ConnectionRefusedError())
+    self.assertEqual(outcome.last_transport_failure, "ConnectionRefusedError")
+
   async def test_tls_version_without_socket_is_none(self) -> None:
     client = create_autospec(ClientXMPP, instance=True)
     client.socket = None

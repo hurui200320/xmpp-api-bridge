@@ -717,6 +717,9 @@ class XmppConnectSettingsTest(ConfigTestCase):
   def test_host_rejects_nul_bytes(self) -> None:
     self.assert_xmpp_rejected('host = "a\\u0000b"', "must not contain NUL bytes")
 
+  def test_host_rejects_whitespace(self) -> None:
+    self.assert_xmpp_rejected('host = "xmpp example.com"', "must not contain whitespace")
+
   def test_port_bounds(self) -> None:
     self.assert_xmpp_rejected("port = 0", "port")
     self.assert_xmpp_rejected("port = 65536", "port")
