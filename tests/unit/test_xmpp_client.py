@@ -70,6 +70,7 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
     *,
     tls: str = "none",
     advertise_mechanisms: bool = True,
+    advertise_scram: bool = False,
     reject_auth: bool = False,
     close_after_header: bool = False,
     drop_pings: bool = False,
@@ -78,6 +79,7 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
     server = FakeXmppServer(
       tls=tls,
       advertise_mechanisms=advertise_mechanisms,
+      advertise_scram=advertise_scram,
       reject_auth=reject_auth,
       close_after_header=close_after_header,
       drop_pings=drop_pings,
@@ -167,6 +169,15 @@ class ConnectLifecycleTest(XmppClientTestCase):
     self.assertGreaterEqual(rtt, 0.0)
     await client.disconnect()
     self.assertFalse(client.is_connected)
+
+  async def test_disabled_tls_with_pinned_plain_authenticates(self) -> None:
+    # PLAIN is the only mechanism permitted on a plaintext stream (SaslMechanism); pinning it must
+    # keep the documented DISABLED opt-out operational instead of breaking authentication.
+    server = await self.start_server(tls="none")
+    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED, sasl_mechanism=SaslMechanism.PLAIN))
+    session = await client.connect(timeout_seconds=10.0)
+    self.assertTrue(client.is_connected)
+    self.assertEqual(session.resource, "srv-assigned")
 
   async def test_disabled_tls_accepts_a_bind_only_plaintext_stream(self) -> None:
     # The bind-only round is the only way a session completes without SASL; with TLS disabled the
@@ -360,6 +371,15 @@ class ConnectFailureTest(XmppClientTestCase):
     with self.assertRaises(XmppAuthenticationError):
       await client.connect(timeout_seconds=10.0)
 
+  async def test_disabled_tls_with_pinned_scram_is_rejected(self) -> None:
+    # SCRAM stays TLS-only in every mode (SaslMechanism): the server advertises SCRAM-SHA-1, so
+    # the rejection is slixmpp's plaintext-security policy rather than mechanism availability.
+    server = await self.start_server(tls="none", advertise_scram=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED, sasl_mechanism=SaslMechanism.SCRAM_SHA_1))
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=10.0)
+    self.assertFalse(client.is_connected)
+
   async def test_unencrypted_session_is_rejected_by_guard(self) -> None:
     # Bind-only features complete a session without any SASL round, the only way a session can end up
     # unencrypted (slixmpp's SASL layer refuses plaintext on its own); the wrapper must refuse it.
@@ -373,6 +393,31 @@ class ConnectFailureTest(XmppClientTestCase):
     client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
     with self.assertRaises(XmppConnectionError):
       await client.connect(timeout_seconds=10.0)
+
+  async def test_disconnect_from_another_task_aborts_the_pending_connect(self) -> None:
+    # The documented concurrent mode (class docstring): disconnect() while connect() is in
+    # progress must abort the attempt and fail the pending connect with XmppConnectionError,
+    # leaving the wrapper disconnected and the loop quiescent. The dead endpoint makes the
+    # connect run out its whole window unless the abort works.
+    dead = await self.start_server(tls="none")
+    dead_port = dead.port
+    await dead.close()
+    client = self.client(
+      XmppConfig(
+        jid="probe@srv.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.STARTTLS,
+        host="127.0.0.1",
+        port=dead_port,
+      )
+    )
+    connect_task = asyncio.create_task(client.connect(timeout_seconds=60.0))
+    await asyncio.sleep(0.2)
+    await client.disconnect()
+    with self.assertRaises(XmppConnectionError):
+      await connect_task
+    self.assertFalse(client.is_connected)
+    await assert_quiescent(self)
 
   async def test_unreachable_endpoint_times_out(self) -> None:
     server = await self.start_server(tls="none")

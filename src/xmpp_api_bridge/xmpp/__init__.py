@@ -6,7 +6,9 @@ or slixmpp error types. This slice (issue #12) owns the client factory, the boun
 lifecycle, the transport-TLS enforcement, and the XEP-0199 ping probe; stanza projection, parser hardening,
 discovery, keepalive policy, and RPC handling arrive with their own slices.
 
-Verified slixmpp 1.18 behavior this wrapper relies on (probes live in tests/unit/test_xmpp_client.py):
+Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
+except the address-selection bullet, which is delegated library behavior documented from the slixmpp
+sources (only the delegation itself is probed):
 
 - JID normalization lowercases localpart and domainpart and keeps the resourcepart case-sensitive, so bare
   JIDs compare case-insensitively while full JIDs compare resourcepart-exactly (RFC 7622 equivalence).
@@ -14,7 +16,8 @@ Verified slixmpp 1.18 behavior this wrapper relies on (probes live in tests/unit
   slixmpp's SRV resolution of the JID domain (``_xmpps-client._tcp`` for Direct TLS per XEP-0368,
   ``_xmpp-client._tcp`` for STARTTLS) via aiodns, and slixmpp silently falls back to A/AAAA on the default
   port when no SRV records resolve or aiodns is unavailable. That fallback is slixmpp behavior the bridge
-  delegates as-is; deployments that need explicit addressing configure host/port.
+  delegates as-is (see xmlstream.py ``tls_services``/``starttls_services`` and resolver.py); deployments
+  that need explicit addressing configure host/port.
 - slixmpp itself does not stop authentication when a server skips STARTTLS (the feature handler simply
   steps aside), so the wrapper guards session establishment: with transport TLS configured, an
   unencrypted session is torn down and reported as ``XmppTlsError`` (docs/00-Intro.md, mandatory

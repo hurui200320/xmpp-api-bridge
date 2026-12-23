@@ -2,13 +2,13 @@
 
 Drives the real slixmpp client stack over real localhost sockets (no docker, no mocking): a scripted
 C2S session offering exactly what one scenario needs — Direct TLS, a STARTTLS upgrade, plaintext SASL
-PLAIN, resource binding, and XEP-0199 ping answers. The certificates are self-signed, generated per
-server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
-while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
-without any SASL round, which is the only way a session can complete without authentication — that is
-how the wrapper's transport-TLS enforcement is exercised, because slixmpp's SASL layer refuses
-unencrypted mechanisms on its own unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the
-xmpp package docstring).
+PLAIN (optionally with SCRAM-SHA-1 advertised for client-side policy probes), resource binding, and
+XEP-0199 ping answers. The certificates are self-signed, generated per server with cryptography; a
+client configured with ``cert_path`` as its CA bundle verifies the server, while the system trust
+store rejects it. A server with ``advertise_mechanisms=False`` offers bind without any SASL round,
+which is the only way a session can complete without authentication — that is how the wrapper's
+transport-TLS enforcement is exercised, because slixmpp's SASL layer refuses unencrypted mechanisms
+on its own unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
 
 Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``domain``, ``cert_path``).
 """
@@ -39,9 +39,10 @@ _STREAM_HEADER = (
 )
 _STARTTLS_FEATURE = "<stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/></stream:features>"
 _MECHANISMS_FEATURE = (
-  "<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>"
-  "<mechanism>PLAIN</mechanism></mechanisms></stream:features>"
+  "<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>{mechanisms}</mechanisms></stream:features>"
 )
+_PLAIN_MECHANISM = "<mechanism>PLAIN</mechanism>"
+_SCRAM_MECHANISM = "<mechanism>SCRAM-SHA-1</mechanism>"
 _BIND_FEATURE = "<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
 _PROCEED = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 _SASL_SUCCESS = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
@@ -129,6 +130,7 @@ class FakeXmppServer:
     *,
     tls: str = "none",
     advertise_mechanisms: bool = True,
+    advertise_scram: bool = False,
     reject_auth: bool = False,
     close_after_header: bool = False,
     drop_pings: bool = False,
@@ -137,6 +139,7 @@ class FakeXmppServer:
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
+    self.advertise_scram = advertise_scram
     self.reject_auth = reject_auth
     self.close_after_header = close_after_header
     self.drop_pings = drop_pings
@@ -212,7 +215,14 @@ class FakeXmppServer:
         await peer.writer.start_tls(self._server_ssl_context())
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
-      features = _MECHANISMS_FEATURE if self.advertise_mechanisms else _BIND_FEATURE
+      features = _BIND_FEATURE
+      if self.advertise_mechanisms:
+        mechanisms = [_PLAIN_MECHANISM]
+        if self.advertise_scram:
+          # Advertised but never answered: this server only speaks PLAIN, so the SCRAM entry
+          # exists to probe the client-side security policy (SCRAM refuses plaintext streams).
+          mechanisms.append(_SCRAM_MECHANISM)
+        features = _MECHANISMS_FEATURE.format(mechanisms="".join(mechanisms))
       await peer.send(header + features)
       if self.advertise_mechanisms:
         await self._run_sasl(peer)
@@ -230,9 +240,11 @@ class FakeXmppServer:
     blob = auth_head.rsplit(b">", 1)[-1]
     try:
       _authzid, authcid, _password = base64.b64decode(blob).split(b"\x00", 2)
+      self._bound_localpart = authcid.split(b"@", 1)[0].decode()
     except (ValueError, binascii.Error) as exc:
+      # UnicodeDecodeError from the decode above is a ValueError subclass, so the non-UTF-8
+      # credentials case fails with the same scripted connection loss as a malformed blob.
       raise ConnectionError(f"unreadable PLAIN credentials: {exc}") from exc
-    self._bound_localpart = authcid.split(b"@", 1)[0].decode()
     if self.reject_auth:
       await peer.send(_SASL_FAILURE)
       peer.writer.close()

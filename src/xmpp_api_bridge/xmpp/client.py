@@ -160,7 +160,15 @@ class XmppClient:
     self._state = _ClientState.CONNECTING
     outcome = self._register_handlers(client)
     _LOGGER.debug("connecting %s (tls_mode=%s)", self._config.jid, self._config.tls_mode.value)
-    self._start_connect(client)
+    try:
+      self._start_connect(client)
+    except BaseException:
+      # A synchronous start failure must tear the attempt down exactly like a failure during the
+      # bounded wait (module docstring: nothing survives a connect/disconnect cycle); without it
+      # the wrapper would stay wedged in connecting. Unreachable with slixmpp 1.18, whose
+      # connect() only schedules the attempt task; kept for teardown symmetry with that guarantee.
+      await self._abandon(client)
+      raise
     try:
       session = await asyncio.wait_for(outcome.future, timeout_seconds)
     except TimeoutError as exc:
