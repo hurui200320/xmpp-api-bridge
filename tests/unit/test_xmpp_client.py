@@ -27,7 +27,7 @@ from xmpp_api_bridge.xmpp import (
 )
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.client import _ConnectOutcome, _tls_version  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.xmpp.client import _ClientState, _ConnectOutcome, _tls_version  # pyright: ignore[reportPrivateUsage]
 
 from .fake_xmpp_server import FakeXmppServer
 
@@ -327,6 +327,36 @@ class ConnectFailureTest(XmppClientTestCase):
         port=port,
       )
     )
+    with self.assertRaises(XmppTimeoutError) as caught:
+      await client.connect(timeout_seconds=1.5)
+    self.assertIn("no XMPP session within 1.5s", str(caught.exception))
+
+  async def test_cancelled_connect_is_torn_down_completely(self) -> None:
+    # Regression: cancelling the task awaiting connect() must tear the attempt down exactly like a
+    # typed failure. Without the BaseException cleanup, the slixmpp retry loop survives, the state
+    # stays connecting (wedging follow-up connects), and the loop could later establish a session
+    # nobody owns on the exclusively-owned account.
+    dead = await self.start_server(tls="none")
+    dead_port = dead.port
+    await dead.close()
+    client = self.client(
+      XmppConfig(
+        jid="probe@srv.unit.test",
+        password=SecretStr("secret-pw"),
+        tls_mode=TlsMode.STARTTLS,
+        host="127.0.0.1",
+        port=dead_port,
+      )
+    )
+    task = asyncio.create_task(client.connect(timeout_seconds=60.0))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await task
+    self.assertIs(client._state, _ClientState.DISCONNECTED)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+    # The wrapper accepts a fresh connect afterwards: it fails with the endpoint's own timeout, not
+    # the "connect() is invalid while the client is connecting" lifecycle error of a wedged wrapper.
     with self.assertRaises(XmppTimeoutError) as caught:
       await client.connect(timeout_seconds=1.5)
     self.assertIn("no XMPP session within 1.5s", str(caught.exception))

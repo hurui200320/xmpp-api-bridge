@@ -13,9 +13,10 @@ from dataclasses import dataclass
 class SessionInfo:
   """The session established by a successful connect: the server-confirmed identity and transport facts.
 
-  ``resource`` is the negotiated resourcepart, which may differ from the configured one only when no
-  resource was configured and the server assigned one. ``tls_version`` is ``None`` exactly when transport
-  TLS is disabled by configuration.
+  ``resource`` is the resourcepart as bound by the server and is authoritative: it can differ from
+  the configured one when no resource was configured (the server assigns one) or when the server
+  overrides a configured one (RFC 6120 section 7.7.1). ``tls_version`` is ``None`` exactly when
+  transport TLS is disabled by configuration.
   """
 
   bound_jid: str

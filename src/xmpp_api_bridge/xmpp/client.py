@@ -3,8 +3,9 @@
 The behavioral contract lives in the package docstring (verified library behavior) and in
 docs/00-Intro.md (mandatory transport TLS); this module implements it. One ``XmppClient`` drives one
 account through successive fresh slixmpp clients: every ``connect`` builds a new ``ClientXMPP``, and a
-finished or failed attempt tears it down completely before the state returns to disconnected, so no
-retry loop, transport, or filter task survives a connect/disconnect cycle. Runtime-status reporting and
+finished, failed, or cancelled attempt tears it down completely before the state returns to
+disconnected, so no retry loop, transport, or filter task survives a connect/disconnect cycle.
+Runtime-status reporting and
 the process-level reconnect policy arrive with their own slices; this module neither reports nor retries
 on its own.
 
@@ -112,8 +113,10 @@ class XmppClient:
 
   The slixmpp client never leaves this class. ``connect`` waits a bounded time for session
   establishment and returns a ``SessionInfo``; every failure mode maps to a typed error from
-  ``xmpp_api_bridge.xmpp.errors``. Concurrent use from multiple tasks is not supported: the owner
-  drives ``connect``/``disconnect``/``ping`` sequentially.
+  ``xmpp_api_bridge.xmpp.errors``. ``connect`` and ``ping`` are driven sequentially by the owner;
+  ``disconnect`` may additionally be called from another task to abort a ``connect`` in progress,
+  in which case the pending ``connect`` fails with ``XmppConnectionError``. A cancelled ``connect``
+  tears the attempt down completely before the cancellation propagates.
   """
 
   def __init__(self, xmpp_config: XmppConfig) -> None:
@@ -123,7 +126,11 @@ class XmppClient:
 
   @property
   def is_connected(self) -> bool:
-    """Whether a session is currently established."""
+    """Wrapper lifecycle state: ``connect()`` has succeeded and ``disconnect()`` has not yet run.
+
+    This does not track live stream health: a session dropped by the server mid-life is only
+    observed through failing operations (liveness supervision belongs to the runtime-status slice).
+    """
     return self._state is _ClientState.CONNECTED
 
   async def connect(self, timeout_seconds: float = _CONNECT_TIMEOUT_SECONDS) -> SessionInfo:
@@ -155,7 +162,11 @@ class XmppClient:
         else ""
       )
       raise XmppTimeoutError(f"no XMPP session within {timeout_seconds:.1f}s{detail}") from exc
-    except XmppClientError:
+    except BaseException:
+      # Cancellation (and any unexpected error) must tear the attempt down exactly like a typed
+      # failure: a cancelled connect must not leave slixmpp's retry loop running behind the
+      # caller's back, or it could later establish a session nobody owns (module docstring:
+      # nothing survives a connect/disconnect cycle).
       await self._abandon(client)
       raise
     self._state = _ClientState.CONNECTED
@@ -163,7 +174,11 @@ class XmppClient:
     return session
 
   async def disconnect(self, timeout_seconds: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
-    """Close the session gracefully, or tear down a still-connecting attempt; idempotent afterwards."""
+    """Close the session gracefully, or tear down a still-connecting attempt; idempotent afterwards.
+
+    May be called from another task while ``connect`` is in progress (class docstring): the pending
+    ``connect`` then fails with ``XmppConnectionError``.
+    """
     if timeout_seconds <= 0:
       raise ValueError("timeout_seconds must be positive")
     client = self._client

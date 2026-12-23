@@ -184,11 +184,12 @@ class FakeXmppServer:
       shutil.rmtree(self._temp_dir, ignore_errors=True)
       self._temp_dir = None
 
-  def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> asyncio.Task[None]:
+  def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    # start_server only auto-schedules coroutine-function callbacks; the task is owned and tracked
+    # here, so a plain callback returning None is the correct shape.
     task = asyncio.create_task(self._run_session(_ScriptedPeer(reader, writer)))
     self._tasks.add(task)
     task.add_done_callback(self._tasks.discard)
-    return task
 
   async def _run_session(self, peer: _ScriptedPeer) -> None:
     """Run the scripted session; every premature end is a lost test connection, not a server fault."""
