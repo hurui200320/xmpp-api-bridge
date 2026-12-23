@@ -188,7 +188,11 @@ class FakeXmppServer:
     for task in list(self._tasks):
       try:
         await task
-      except asyncio.CancelledError, ConnectionError, TimeoutError, OSError:
+      except asyncio.CancelledError:
+        # A cancelled session task ends here; a cancellation of close() itself must still propagate.
+        if not task.cancelled():
+          raise
+      except ConnectionError, TimeoutError, OSError:
         pass
     self._tasks.clear()
     if self._temp_dir is not None:

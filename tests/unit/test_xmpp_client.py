@@ -332,6 +332,21 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
     await assert_quiescent(self)
 
+  async def test_disconnect_settles_an_in_flight_connect_outcome(self) -> None:
+    # The deterministic abort (class docstring): disconnect() settles the pending connect's outcome
+    # before tearing the client down, so the pending connect fails with XmppConnectionError even
+    # when the wedged client's teardown emits no slixmpp event at all.
+    client = self.client()
+    client._client = self._wedged_client()  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTING  # pyright: ignore[reportPrivateUsage]
+    outcome = _ConnectOutcome()
+    client._outcome = outcome  # pyright: ignore[reportPrivateUsage]
+    await client.disconnect(timeout_seconds=0.2)
+    self.assertTrue(outcome.future.done())
+    self.assertIsInstance(outcome.future.exception(), XmppConnectionError)
+    self.assertIsNone(client._outcome)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+
 
 class ConnectFailureTest(XmppClientTestCase):
   async def test_untrusted_certificate_is_rejected(self) -> None:
@@ -442,6 +457,41 @@ class ConnectFailureTest(XmppClientTestCase):
     with self.assertRaises(XmppConnectionError):
       await connect_task
     self.assertFalse(client.is_connected)
+    await assert_quiescent(self)
+
+  async def test_concurrent_disconnect_after_settlement_fails_the_pending_connect(self) -> None:
+    # Regression: a session that settles while a concurrent disconnect() tears the attempt down
+    # must not be reported as success — the wrapper would be left "connected" with no client and
+    # wedged until restart (connect() rejected, disconnect() a silent no-op). White-box simulation
+    # of the interleaving: the settlement and the completed teardown are applied synchronously, so
+    # the connect task cannot run in between and the outcome is deterministic.
+    server = await self.start_server(tls="none")
+    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED))
+    connect_task = asyncio.create_task(client.connect(timeout_seconds=10.0))
+    # Yield until the attempt is suspended on its settlement future; the fake server cannot
+    # complete a session within these zero-work slices, so the future is still pending.
+    for _ in range(1000):
+      if client._outcome is not None:  # pyright: ignore[reportPrivateUsage]
+        break
+      await asyncio.sleep(0)
+    outcome = client._outcome  # pyright: ignore[reportPrivateUsage]
+    if outcome is None:
+      await connect_task  # surface the unexpected connect failure as the test's failure
+      self.fail("connect never reached the settlement wait")
+    self.assertFalse(outcome.future.done())
+    real_client = client._client  # pyright: ignore[reportPrivateUsage]
+    outcome.succeed(SessionInfo(bound_jid=f"probe@{server.domain}/assigned", resource="assigned", tls_version=None))
+    # The concurrent disconnect completes: lifecycle state, client, and outcome are all reset.
+    client._state = _ClientState.DISCONNECTED  # pyright: ignore[reportPrivateUsage]
+    client._client = None  # pyright: ignore[reportPrivateUsage]
+    client._outcome = None  # pyright: ignore[reportPrivateUsage]
+    with self.assertRaises(XmppConnectionError):
+      await connect_task
+    self.assertFalse(client.is_connected)
+    # The simulated disconnect never tore the real attempt down; restore ownership and tear it
+    # down for real before the quiescence check.
+    client._client = real_client  # pyright: ignore[reportPrivateUsage]
+    await client.disconnect()
     await assert_quiescent(self)
 
   async def test_unreachable_endpoint_times_out(self) -> None:

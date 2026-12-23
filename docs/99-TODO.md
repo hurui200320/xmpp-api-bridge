@@ -155,6 +155,19 @@ diagnostic only and the enum docstring forbids treating the reason as a definiti
 slice must act differently on a permission gap versus a transient outage, split the reason at that point using a
 cause signal the inspection path actually provides, and update the enum and wire seam together.
 
+## XMPP Connect Failure Classification for Credential Preparation
+
+slixmpp's SASL machinery applies SASLprep to the configured credentials and, when a value fails preparation, disconnects
+without firing any SASL event (`feature_mechanisms/mechanisms.py`, `_send_auth`, the `StringPrepError` branch). The
+wrapper therefore classifies such a connect failure through the `disconnected` event as `XmppConnectionError` ("stream
+closed before a session was established", see `on_disconnected` in `src/xmpp_api_bridge/xmpp/client.py`), although the
+operator-actionable cause is the configured JID or password, not the network.
+
+If a later slice tightens this, first decide and document the mechanism — for example pre-validating the credential
+charset at configuration time (which cannot replace SASLprep, only narrow it) or mapping the silent-disconnect shape
+onto `XmppAuthenticationError` — because a wrong typed error steers operators toward the wrong subsystem. The failure is
+typed and loud either way; only its label is imprecise.
+
 ## Integration Coverage Threshold Ratchet
 
 The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first

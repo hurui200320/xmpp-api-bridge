@@ -112,8 +112,10 @@ underscore-prefixed names and package-internal entry points.
   one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
   OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
 - Constructor wiring: only the composition root (`main.py`) creates the probe listener, opens and locks the local
-  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and slixmpp client. Every other
-  component receives its collaborators through constructor parameters, never by acquiring them itself.
+  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and the XMPP client wrapper
+  (`XmppClient`; the wrapper itself builds a fresh slixmpp client per connect, see the `src/xmpp_api_bridge/xmpp`
+  package docstring). Every other component receives its collaborators through constructor parameters, never by
+  acquiring them itself.
 - Underscore means internal: a leading underscore marks names that belong to their module or class
   (`self._connection`, module-private helpers). Other modules MUST NOT import or call them; sharing at package
   level happens only through the public names a module exposes. Package-internal names that stay public carry no
