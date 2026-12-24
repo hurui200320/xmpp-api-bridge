@@ -16,7 +16,7 @@ from pydantic import SecretStr
 from slixmpp import JID, ClientXMPP
 
 from support.quiescence import assert_quiescent
-from xmpp_api_bridge.config import SaslMechanism, TlsMode, XmppConfig
+from xmpp_api_bridge.config import InboundXmlBudgets, SaslMechanism, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import (
   SessionInfo,
   XmppAuthenticationError,
@@ -88,7 +88,7 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
     return server
 
   def client(self, xmpp_config: XmppConfig) -> XmppClient:
-    self._client = XmppClient(xmpp_config)
+    self._client = XmppClient(xmpp_config, inbound_budgets=InboundXmlBudgets())
     return self._client
 
   def config(
@@ -315,7 +315,10 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     return inner
 
   def client(self) -> XmppClient:
-    return XmppClient(XmppConfig(jid="probe@srv.unit.test", password=SecretStr("secret-pw"), tls_mode=TlsMode.STARTTLS))
+    return XmppClient(
+      XmppConfig(jid="probe@srv.unit.test", password=SecretStr("secret-pw"), tls_mode=TlsMode.STARTTLS),
+      inbound_budgets=InboundXmlBudgets(),
+    )
 
   async def test_disconnect_fallback_terminates_when_the_stream_never_confirms(self) -> None:
     # The close window bounds the wait for the server's footer acknowledgement: with a client whose

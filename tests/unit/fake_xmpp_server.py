@@ -2,7 +2,9 @@
 
 Drives the real slixmpp client stack over real localhost sockets (no docker, no mocking): a scripted
 C2S session offering exactly what one scenario needs — Direct TLS, a STARTTLS upgrade, plaintext SASL
-PLAIN, resource binding, and XEP-0199 ping answers. The certificates are self-signed, generated per
+PLAIN, resource binding, XEP-0199 ping answers, and optional scripted phases for the secure XML
+admission scenarios (a prolog DTD attack before the stream root, and a post-bind payload script with
+raw read/write access to the peer). The certificates are self-signed, generated per
 server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
 while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
 without any SASL round, so a session can complete without authentication — the scripted shape that
@@ -23,6 +25,7 @@ import re
 import shutil
 import ssl
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
@@ -33,6 +36,7 @@ from cryptography.x509.oid import NameOID
 
 _DOMAIN = "srv.unit.test"
 _READ_TIMEOUT_SECONDS = 10.0
+_XML_DECL = "<?xml version='1.0'?>"
 
 _STREAM_HEADER = (
   "<?xml version='1.0'?>"
@@ -122,6 +126,19 @@ class _ScriptedPeer:
         raise ConnectionError("fake XMPP client closed while waiting for an IQ")
       self._buffer += chunk
 
+  async def read_until_close(self, wait_seconds: float = _READ_TIMEOUT_SECONDS) -> bytes:
+    """Read until the client closes the connection and return everything received.
+
+    Raises ``TimeoutError`` when the client stays open for the whole window, which is how a scenario
+    asserts that no reply arrived and the stream survived an attack.
+    """
+    accumulated = bytearray()
+    while True:
+      chunk = await asyncio.wait_for(self.reader.read(4096), timeout=wait_seconds)
+      if not chunk:
+        return bytes(accumulated)
+      accumulated += chunk
+
 
 def _extract_attribute(block: bytes, name: bytes) -> str:
   match = re.search(re.escape(name) + rb'="([^"]+)"', block)
@@ -141,6 +158,8 @@ class FakeXmppServer:
     drop_pings: bool = False,
     ping_error: bool = False,
     assigned_resource: str = "srv-assigned",
+    prolog_dtd: str | None = None,
+    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -149,6 +168,14 @@ class FakeXmppServer:
     self.drop_pings = drop_pings
     self.ping_error = ping_error
     self.assigned_resource = assigned_resource
+    # A DTD injected into the server prolog (valid XML position, before the stream root); the
+    # admission scenarios use it to attack the client's parser during the connect phase. The client's
+    # reaction (stream error bytes before the close) is recorded in ``prolog_response``.
+    self.prolog_dtd = prolog_dtd
+    self.prolog_response: bytes | None = None
+    # A one-shot scripted phase running right after the bind answer; the scenario owns the peer until
+    # it returns, then the ordinary bind/ping serving loop resumes.
+    self.post_bind = post_bind
     self.domain = _DOMAIN
     self.host = "127.0.0.1"
     self.port = 0
@@ -207,14 +234,27 @@ class FakeXmppServer:
     """Run the scripted session; every premature end is a lost test connection, not a server fault."""
     try:
       header = _STREAM_HEADER.format(domain=self.domain)
+      if self.prolog_dtd is not None:
+        # A DOCTYPE after the XML declaration (valid prolog position) attacks the client's parser
+        # before the stream root exists; see _send_prolog for the chunk split.
+        header = _XML_DECL + self.prolog_dtd + header[len(_XML_DECL) :]
       await peer.take_until(b"<stream:stream")
       await peer.take_until(b">")
       if self.close_after_header:
         # Drops the stream right after the client's header, before any feature round.
         peer.writer.close()
         raise ConnectionError("fake server closed after header as scripted")
+      if self.prolog_dtd is not None:
+        # The attack replaces the feature round: the client answers with a stream error and closes;
+        # the response bytes are the scenario's observation.
+        await self._send_prolog(peer, header, "")
+        try:
+          self.prolog_response = await peer.read_until_close()
+        except TimeoutError:
+          self.prolog_response = b"<stream stayed open>"
+        raise ConnectionError("the prolog attack ends the scripted session")
       if self.tls == "starttls":
-        await peer.send(header + _STARTTLS_FEATURE)
+        await self._send_prolog(peer, header, _STARTTLS_FEATURE)
         await peer.take_until(b"<starttls")
         await peer.take_until(b">")
         await peer.send(_PROCEED)
@@ -226,7 +266,7 @@ class FakeXmppServer:
       features = _BIND_FEATURE
       if self.advertise_mechanisms:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
-      await peer.send(header + features)
+      await self._send_prolog(peer, header, features)
       if self.advertise_mechanisms:
         await self._run_sasl(peer)
         await peer.take_until(b"<stream:stream")
@@ -242,6 +282,20 @@ class FakeXmppServer:
       peer.writer.close()
       with contextlib.suppress(ConnectionError, OSError):
         await peer.writer.wait_closed()
+
+  async def _send_prolog(self, peer: _ScriptedPeer, header: str, features: str) -> None:
+    """Send the server prolog; with a scripted DTD the payload is split mid-DOCTYPE token.
+
+    The split proves the client's admission keeps parser state across transport chunks: a partial
+    declaration in one chunk must not reset or bypass the rejection of the completed one.
+    """
+    payload = header + features
+    if self.prolog_dtd is None:
+      await peer.send(payload)
+      return
+    cut = len(_XML_DECL) + 5  # inside "<!DOCTYPE": the first chunk ends with the partial token
+    await peer.send(payload[:cut])
+    await peer.send(payload[cut:])
 
   async def _run_sasl(self, peer: _ScriptedPeer) -> None:
     """Decode the PLAIN blob; with reject_auth, answer failure and close so the client sees both."""
@@ -284,6 +338,10 @@ class FakeXmppServer:
           f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
           f"<jid>{bound_jid}</jid></bind></iq>"
         )
+        if self.post_bind is not None:
+          # The scripted phase owns the peer until it returns (the admission scenarios synchronize
+          # with the test through their own events), then the serving loop resumes.
+          await self.post_bind(peer)
       elif self.drop_pings:
         pass
       elif self.ping_error:
