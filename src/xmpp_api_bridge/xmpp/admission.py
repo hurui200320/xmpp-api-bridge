@@ -53,9 +53,15 @@ Enforcement shape (decisions recorded here once):
   expat's ``CurrentByteIndex`` for every start/end event, and a stanza's bill is the wire span from its
   own opening tag to its closing tag. Chunk boundaries and coalesced neighbors therefore cannot shift a
   bill onto a clean stanza. One residual corner: the closing tag's namespace prefix is not part of the
-  measured span (the prefix already appears in the span through the opening tag and its required
-  declaration), so an adversarial prefix can under-count by at most that prefix's length — bounded by
-  the budget itself because the declaration must fit inside the span.
+  measured span, so a prefixed closing tag under-counts by its prefix length. The slack is bounded but
+  not budget-bounded: a prefix declared on the stanza itself pays for its declaration inside the span,
+  but the XMPP stream prefix is declared once in the stream header, outside every stanza's span, and is
+  bounded only by the parse allowance below (the header rides the framing gap), so an admitted stanza
+  can carry up to roughly ``max_stanza_bytes`` plus that prefix length. The verdict must stay
+  synchronous at the closing tag's ``<`` — the event slixmpp dispatches on — where the closing tag's
+  width is not yet observable and the pinned interpreter's expat exposes no per-event byte count, so
+  the bridge accepts the bounded slack; the unaccounted closing-tag tail lands in the framing gap the
+  parse allowance bounds.
 - The parse allowance bounds the two shapes that could otherwise buffer without bound, and it is evaluated
   on parsed state after each event drain, never on raw chunk sizes: an open stanza may keep consuming for
   at most ``_PARSE_ALLOWANCE`` times ``max_stanza_bytes`` past its own opening tag, and the framing gap
@@ -76,7 +82,8 @@ Enforcement shape (decisions recorded here once):
 - A budget violation is answered with a stanza error (``resource-constraint``, error type ``cancel``) where
   the protocol permits one: never for a stanza already of type ``error``, never for an IQ of type
   ``result``, and only for IQs of type ``get``/``set`` otherwise. The reply mirrors the original addressing
-  and id and echoes none of the rejected payload; a stanza without a usable ``from`` cannot be answered
+  and id — a rejected iq that carried no id is answered with an id-less reply (mirroring, not invention) —
+  and echoes none of the rejected payload; a stanza without a usable ``from`` cannot be answered
   and is dropped with a log record, and so is a reply before the session started (slixmpp would park it in
   its pre-session send queue until the session starts instead of settling the verdict synchronously;
   ``_deliver_reply``). When a fatal allowance close shares a drain with condemned terminated

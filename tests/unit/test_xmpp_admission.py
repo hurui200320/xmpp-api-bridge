@@ -21,11 +21,13 @@ from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient, XmppConnectionError
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.admission import StanzaViolationReason, _SecuredStreamParser  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.xmpp.admission import (
+  _VETOED_TAG,  # pyright: ignore[reportPrivateUsage]
+  StanzaViolationReason,
+  _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
+)
 
 from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
-
-_VETOED_TAG_FULL = "{urn:xmpp-api-bridge:internal:admission}vetoed"
 
 
 def _parser(**overrides: int) -> _SecuredStreamParser:
@@ -106,7 +108,7 @@ class SecuredStreamParserTest(unittest.TestCase):
         ("start", "{jabber:client}message"),
         ("start", "{jabber:client}body"),
         ("end", "{jabber:client}body"),
-        ("end", _VETOED_TAG_FULL),
+        ("end", _VETOED_TAG),
       ],
     )
     rejection = parser.take_rejection()
@@ -279,7 +281,7 @@ class SecuredStreamParserTest(unittest.TestCase):
     parser.feed(clean + big)  # one coalesced transport chunk
     events = _drain(parser)
     self.assertEqual(events[3], ("end", "{jabber:client}message"))
-    self.assertEqual(events[-1], ("end", _VETOED_TAG_FULL))
+    self.assertEqual(events[-1], ("end", _VETOED_TAG))
     self.assertFalse(parser.take_stream_fatal())
     rejection = parser.take_rejection()
     assert rejection is not None
@@ -299,7 +301,7 @@ class SecuredStreamParserTest(unittest.TestCase):
     )
     parser.feed(payload)
     events = _drain(parser)
-    self.assertEqual(events.count(("end", _VETOED_TAG_FULL)), 2)
+    self.assertEqual(events.count(("end", _VETOED_TAG)), 2)
     self.assertFalse(parser.take_stream_fatal())
     first, second = parser.take_rejection(), parser.take_rejection()
     assert first is not None and second is not None
@@ -339,6 +341,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self._dispatched: list[str] = []
     self._dispatched_event = asyncio.Event()
     self._observations: list[bytes] = []
+    self._observation_received = asyncio.Event()
     self._release = asyncio.Event()
 
   async def asyncTearDown(self) -> None:
@@ -376,12 +379,23 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       await asyncio.wait_for(self._dispatched_event.wait(), timeout=5.0)
       self._dispatched_event.clear()
 
+  def _record_observation(self, chunk: bytes) -> None:
+    """Record one wire observation from a scripted phase and wake the waiting test body."""
+    self._observations.append(chunk)
+    self._observation_received.set()
+
   async def _wait_for_observations(self, count: int) -> None:
-    for _ in range(400):
+    # Event-driven: each scripted-phase append wakes this wait, with a recheck after clear() so an
+    # append racing the clear can never stall the loop.
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while len(self._observations) < count:
+      self._observation_received.clear()
       if len(self._observations) >= count:
         return
-      await asyncio.sleep(0.02)
-    self.fail(f"only {len(self._observations)} of {count} wire observations arrived")
+      remaining = deadline - asyncio.get_running_loop().time()
+      if remaining <= 0:
+        self.fail(f"only {len(self._observations)} of {count} wire observations arrived")
+      await asyncio.wait_for(self._observation_received.wait(), remaining)
 
   def _good_message(self, message_id: str, body: str) -> str:
     return (
@@ -412,7 +426,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(self._good_message("big1", "x" * 800))
-      self._observations.append(await peer.take_until(b"</message>"))
+      self._record_observation(await peer.take_until(b"</message>"))
       await peer.send(self._good_message("ok2", "fine"))
 
     server = await self.start_server(post_bind=scenario)
@@ -431,30 +445,35 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
   async def test_every_budget_reason_is_replied_and_the_stream_continues(self) -> None:
     # Every attack carries a from address so a reply is legal and observable; the replies prove the
     # reason was a budget violation and the follow-up stanzas prove the stream survived each one.
-    attacks = [
-      "depth",
+    attacks: list[tuple[str, str]] = [
       (
-        "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-depth'>"
-        "<a><b><c><d>x</d></c></b></a></message>"
+        "depth",
+        (
+          "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-depth'>"
+          "<a><b><c><d>x</d></c></b></a></message>"
+        ),
       ),
-      "attributes",
       (
-        "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-attrs' "
-        "type='chat'><c p='1' q='2' r='3'/></message>"
+        "attributes",
+        (
+          "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-attrs' "
+          "type='chat'><c p='1' q='2' r='3'/></message>"
+        ),
       ),
-      "extensions",
       (
-        "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-ext'>"
-        "<c/><c/><c/><c/></message>"
+        "extensions",
+        (
+          "<message xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='atk-ext'>"
+          "<c/><c/><c/><c/></message>"
+        ),
       ),
     ]
 
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
-      for index in range(0, len(attacks), 2):
-        label, attack = attacks[index], attacks[index + 1]
+      for label, attack in attacks:
         await peer.send(attack)
-        self._observations.append(f"{label}:".encode() + await peer.take_until(b"</message>"))
+        self._record_observation(f"{label}:".encode() + await peer.take_until(b"</message>"))
         await peer.send(self._good_message(f"ok-{label}", f"fine-{label}"))
 
     server = await self.start_server(post_bind=scenario)
@@ -479,13 +498,13 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         "<show>chat</show><status>s1</status><status>s2</status><status>s3</status><status>s4</status>"
         "</presence>"
       )
-      self._observations.append(await peer.take_until(b"</presence>"))
+      self._record_observation(await peer.take_until(b"</presence>"))
       await peer.send(
         "<presence xmlns='jabber:client' from='srv.unit.test/f' to='probe@srv.unit.test' id='p2' "
         "type='error'><show>chat</show><status>s1</status><status>s2</status><status>s3</status>"
         "<status>s4</status></presence>"
       )
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-p", "fine-p"))
 
     server = await self.start_server(post_bind=scenario)
@@ -511,7 +530,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       await peer.send("<message xmlns='jabber:client' from='@invalid' id='bad-jid'><body>")
       await peer.send("y" * 600)
       await peer.send("</body></message>")
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-bad", "fine-bad"))
 
     server = await self.start_server(post_bind=scenario)
@@ -531,7 +550,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(f"<message xmlns='jabber:client' id='no-from'><body>{'y' * 600}</body></message>")
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-nofrom", "fine-nofrom"))
 
     server = await self.start_server(post_bind=scenario)
@@ -553,7 +572,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         "<message xmlns='jabber:client' type='error' from='srv.unit.test/f' id='err1'>"
         f"<body>{big_error_body}</body></message>"
       )
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await peer.send(self._good_message("ok3", "fine"))
 
     server = await self.start_server(post_bind=scenario)
@@ -570,11 +589,11 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(f"<iq xmlns='jabber:client' type='get' id='g1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
-      self._observations.append(await peer.take_until(b"</iq>"))
+      self._record_observation(await peer.take_until(b"</iq>"))
       await peer.send(f"<iq xmlns='jabber:client' type='result' id='r1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await peer.send(f"<iq xmlns='jabber:client' type='error' id='e1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -601,7 +620,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       # The bind answer just went out: a reply parked in slixmpp's pre-session queue would flush with
       # the session start and arrive within this window.
-      self._observations.append(await peer.read_for(1.0))
+      self._record_observation(await peer.read_for(1.0))
       await self._release.wait()
       await peer.send(self._good_message("ok-pre", "fine-pre"))
 
@@ -620,7 +639,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send("<message xmlns='jabber:client' from='srv.unit.test/f' id='e1'><body>&nope;</body></message>")
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -634,7 +653,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send("<message xmlns='jabber:client' from='srv.unit.test/f' id='m1'><body>x</body></mess>")
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -648,7 +667,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pump'><body>{'y' * 1100}")
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -667,7 +686,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       await peer.send(big.format("a", "x" * 800) + big.format("b", "x" * 800))
       first = await peer.take_until(b"</message>")
       second = await peer.take_until(b"</message>")
-      self._observations.append(first + second)
+      self._record_observation(first + second)
       await peer.send(self._good_message("ok-co", "fine-co"))
 
     server = await self.start_server(post_bind=scenario)
@@ -692,7 +711,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         except ConnectionError, OSError:
           break
         await asyncio.sleep(0.1)
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -716,7 +735,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         except ConnectionError, OSError:
           break
         await asyncio.sleep(0.1)
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -736,7 +755,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       await self._release.wait()
       big = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='big'><body>{'x' * 600}</body></message>"
       await peer.send(big + "<message xmlns='jabber:client' from='srv.unit.test/f' id='e2'><body>&nope;")
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -758,7 +777,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       big = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='big'><body>{'x' * 600}</body></message>"
       pump = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pump'><body>{'y' * 3000}"
       await peer.send(big + pump)
-      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+      self._record_observation(await peer.read_until_close(wait_seconds=6.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
@@ -795,7 +814,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     # reach the wire, and the abandoned parse never runs again.
     async def scenario(peer: _ScriptedPeer) -> None:
       # The first close: the restricted-xml stream error, then the footer.
-      self._observations.append(await peer.take_until(b"</stream:stream>"))
+      self._record_observation(await peer.take_until(b"</stream:stream>"))
       # Teardown-window bytes pumping the still-open transport: without the latch, the abandoned
       # parse re-raises and slixmpp's stock branch writes a second stream error behind the footer.
       await peer.send("<!ENTITY f 'boom'>]>")
