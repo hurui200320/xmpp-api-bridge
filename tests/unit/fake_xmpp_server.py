@@ -3,8 +3,9 @@
 Drives the real slixmpp client stack over real localhost sockets (no docker, no mocking): a scripted
 C2S session offering exactly what one scenario needs — Direct TLS, a STARTTLS upgrade, plaintext SASL
 PLAIN, resource binding, XEP-0199 ping answers, and optional scripted phases for the secure XML
-admission scenarios (a prolog DTD attack before the stream root, and a post-bind payload script with
-raw read/write access to the peer). The certificates are self-signed, generated per
+admission scenarios (a prolog DTD attack before the stream root with an optional post-prolog phase, a
+pre-bind phase between the first feature round and the SASL/bind round, and a post-bind payload script,
+each with raw read/write access to the peer). The certificates are self-signed, generated per
 server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
 while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
 without any SASL round, so a session can complete without authentication — the scripted shape that
@@ -180,6 +181,8 @@ class FakeXmppServer:
     ping_error: bool = False,
     assigned_resource: str = "srv-assigned",
     prolog_dtd: str | None = None,
+    post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+    pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
   ) -> None:
     self.tls = tls
@@ -194,6 +197,12 @@ class FakeXmppServer:
     # reaction (stream error bytes before the close) is recorded in ``prolog_response``.
     self.prolog_dtd = prolog_dtd
     self.prolog_response: bytes | None = None
+    # A one-shot scripted phase running right after the first close of a prolog attack, before the
+    # close-observation read resumes; the scenario owns the peer until it returns.
+    self.post_prolog = post_prolog
+    # A one-shot scripted phase running right after the first feature round, before the SASL/bind
+    # round reads the client's answer; the scenario owns the peer until it returns.
+    self.pre_bind = pre_bind
     # A one-shot scripted phase running right after the bind answer; the scenario owns the peer until
     # it returns, then the ordinary bind/ping serving loop resumes.
     self.post_bind = post_bind
@@ -269,6 +278,8 @@ class FakeXmppServer:
         # The attack replaces the feature round: the client answers with a stream error and closes;
         # the response bytes are the scenario's observation.
         await self._send_prolog(peer, header, "")
+        if self.post_prolog is not None:
+          await self.post_prolog(peer)
         try:
           self.prolog_response = await peer.read_until_close()
         except TimeoutError:
@@ -288,6 +299,8 @@ class FakeXmppServer:
       if self.advertise_mechanisms:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
       await self._send_prolog(peer, header, features)
+      if self.pre_bind is not None:
+        await self.pre_bind(peer)
       if self.advertise_mechanisms:
         await self._run_sasl(peer)
         await peer.take_until(b"<stream:stream")

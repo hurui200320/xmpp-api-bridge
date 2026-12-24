@@ -589,6 +589,31 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self.assertNotIn(b"resource-constraint", result_window)
     self.assertNotIn(b"resource-constraint", error_window)
 
+  async def test_pre_session_violating_stanza_is_dropped_without_a_reply(self) -> None:
+    # A reply cannot be issued before the session started: slixmpp queues stanza payloads instead of
+    # sending them until the session starts (module docstring), so the pre-session verdict is settled
+    # with an explicit drop. A reply parked in that queue must never surface after the bind either.
+    async def pre_bind(peer: _ScriptedPeer) -> None:
+      attack = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pre'><body>{'y' * 600}</body></message>"
+      await peer.send(attack)
+      await asyncio.sleep(0.3)  # the client settles the pre-session verdict before SASL proceeds
+
+    async def scenario(peer: _ScriptedPeer) -> None:
+      # The bind answer just went out: a reply parked in slixmpp's pre-session queue would flush with
+      # the session start and arrive within this window.
+      self._observations.append(await peer.read_for(1.0))
+      await self._release.wait()
+      await peer.send(self._good_message("ok-pre", "fine-pre"))
+
+    server = await self.start_server(pre_bind=pre_bind, post_bind=scenario)
+    await self._client_for(server).connect()
+    self._attach_recorder()
+    self._release.set()
+    await self._wait_for_dispatch(1)
+    self.assertNotIn(b"resource-constraint", self._observations[0])
+    self.assertNotIn(b"<message", self._observations[0])
+    self.assertEqual(self._dispatched, ["fine-pre"])
+
   async def test_undefined_entity_closes_the_stream_with_not_well_formed(self) -> None:
     # The stock slixmpp branch (module docstring): an undefined entity is a framing violation, answered
     # with the not-well-formed stream error and closed without resumption.
@@ -763,3 +788,37 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
       await asyncio.sleep(0.02)
     assert server.prolog_response is not None
     self.assertIn(b"restricted-xml", server.prolog_response)
+
+  async def test_restricted_xml_close_is_latched_against_teardown_window_bytes(self) -> None:
+    # The close latch spans the restricted-xml admission close (module docstring): bytes arriving
+    # inside slixmpp's teardown window re-enter nothing — exactly one stream error and one footer
+    # reach the wire, and the abandoned parse never runs again.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      # The first close: the restricted-xml stream error, then the footer.
+      self._observations.append(await peer.take_until(b"</stream:stream>"))
+      # Teardown-window bytes pumping the still-open transport: without the latch, the abandoned
+      # parse re-raises and slixmpp's stock branch writes a second stream error behind the footer.
+      await peer.send("<!ENTITY f 'boom'>]>")
+      await peer.send("<stream:stream xmlns:stream='http://etherx.jabber.org/streams'>")
+
+    server = FakeXmppServer(
+      prolog_dtd="<!DOCTYPE s [<!ENTITY e SYSTEM 'file:///etc/passwd'>]>",
+      post_prolog=scenario,
+    )
+    await server.start()
+    self._server = server
+    with self.assertRaises(XmppConnectionError):
+      await self._client_for(server).connect(timeout_seconds=10.0)
+    for _ in range(100):
+      if server.prolog_response is not None:
+        break
+      await asyncio.sleep(0.02)
+    assert server.prolog_response is not None
+    # The first close carries exactly one stream error (the take consumed the footer marker itself,
+    # so its arrival is the synchronization point), and nothing follows the footer: no second stream
+    # error in either wire form, and no second footer.
+    self.assertEqual(self._observations[0].count(b"<stream:error"), 1)
+    self.assertIn(b"restricted-xml", self._observations[0])
+    self.assertNotIn(b"stream:error", server.prolog_response)  # also the malformed doubled-prefix form
+    self.assertNotIn(b"not-well-formed", server.prolog_response)
+    self.assertNotIn(b"</stream:stream>", server.prolog_response)

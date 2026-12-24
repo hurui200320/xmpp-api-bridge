@@ -77,7 +77,9 @@ Enforcement shape (decisions recorded here once):
   the protocol permits one: never for a stanza already of type ``error``, never for an IQ of type
   ``result``, and only for IQs of type ``get``/``set`` otherwise. The reply mirrors the original addressing
   and id and echoes none of the rejected payload; a stanza without a usable ``from`` cannot be answered
-  and is dropped with a log record. When a fatal allowance close shares a drain with condemned terminated
+  and is dropped with a log record, and so is a reply before the session started (slixmpp would park it in
+  its pre-session send queue until the session starts instead of settling the verdict synchronously;
+  ``_deliver_reply``). When a fatal allowance close shares a drain with condemned terminated
   stanzas, those replies are issued before the stream error; when framing is already broken (the stock
   close ran), pending verdicts stand without replies, because nothing may follow a stream error on the
   wire.
@@ -527,6 +529,9 @@ class AdmissionClientXMPP(ClientXMPP):
     parse-error close.
     """
     _LOGGER.warning("closing the stream with %s: %s", condition, detail)
+    # The first stream-error close latches data_received (see the _closing field comment): both
+    # admission close paths share this latch with the stock ParseError path's explicit latch there.
+    self._closing = True
     error = (
       '<stream:error xmlns:stream="http://etherx.jabber.org/streams">'
       f'<{condition} xmlns="urn:ietf:params:xml:ns:xmpp-streams" />'
@@ -564,7 +569,7 @@ class AdmissionClientXMPP(ClientXMPP):
       )
       return
     _LOGGER.warning(
-      "rejected inbound %s stanza (%s) from %s",
+      "rejected inbound %s stanza (%s) from %r",
       rejection.name,
       rejection.reason.value,
       rejection.from_addr,
@@ -607,11 +612,21 @@ class AdmissionClientXMPP(ClientXMPP):
       self._deliver_reply(message_reply, rejection.from_addr)
 
   def _deliver_reply(self, reply: Iq | Message | Presence, from_addr: str) -> None:
-    """Send a prepared rejection reply; a send racing a closing transport keeps the verdict standing."""
+    """Send a prepared rejection reply; every skip keeps the rejection verdict standing."""
+    if not self._session_started:
+      # Before the session started slixmpp queues stanza payloads instead of sending them
+      # (xmlstream.py ``send``; the queue flushes with the session start), so the reply would be
+      # parked — possibly surfacing stale after the bind — instead of settled synchronously inside
+      # ``data_received`` (module docstring). The verdict stands; the reply is dropped explicitly.
+      _LOGGER.warning(
+        "rejection reply for %r cannot be sent before the session started; the verdict stands without a reply",
+        from_addr,
+      )
+      return
     try:
       reply.send()  # pyright: ignore[reportUnknownMemberType] — Iq.send's slixmpp signature is untyped
     except Exception as exc:  # the reply raced a closing transport; the rejection verdict stands
-      _LOGGER.warning("rejection reply for %s could not be delivered: %s", from_addr, exc)
+      _LOGGER.warning("rejection reply for %r could not be delivered: %s", from_addr, exc)
 
 
 def _verify_composition() -> None:
