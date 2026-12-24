@@ -208,10 +208,10 @@ NATS 2.15 server (event streams, consumers, ACL) — and skip automatically when
 integration tests own the stack: every run starts it from a wiped state and wipes it again at process exit; see
 `tests/xmpp_server/README.md`.
 
-CI runs four separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
-`tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py` and `test_nats_schema.py`
-patterns. A new test module placed elsewhere under `tests/` runs under local full-suite discovery but would be skipped
-by CI unless a discovery step covers it.
+CI runs five separate discovery steps instead of full-suite discovery: `tests/unit` (unit coverage gate),
+`tests/integration` (integration coverage gate) and the explicit `test_mock_hygiene.py`, `test_nats_schema.py`,
+and `test_source_hygiene.py` patterns. A new test module placed elsewhere under `tests/` runs under local
+full-suite discovery but would be skipped by CI unless a discovery step covers it.
 
 During development iterations, run only the unit tests (they never touch docker):
 

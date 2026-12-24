@@ -145,12 +145,14 @@ class SecuredStreamParserTest(unittest.TestCase):
     parser.feed(b"<message xmlns='jabber:client' id='first'/>")
     _drain(parser)
     parser.feed(b"\n" * 200)  # over the stanza budget, under the allowance
+    _ = _drain(parser)  # the allowance gate evaluates on parsed state after each drain
     self.assertFalse(parser.take_stream_fatal())
     parser.feed(b"<message xmlns='jabber:client' id='after'/>")
     events = _drain(parser)
     self.assertEqual(events[-1], ("end", "{jabber:client}message"))  # the real element: admitted
     self.assertIsNone(parser.take_rejection())
     parser.feed(b"\n" * 1100)  # the gap itself now exceeds the allowance: framing is abandoned
+    _ = _drain(parser)
     self.assertTrue(parser.take_stream_fatal())
 
   def test_parse_allowance_abandons_framing_without_a_verdict(self) -> None:
@@ -162,8 +164,10 @@ class SecuredStreamParserTest(unittest.TestCase):
     parser.feed(b"<m xmlns='jabber:client' id='pump'><b>")
     _drain(parser)
     parser.feed(b"y" * 200)
+    _ = _drain(parser)  # the allowance gate evaluates on parsed state after each drain
     self.assertFalse(parser.take_stream_fatal())  # condemned, but still within the allowance
     parser.feed(b"y" * 100)
+    _ = _drain(parser)
     self.assertTrue(parser.take_stream_fatal())
     self.assertIsNone(parser.take_rejection())  # the stanza never completes, so no reply path runs
     parser.feed(b"never parsed")  # the abandoned parse drops everything after the fatal
@@ -228,6 +232,63 @@ class SecuredStreamParserTest(unittest.TestCase):
     assert rejection is not None
     self.assertIs(rejection.reason, StanzaViolationReason.SIZE)
     self.assertFalse(parser.take_stream_fatal())
+
+  def test_coalesced_clean_stanza_is_admitted_next_to_a_condemned_neighbor(self) -> None:
+    # Byte-exact billing under a coalesced transport chunk (module docstring): the chunk's bytes bill
+    # to the stanzas they actually contain, so the clean stanza's dispatch event is untouched and only
+    # the over-budget neighbor is substituted.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    clean = b"<message xmlns='jabber:client' id='ok'><body>fine</body></message>"
+    big = b"<message xmlns='jabber:client' id='big' from='srv.unit.test/f'><body>" + b"x" * 600 + b"</body></message>"
+    parser.feed(clean + big)  # one coalesced transport chunk
+    events = _drain(parser)
+    self.assertEqual(events[3], ("end", "{jabber:client}message"))
+    self.assertEqual(events[-1], ("end", _VETOED_TAG_FULL))
+    self.assertFalse(parser.take_stream_fatal())
+    rejection = parser.take_rejection()
+    assert rejection is not None
+    self.assertEqual(rejection.stanza_id, "big")
+    self.assertIs(rejection.reason, StanzaViolationReason.SIZE)
+
+  def test_coalesced_terminated_over_budget_stanzas_are_replied_not_fatal(self) -> None:
+    # The parse allowance is coalescing-safe (module docstring): two terminated over-budget stanzas
+    # sharing one transport chunk beyond the allowance each receive their own SIZE verdict and the
+    # stream survives — the chunk is never condemned as a whole.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    payload = (
+      b"<message xmlns='jabber:client' from='srv.unit.test/f' id='c1'><body>" + b"x" * 600 + b"</body></message>"
+      b"<message xmlns='jabber:client' from='srv.unit.test/f' id='c2'><body>" + b"x" * 600 + b"</body></message>"
+    )
+    parser.feed(payload)
+    events = _drain(parser)
+    self.assertEqual(events.count(("end", _VETOED_TAG_FULL)), 2)
+    self.assertFalse(parser.take_stream_fatal())
+    first, second = parser.take_rejection(), parser.take_rejection()
+    assert first is not None and second is not None
+    self.assertEqual((first.stanza_id, second.stanza_id), ("c1", "c2"))
+    self.assertIs(first.reason, StanzaViolationReason.SIZE)
+    self.assertIs(second.reason, StanzaViolationReason.SIZE)
+    self.assertIsNone(parser.take_rejection())  # every verdict was delivered exactly once
+
+  def test_condemned_stanzas_in_one_drain_each_keep_their_verdict(self) -> None:
+    # The verdict queue is per-stanza (module docstring: every condemned stanza is settled): two
+    # depth-violating stanzas sharing one chunk each receive their own verdict, oldest first.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    deep = "<message xmlns='jabber:client' id='{}' from='srv.unit.test/f'><a><b><c><d>x</d></c></b></a></message>"
+    parser.feed(deep.format("d1").encode() + deep.format("d2").encode())
+    _ = _drain(parser)
+    first, second = parser.take_rejection(), parser.take_rejection()
+    assert first is not None and second is not None
+    self.assertEqual((first.stanza_id, second.stanza_id), ("d1", "d2"))
+    self.assertIs(first.reason, StanzaViolationReason.DEPTH)
+    self.assertIs(second.reason, StanzaViolationReason.DEPTH)
+    self.assertIsNone(parser.take_rejection())
 
 
 class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
@@ -390,11 +451,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         "type='error'><show>chat</show><status>s1</status><status>s2</status><status>s3</status>"
         "<status>s4</status></presence>"
       )
-      try:
-        await peer.read_until_close(wait_seconds=1.0)
-        self._observations.append(b"STREAM-CLOSED")
-      except TimeoutError:
-        self._observations.append(b"SILENT")
+      self._observations.append(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-p", "fine-p"))
 
     server = await self.start_server(post_bind=scenario)
@@ -407,22 +464,20 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self.assertIn(b'type="error"', reply)
     self.assertIn(b'id="p1"', reply)
     self.assertIn(b"resource-constraint", reply)
-    self.assertEqual(self._observations[1], b"SILENT")
+    # The error-type presence receives no reply at all: no rejection condition reaches the wire while
+    # the stream stays open.
+    self.assertNotIn(b"resource-constraint", self._observations[1])
     self.assertEqual(self._dispatched, ["fine-p"])
 
   async def test_unusable_from_address_skips_the_reply_and_keeps_the_stream(self) -> None:
     # A from address slixmpp's JID parser refuses cannot be answered (module docstring): the verdict
-    # stands, only the reply is skipped, and the stream continues with the next stanza.
+    # stands, the reply is skipped before it is built, and the stream continues with the next stanza.
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send("<message xmlns='jabber:client' from='@invalid' id='bad-jid'><body>")
       await peer.send("y" * 600)
       await peer.send("</body></message>")
-      try:
-        await peer.read_until_close(wait_seconds=1.0)
-        self._observations.append(b"STREAM-CLOSED")
-      except TimeoutError:
-        self._observations.append(b"SILENT")
+      self._observations.append(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-bad", "fine-bad"))
 
     server = await self.start_server(post_bind=scenario)
@@ -430,7 +485,10 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self._attach_recorder()
     self._release.set()
     await self._wait_for_dispatch(1)
-    self.assertEqual(self._observations, [b"SILENT"])
+    # No reply reaches the wire in any form: the unusable from is validated before the reply is built,
+    # so slixmpp cannot serialize the raw string as the reply's to.
+    self.assertNotIn(b"resource-constraint", self._observations[0])
+    self.assertNotIn(b"<message", self._observations[0])
     self.assertEqual(self._dispatched, ["fine-bad"])
 
   async def test_fromless_violating_stanza_is_dropped_without_a_reply(self) -> None:
@@ -439,11 +497,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(f"<message xmlns='jabber:client' id='no-from'><body>{'y' * 600}</body></message>")
-      try:
-        await peer.read_until_close(wait_seconds=1.0)
-        self._observations.append(b"STREAM-CLOSED")
-      except TimeoutError:
-        self._observations.append(b"SILENT")
+      self._observations.append(await peer.read_for(1.0))
       await peer.send(self._good_message("ok-nofrom", "fine-nofrom"))
 
     server = await self.start_server(post_bind=scenario)
@@ -451,7 +505,9 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self._attach_recorder()
     self._release.set()
     await self._wait_for_dispatch(1)
-    self.assertEqual(self._observations, [b"SILENT"])
+    # No reply reaches the wire: a fromless stanza has no answerable origin.
+    self.assertNotIn(b"resource-constraint", self._observations[0])
+    self.assertNotIn(b"<message", self._observations[0])
     self.assertEqual(self._dispatched, ["fine-nofrom"])
 
   async def test_violating_error_stanza_gets_no_reply_and_the_stream_continues(self) -> None:
@@ -463,11 +519,7 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
         "<message xmlns='jabber:client' type='error' from='srv.unit.test/f' id='err1'>"
         f"<body>{big_error_body}</body></message>"
       )
-      try:
-        await peer.read_until_close(wait_seconds=1.0)
-        self._observations.append(b"STREAM-CLOSED")
-      except TimeoutError:
-        self._observations.append(b"SILENT")
+      self._observations.append(await peer.read_for(1.0))
       await peer.send(self._good_message("ok3", "fine"))
 
     server = await self.start_server(post_bind=scenario)
@@ -475,30 +527,33 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self._attach_recorder()
     self._release.set()
     await self._wait_for_dispatch(1)
-    self.assertEqual(self._observations, [b"SILENT"])
+    # No reply reaches the wire: an error is a completed exchange (docs/20).
+    self.assertNotIn(b"resource-constraint", self._observations[0])
+    self.assertNotIn(b"<message", self._observations[0])
     self.assertEqual(self._dispatched, ["fine"])
 
-  async def test_violating_iq_get_is_answered_and_iq_result_is_not(self) -> None:
+  async def test_violating_iq_get_is_answered_while_result_and_error_are_not(self) -> None:
     async def scenario(peer: _ScriptedPeer) -> None:
       await self._release.wait()
       await peer.send(f"<iq xmlns='jabber:client' type='get' id='g1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
       self._observations.append(await peer.take_until(b"</iq>"))
       await peer.send(f"<iq xmlns='jabber:client' type='result' id='r1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
-      try:
-        await peer.read_until_close(wait_seconds=1.0)
-        self._observations.append(b"STREAM-CLOSED")
-      except TimeoutError:
-        self._observations.append(b"SILENT")
+      self._observations.append(await peer.read_for(1.0))
+      await peer.send(f"<iq xmlns='jabber:client' type='error' id='e1' from='srv.unit.test/f'><q>{'x' * 800}</q></iq>")
+      self._observations.append(await peer.read_for(1.0))
 
     server = await self.start_server(post_bind=scenario)
     await self._client_for(server).connect()
     self._release.set()
-    await asyncio.sleep(1.5)
-    reply, after_result = self._observations
+    await self._wait_for_observations(3)
+    reply, result_window, error_window = self._observations
     self.assertIn(b'type="error"', reply)
     self.assertIn(b'id="g1"', reply)
     self.assertIn(b"resource-constraint", reply)
-    self.assertEqual(after_result, b"SILENT")
+    # Results and errors are completed exchanges: no reply bytes reach the wire for either (module
+    # docstring; docs/20: never answer an error with an error).
+    self.assertNotIn(b"resource-constraint", result_window)
+    self.assertNotIn(b"resource-constraint", error_window)
 
   async def test_undefined_entity_closes_the_stream_with_not_well_formed(self) -> None:
     # The stock slixmpp branch (module docstring): an undefined entity is a framing violation, answered
@@ -541,6 +596,51 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self._release.set()
     await self._wait_for_observations(1)
     self.assertIn(b"<stream:error", self._observations[0])
+    self.assertIn(b"resource-constraint", self._observations[0])
+
+  async def test_coalesced_terminated_over_budget_stanzas_are_replied_and_the_stream_continues(self) -> None:
+    # Regression for the parse allowance under transport coalescing (module docstring): one chunk
+    # carrying two terminated over-budget stanzas beyond the allowance bills each stanza to itself —
+    # both replies go out and the stream survives; the chunk is never condemned as a whole.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await self._release.wait()
+      big = "<message xmlns='jabber:client' from='srv.unit.test/f' id='co-{}'><body>{}</body></message>"
+      await peer.send(big.format("a", "x" * 800) + big.format("b", "x" * 800))
+      first = await peer.take_until(b"</message>")
+      second = await peer.take_until(b"</message>")
+      self._observations.append(first + second)
+      await peer.send(self._good_message("ok-co", "fine-co"))
+
+    server = await self.start_server(post_bind=scenario)
+    await self._client_for(server).connect()
+    self._attach_recorder()
+    self._release.set()
+    await self._wait_for_dispatch(1)
+    self.assertEqual(self._observations[0].count(b"resource-constraint"), 2)
+    # The rejected stanzas produced no partial event; the follow-up stanza proves the stream lived on.
+    self.assertEqual(self._dispatched, ["fine-co"])
+
+  async def test_the_stream_error_is_written_once_inside_the_teardown_window(self) -> None:
+    # The close latch (module docstring): after the admission close, bytes arriving inside slixmpp's
+    # teardown window re-enter nothing — exactly one stream error and one footer reach the wire.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await self._release.wait()
+      await peer.send(f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pump'><body>{'y' * 1100}")
+      await asyncio.sleep(0.3)  # the close and its footer land inside slixmpp's two-second teardown window
+      for _ in range(2):
+        try:
+          await peer.send("z" * 400)
+        except ConnectionError, OSError:
+          break
+        await asyncio.sleep(0.1)
+      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+
+    server = await self.start_server(post_bind=scenario)
+    await self._client_for(server).connect()
+    self._release.set()
+    await self._wait_for_observations(1)
+    self.assertEqual(self._observations[0].count(b"<stream:error"), 1)
+    self.assertEqual(self._observations[0].count(b"</stream:stream>"), 1)
     self.assertIn(b"resource-constraint", self._observations[0])
 
   async def test_prolog_dtd_attack_closes_with_restricted_xml(self) -> None:

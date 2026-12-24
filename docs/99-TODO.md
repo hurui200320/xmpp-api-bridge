@@ -176,12 +176,26 @@ integration-counted bridge code driven against the real broker; the former no-da
 same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
 
 The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
-`nats_io` wrapper counted, and Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver, raising it to 50%
-(`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
+`nats_io` wrapper counted, Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver and raised it to 50%, and
+Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to the newly measured
+55% (`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
 waits for the `xmpp/` wrapper to register the slixmpp-omemo plugin, and the probe listener for its own suite).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
+
+## Upstream slixmpp Stream-Error Serializer Defect
+
+slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix-mapping block, so every
+top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
+prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
+serializer for its own stream-error closes by writing the RFC 6120 element raw
+(`src/xmpp_api_bridge/xmpp/admission.py`, `_close_stream_with_error`); slixmpp's stock parse-error close still
+goes through the broken serializer.
+
+Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
+in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
+form.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 

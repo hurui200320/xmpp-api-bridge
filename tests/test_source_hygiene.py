@@ -45,7 +45,8 @@ class SourceXmlHygieneTest(unittest.TestCase):
     self.assertEqual(offenders, [], "forbidden xml-package imports under src/")
 
   def test_the_gate_covers_every_source_file(self) -> None:
-    # The scan must never silently scan an empty tree (a moved src/ layout would pass vacuously).
+    # The scan must never silently scan an empty tree (a moved src/ layout would pass vacuously). The
+    # canary is a file-count floor plus the package root, not a single file name a rename would break.
     scanned = list(_SRC_ROOT.rglob("*.py"))
-    self.assertGreater(len(scanned), 0)
-    self.assertTrue(any(path.name == "admission.py" for path in scanned))
+    self.assertGreaterEqual(len(scanned), 5)
+    self.assertTrue(any("xmpp_api_bridge" in path.parts for path in scanned))

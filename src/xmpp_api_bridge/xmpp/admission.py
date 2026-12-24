@@ -56,12 +56,17 @@ Enforcement shape (decisions recorded here once):
   measured span (the prefix already appears in the span through the opening tag and its required
   declaration), so an adversarial prefix can under-count by at most that prefix's length — bounded by
   the budget itself because the declaration must fit inside the span.
-- An open stanza may keep consuming for at most ``_PARSE_ALLOWANCE`` times ``max_stanza_bytes`` past its
-  own opening tag (the parse allowance), and the same bound applies to the framing gap between stanzas:
-  a terminated over-budget stanza receives its stanza error reply and the stream survives, while an
-  unterminated or endlessly pumped one cannot be buffered indefinitely, so the bridge abandons framing
-  with a ``resource-constraint`` stream error (docs/20: close the stream when safe framing cannot
-  continue) instead of growing memory without bound.
+- The parse allowance bounds the two shapes that could otherwise buffer without bound, and it is evaluated
+  on parsed state after each event drain, never on raw chunk sizes: an open stanza may keep consuming for
+  at most ``_PARSE_ALLOWANCE`` times ``max_stanza_bytes`` past its own opening tag, and the framing gap
+  since the last accounted boundary is bounded by the same amount. Because the gate reads boundaries the
+  parser has already produced, a coalesced transport chunk is billed to the stanzas it actually contains —
+  a terminated over-budget stanza receives its stanza error reply and the stream survives even when it
+  shares a chunk with its neighbors. An open stanza or a framing gap that grows past the allowance (an
+  endlessly pumped or unterminated stanza, junk that never forms a boundary) cannot be attributed safely,
+  so the bridge abandons framing with a ``resource-constraint`` stream error (docs/20: close the stream
+  when safe framing cannot continue) instead of growing memory without bound; from that verdict on, the
+  parser is terminal and no later chunk resumes the abandoned parse.
 - ``max_depth`` counts nesting inside the stanza (the stanza root is depth 1); ``max_attributes`` counts
   the total attributes over all elements of the stanza; ``max_extensions`` counts the direct children of
   the stanza root. The first violation wins.
@@ -91,16 +96,17 @@ from typing import Protocol, cast
 from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import DefusedXMLParser
 from slixmpp import ET, ClientXMPP
-from slixmpp.jid import InvalidJID
+from slixmpp.jid import JID, InvalidJID
 from slixmpp.stanza import Iq, Message, Presence
 
 from xmpp_api_bridge.config import InboundXmlBudgets
 
 _LOGGER = logging.getLogger(__name__)
 
-# The parse allowance (module docstring): after a stanza is condemned, the bridge keeps reading at most
-# this multiple of ``max_stanza_bytes`` to locate its boundary, then abandons framing. Two budgets keep a
-# terminated over-budget stanza answerable while bounding the memory of an unterminated one.
+# The parse allowance (module docstring): an open stanza's span past its own opening tag and the framing
+# gap since the last accounted boundary may each grow to this multiple of ``max_stanza_bytes`` before the
+# bridge abandons framing. Two budgets keep a terminated over-budget stanza answerable while bounding the
+# memory of an unterminated or endlessly pumped one.
 _PARSE_ALLOWANCE = 2
 
 # The inert dispatch substitute for condemned stanzas (module docstring): a tag in a namespace slixmpp has
@@ -220,9 +226,10 @@ class _SecuredStreamParser:
 
   slixmpp 1.18 touches its parser only through ``init_parser`` (construction), ``feed`` and
   ``read_events`` (xmlstream.py ``data_received``); this class reproduces that surface over the defused
-  composition. The parse-allowance gate in ``feed`` acts on the last-known stanza boundary because feed
-  runs before its bytes' events are consumed; the per-element gates and the byte-exact stanza bill act
-  on the events themselves (module docstring for the attribution rules).
+  composition. The per-element gates and the byte-exact stanza bill act on the events themselves, and the
+  parse-allowance gate acts on the parsed state after each event drain (the ``finally`` of
+  ``read_events``), so a coalesced transport chunk is billed to the stanzas it contains rather than to the
+  region as a whole (module docstring for the attribution rules and the allowance semantics).
   """
 
   def __init__(self, budgets: InboundXmlBudgets) -> None:
@@ -243,27 +250,24 @@ class _SecuredStreamParser:
     self._attribute_total = 0
     self._child_count = 0
     self._addressing = _StanzaAddressing(name="", stanza_type=None, stanza_id=None, from_addr=None)
-    self._pending_rejection: StanzaRejection | None = None
+    # Every stanza condemned since the last drain; data_received replies to each in order.
+    self._pending_rejections: deque[StanzaRejection] = deque()
+    # _fatal is the single-shot verdict data_received pops; _framing_abandoned is terminal: once the
+    # allowance is violated, no later chunk resumes the abandoned parse.
     self._fatal = False
+    self._framing_abandoned = False
 
   def feed(self, data: bytes | str) -> None:
     """Feed one transport chunk; DTD and entity rejections propagate, budget verdicts accumulate."""
-    if self._fatal:
+    if self._framing_abandoned:
       # Framing was abandoned (module docstring, parse allowance); slixmpp still drains the transport
-      # until its teardown lands, and none of it may grow the condemned parse.
+      # until its teardown lands, and none of it may resume the condemned parse.
       return
     if isinstance(data, str):
       # The transport normally delivers bytes; a str arrival is encoded so the byte accounting stays
       # exact and the underlying parser always sees bytes.
       data = data.encode()
     self._fed_total += len(data)
-    # The parse-allowance gate (module docstring): the open stanza bills from its own opening tag, and
-    # the framing gap between stanzas bills from the last accounted boundary. Before the stream root
-    # there is only the declaration-sized prolog, which the same gate bounds.
-    region_start = self._open_stanza_start if self._open_stanza_start is not None else self._consumed_through
-    if region_start >= 0 and self._fed_total - region_start > _PARSE_ALLOWANCE * self._budgets.max_stanza_bytes:
-      self._fatal = True
-      return
     self._underlying.feed(data)
 
   def read_events(self) -> Iterator[tuple[str, ET.Element]]:
@@ -271,13 +275,35 @@ class _SecuredStreamParser:
     # The parser subscribes to "start"/"end" only, so every queued event is a (kind, element) pair; the
     # other members of the stubbed event union belong to comment/PI events this parser never requests.
     events = cast("Iterator[tuple[str, ET.Element]]", self._underlying.read_events())
-    for event, element in events:
-      yield (event, self._track(event, element))
+    try:
+      for event, element in events:
+        yield (event, self._track(event, element))
+    finally:
+      # Runs on normal exhaustion (slixmpp drains fully in each data_received) and on mid-iteration
+      # abandonment (a stream footer aborts slixmpp's loop; the check then runs at generator close,
+      # where the terminal parse is already being discarded).
+      self._enforce_allowance_after_drain()
+
+  def _enforce_allowance_after_drain(self) -> None:
+    """The parse-allowance gate (module docstring), evaluated on parsed state after each event drain.
+
+    Complete stanzas in the fed chunks have advanced the accounting boundary by drain time, so a
+    coalesced transport chunk is billed to its own stanzas and framing gaps; the allowance then bounds
+    only the shapes without a boundary: an open stanza's growing span, or the gap of bytes that never
+    formed one.
+    """
+    if self._framing_abandoned:
+      return
+    region_start = self._open_stanza_start if self._open_stanza_start is not None else self._consumed_through
+    if region_start >= 0 and self._fed_total - region_start > _PARSE_ALLOWANCE * self._budgets.max_stanza_bytes:
+      self._fatal = True
+      self._framing_abandoned = True
 
   def take_rejection(self) -> StanzaRejection | None:
-    """Pop the verdict of the last condemned stanza, if one completed since the previous call."""
-    rejection, self._pending_rejection = self._pending_rejection, None
-    return rejection
+    """Pop the verdict of the oldest stanza condemned since the previous call, if any."""
+    if not self._pending_rejections:
+      return None
+    return self._pending_rejections.popleft()
 
   def take_stream_fatal(self) -> bool:
     """Pop the framing-abandoned verdict, if the parse allowance was exceeded since the previous call."""
@@ -347,12 +373,14 @@ class _SecuredStreamParser:
       self._consumed_through = self._fed_total
     if violation is None:
       return element
-    self._pending_rejection = StanzaRejection(
-      reason=violation,
-      name=self._addressing.name,
-      stanza_type=self._addressing.stanza_type,
-      stanza_id=self._addressing.stanza_id,
-      from_addr=self._addressing.from_addr,
+    self._pending_rejections.append(
+      StanzaRejection(
+        reason=violation,
+        name=self._addressing.name,
+        stanza_type=self._addressing.stanza_type,
+        stanza_id=self._addressing.stanza_id,
+        from_addr=self._addressing.from_addr,
+      )
     )
     return ET.Element(_VETOED_TAG)
 
@@ -385,15 +413,25 @@ class AdmissionClientXMPP(ClientXMPP):
     # Installed by init_parser before any data can arrive; asyncio delivers no data callback before
     # connection_made, which is where slixmpp builds its parser.
     self._admission: _SecuredStreamParser | None = None
+    # Set by the first stream-error close; data_received then drops everything (see init_parser for the
+    # per-stream reset).
+    self._closing = False
 
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream
     self._admission = _SecuredStreamParser(self._budgets)
+    # A fresh stream also clears the close latch: _closing is set only by an admission close, a closed
+    # stream never restarts, and a reconnect builds a new stream on the same client object.
+    self._closing = False
     # The parser slot is duck-typed: slixmpp 1.18 only calls feed/read_events on it (xmlstream.py
     # data_received); the base class annotation names ET.XMLPullParser, which this wrapper is not.
     self.parser = self._admission  # pyright: ignore[reportAttributeAccessIssue]
 
   def data_received(self, data: bytes | str) -> None:
+    if self._closing:
+      # A stream-error close already ran; bytes arriving inside slixmpp's teardown window must not
+      # re-enter the abandoned parse or produce a second stream error behind the footer.
+      return
     admission = self._admission
     try:
       super().data_received(data)
@@ -411,8 +449,10 @@ class AdmissionClientXMPP(ClientXMPP):
     if admission.take_stream_fatal():
       self._close_stream_with_error("resource-constraint", "an inbound stanza exceeded the parse allowance")
       return
-    rejection = admission.take_rejection()
-    if rejection is not None:
+    while True:
+      rejection = admission.take_rejection()
+      if rejection is None:
+        break
       self._reply_rejection(rejection)
 
   def _close_stream_with_error(self, condition: str, detail: str) -> None:
@@ -422,7 +462,10 @@ class AdmissionClientXMPP(ClientXMPP):
     elements: a duplicated prefix-mapping block in ``tostring`` (xmlstream/tostring.py) emits every
     StreamError — including its own stock parse errors — as a malformed ``<stream:stream:error>``.
     The bridge writes the RFC 6120 element directly; the condition set is fixed and the detail goes
-    to the log only, so no dynamic content is serialized. ``disconnect`` rather than ``abort``:
+    to the log only, so no dynamic content is serialized. ``data_received`` drops every byte after the
+    first close (the ``_closing`` latch): slixmpp's teardown window keeps the transport open, and
+    neither a repeated violation nor leftover chunks may write a second stream error behind the footer.
+    ``disconnect`` rather than ``abort``:
     ``transport.write`` buffers, and an immediate ``abort`` discards those bytes before they flush;
     ``disconnect`` flushes them together with its footer and bounds the wait with its own abort
     fallback, the same shape as the stock parse-error close.
@@ -449,11 +492,31 @@ class AdmissionClientXMPP(ClientXMPP):
         rejection.reason.value,
       )
       return
+    try:
+      # slixmpp parses JIDs lazily on attribute reads and never on the send path, so an unusable from
+      # would otherwise reach the wire verbatim as the reply's to (module docstring: unusable origins).
+      JID(rejection.from_addr)
+    except InvalidJID:
+      _LOGGER.warning(
+        "rejected inbound %s stanza (%s) carries an unusable from address %r; dropped without a reply",
+        rejection.name,
+        rejection.reason.value,
+        rejection.from_addr,
+      )
+      return
+    _LOGGER.warning(
+      "rejected inbound %s stanza (%s) from %s",
+      rejection.name,
+      rejection.reason.value,
+      rejection.from_addr,
+    )
     if rejection.name == "iq":
-      # Only a request may be answered: results and errors are completed exchanges (docs/20: never
-      # answer an error with an error). make_iq_error fills the error payload itself; its slixmpp
-      # signature is untyped (xmpp wrapper convention: targeted ignores at the seam), so the result
-      # is narrowed with an explicit cast.
+      if rejection.stanza_type not in ("get", "set"):
+        # Only a request may be answered: results and errors are completed exchanges (docs/20: never
+        # answer an error with an error).
+        return
+      # make_iq_error fills the error payload itself; its slixmpp signature is untyped (xmpp wrapper
+      # convention: targeted ignores at the seam), so the result is narrowed with an explicit cast.
       iq_reply = cast(
         "Iq",
         self.make_iq_error(  # pyright: ignore[reportUnknownMemberType]
@@ -488,8 +551,6 @@ class AdmissionClientXMPP(ClientXMPP):
     """Send a prepared rejection reply; a send racing a closing transport keeps the verdict standing."""
     try:
       reply.send()  # pyright: ignore[reportUnknownMemberType] — Iq.send's slixmpp signature is untyped
-    except InvalidJID as exc:
-      _LOGGER.warning("rejected stanza carries an unusable from address %r: %s", from_addr, exc)
     except Exception as exc:  # the reply raced a closing transport; the rejection verdict stands
       _LOGGER.warning("rejection reply for %s could not be delivered: %s", from_addr, exc)
 

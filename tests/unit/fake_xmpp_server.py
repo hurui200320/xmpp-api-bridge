@@ -139,6 +139,27 @@ class _ScriptedPeer:
         return bytes(accumulated)
       accumulated += chunk
 
+  async def read_for(self, wait_seconds: float) -> bytes:
+    """Collect every byte received within the window (EOF ends the wait early) and return it.
+
+    Unlike ``read_until_close`` this keeps the received bytes when the window expires instead of
+    discarding them with the timeout, so a scenario can assert on the exact wire output — or its
+    absence — while the stream stays open.
+    """
+    accumulated = bytearray()
+    deadline = asyncio.get_running_loop().time() + wait_seconds
+    while True:
+      remaining = deadline - asyncio.get_running_loop().time()
+      if remaining <= 0:
+        return bytes(accumulated)
+      try:
+        chunk = await asyncio.wait_for(self.reader.read(4096), timeout=remaining)
+      except TimeoutError:
+        return bytes(accumulated)
+      if not chunk:
+        return bytes(accumulated)
+      accumulated += chunk
+
 
 def _extract_attribute(block: bytes, name: bytes) -> str:
   match = re.search(re.escape(name) + rb'="([^"]+)"', block)
