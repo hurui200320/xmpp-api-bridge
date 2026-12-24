@@ -19,8 +19,10 @@ from xmpp_api_bridge.config import (
   BridgeConfig,
   ConfigurationError,
   InitialPresenceMode,
+  SaslMechanism,
   StorageConfig,
   TlsMode,
+  XmppConfig,
   load_config,
 )
 
@@ -154,6 +156,11 @@ class ValidConfigTest(ConfigTestCase):
     config = load_config(self.write_config(_MINIMAL_TOML))
     self.assertIs(config.initial_presence_mode, InitialPresenceMode.BRIDGE)
     self.assertIs(config.xmpp.tls_mode, TlsMode.STARTTLS)
+    self.assertIsNone(config.xmpp.resource)
+    self.assertIsNone(config.xmpp.tls_ca_file)
+    self.assertIsNone(config.xmpp.host)
+    self.assertIsNone(config.xmpp.port)
+    self.assertIsNone(config.xmpp.sasl_mechanism)
     self.assertEqual(config.probe.max_request_bytes, 8192)
     self.assertEqual(config.probe.max_header_count, 64)
     self.assertEqual(config.probe.read_timeout_seconds, 5.0)
@@ -214,12 +221,14 @@ class MalformedValuesTest(ConfigTestCase):
     message = self.load_failure(self.write_config(_MINIMAL_TOML.replace(old, new)))
     self.assertIn(needle, message)
 
-  def test_jid_without_domain(self) -> None:
-    self.assert_rejected('jid = "bot@example.com"', 'jid = "no-at-sign"', "jid must be")
+  def test_jid_rejects_nul_bytes(self) -> None:
+    # The only jid check at configuration load: hygiene, not grammar (module docstring, "Validation layering").
+    self.assert_rejected('jid = "bot@example.com"', 'jid = "a\\u0000b@example.com"', "must not contain NUL bytes")
 
-  def test_jid_part_over_1023_bytes(self) -> None:
-    oversized = "a" * 1024
-    self.assert_rejected('jid = "bot@example.com"', f'jid = "{oversized}@example.com"', "1023 bytes")
+  def test_xmpp_password_rejects_nul_bytes(self) -> None:
+    # SASLprep refuses NUL in credentials, so slixmpp would disconnect silently on such a value
+    # (docs/99-TODO.md); rejecting it at load keeps the failure typed and actionable.
+    self.assert_rejected('password = "${XAB_TEST_PASSWORD}"', 'password = "a\\u0000b"', "must not contain NUL bytes")
 
   def test_expected_stream_charset(self) -> None:
     self.assert_rejected(
@@ -237,6 +246,25 @@ class MalformedValuesTest(ConfigTestCase):
       'servers = ["nats://my host"]',
       "must not contain whitespace",
     )
+
+  def test_server_url_rejects_nul_bytes(self) -> None:
+    # Uniform NUL-byte hygiene (module docstring); the message omits the URL because a NUL would
+    # render into the redacted host text.
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["nats://a\\u0000b:4222"]',
+      "must not contain NUL bytes",
+    )
+
+  def test_nats_credentials_reject_nul_bytes(self) -> None:
+    # Uniform NUL-byte hygiene (module docstring): a NUL is never meaningful in a credential.
+    for field in ("user", "password", "token"):
+      with self.subTest(field=field):
+        self.assert_rejected(
+          'expected_stream = "XMPP_EVENTS"',
+          f'expected_stream = "XMPP_EVENTS"\n{field} = "a\\u0000b"',
+          "must not contain NUL bytes",
+        )
 
   def test_server_url_with_unknown_scheme(self) -> None:
     self.assert_rejected(
@@ -655,6 +683,118 @@ class DirectModelTest(ConfigTestCase):
 
   def test_state_dir_accepts_absolute_path(self) -> None:
     self.assertEqual(StorageConfig(state_dir="/var/lib/state").state_dir, "/var/lib/state")
+
+
+class XmppConnectSettingsTest(ConfigTestCase):
+  """resource, tls_ca_file, host/port, and sasl_mechanism connect settings (issue #12)."""
+
+  def _with_xmpp_line(self, line: str) -> str:
+    return _MINIMAL_TOML.replace('password = "${XAB_TEST_PASSWORD}"', f'password = "${{XAB_TEST_PASSWORD}}"\n{line}')
+
+  def assert_xmpp_rejected(self, line: str, needle: str) -> None:
+    message = self.load_failure(self.write_config(self._with_xmpp_line(line)))
+    self.assertIn(needle, message)
+
+  def test_resource_is_accepted(self) -> None:
+    config = load_config(self.write_config(self._with_xmpp_line('resource = "bridge"')))
+    self.assertEqual(config.xmpp.resource, "bridge")
+
+  def test_resource_is_passed_through_unvalidated(self) -> None:
+    # The resourcepart grammar is slixmpp's (module docstring, "Validation layering"); configuration
+    # round-trips the value as-is, and a value the parser rejects surfaces at connect time instead.
+    for resource in ("has space", "re@source", "re/source"):
+      with self.subTest(resource=resource):
+        config = load_config(self.write_config(self._with_xmpp_line(f'resource = "{resource}"')))
+        self.assertEqual(config.xmpp.resource, resource)
+
+  def test_resource_conflicts_with_jid_resource(self) -> None:
+    toml = self._with_xmpp_line('resource = "bridge"').replace(
+      'jid = "bot@example.com"', 'jid = "bot@example.com/bridge"'
+    )
+    self.assertIn("either jid's resource or resource", self.load_failure(self.write_config(toml)))
+
+  def test_resource_rejects_nul_bytes(self) -> None:
+    self.assert_xmpp_rejected('resource = "a\\u0000b"', "must not contain NUL bytes")
+
+  def test_tls_ca_file_requires_absolute_path(self) -> None:
+    self.assert_xmpp_rejected('tls_ca_file = "ca.pem"', "must be an absolute path")
+
+  def test_tls_ca_file_rejects_nul_bytes(self) -> None:
+    self.assert_xmpp_rejected('tls_ca_file = "a\\u0000b"', "must not contain NUL bytes")
+
+  def test_tls_ca_file_conflicts_with_disabled_tls(self) -> None:
+    toml = self._with_xmpp_line('tls_ca_file = "/etc/ca.pem"\ntls_mode = "DISABLED"')
+    self.assertIn("no effect with tls_mode DISABLED", self.load_failure(self.write_config(toml)))
+
+  def test_host_without_port_is_rejected(self) -> None:
+    self.assert_xmpp_rejected('host = "xmpp.example.com"', "set together")
+
+  def test_port_without_host_is_rejected(self) -> None:
+    self.assert_xmpp_rejected("port = 5222", "set together")
+
+  def test_host_and_port_are_accepted(self) -> None:
+    toml = self._with_xmpp_line('host = "xmpp.example.com"\nport = 5222')
+    config = load_config(self.write_config(toml))
+    self.assertEqual(config.xmpp.host, "xmpp.example.com")
+    self.assertEqual(config.xmpp.port, 5222)
+
+  def test_host_rejects_nul_bytes(self) -> None:
+    self.assert_xmpp_rejected('host = "a\\u0000b"', "must not contain NUL bytes")
+
+  def test_host_is_passed_through_to_the_resolver(self) -> None:
+    # The endpoint grammar is the platform resolver's (module docstring, "Validation layering"):
+    # configuration round-trips the value as-is, including spellings a home-grown hostname grammar
+    # would reject, and an unusable value surfaces as a connect-time timeout naming the endpoint.
+    for host in (
+      "localhost",
+      "xmpp.example.com",
+      "127.0.0.1",
+      "::1",
+      "2001:db8::1",
+      "1.2.3",
+      "xmpp_server.example.com",
+    ):
+      with self.subTest(host=host):
+        config = load_config(self.write_config(self._with_xmpp_line(f'host = "{host}"\nport = 5222')))
+        self.assertEqual(config.xmpp.host, host)
+
+  def test_port_bounds(self) -> None:
+    self.assert_xmpp_rejected("port = 0", "port")
+    self.assert_xmpp_rejected("port = 65536", "port")
+
+  def test_sasl_mechanism_is_accepted(self) -> None:
+    config = load_config(self.write_config(self._with_xmpp_line('sasl_mechanism = "SCRAM-SHA-256"')))
+    self.assertIs(config.xmpp.sasl_mechanism, SaslMechanism.SCRAM_SHA_256)
+
+  def test_explicit_none_connect_settings_are_accepted(self) -> None:
+    # An explicit None is the documented "unset" spelling: the Optional-field validators run on a
+    # provided None like any other value (components construct the models directly), so the unset
+    # branch of each validator must hold.
+    config = XmppConfig(
+      jid="bot@example.com",
+      password=SecretStr("secret"),
+      resource=None,
+      tls_ca_file=None,
+      host=None,
+      port=None,
+      sasl_mechanism=None,
+    )
+    self.assertIsNone(config.resource)
+    self.assertIsNone(config.tls_ca_file)
+    self.assertIsNone(config.host)
+    self.assertIsNone(config.port)
+    self.assertIsNone(config.sasl_mechanism)
+
+  def test_sasl_mechanism_outside_allowlist_is_rejected(self) -> None:
+    self.assert_xmpp_rejected('sasl_mechanism = "OAUTHBEARER"', "SCRAM-SHA-256")
+
+  def test_scram_mechanism_with_disabled_tls_is_rejected(self) -> None:
+    # SCRAM is TLS-only in every mode (SaslMechanism): the contradiction is rejected at
+    # configuration load instead of surfacing as a connect-time authentication failure.
+    for mechanism in ("SCRAM-SHA-256", "SCRAM-SHA-1"):
+      with self.subTest(mechanism=mechanism):
+        toml = self._with_xmpp_line(f'sasl_mechanism = "{mechanism}"\ntls_mode = "DISABLED"')
+        self.assertIn("require transport TLS", self.load_failure(self.write_config(toml)))
 
 
 if __name__ == "__main__":

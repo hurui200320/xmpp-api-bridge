@@ -30,13 +30,34 @@ Keys mirror the Python field names of the frozen value objects below. Non-string
 boolean, datetime) are taken literally; string leaves are expanded first and then coerced by pydantic's regular
 rules, so ``listen_port = "${PROBE_PORT}"`` with ``PROBE_PORT=8080`` parses as the integer ``8080``.
 
+Validation layering
+===================
+
+Configuration validates only the bridge's own rules: cross-field consistency (field pairing, conflicts,
+allowlist combinations) and surface semantics (absolute paths, port bounds, credential presence), plus a
+uniform NUL-byte hygiene rule for string values. It never re-implements the grammar of the executing layer:
+the JID and resourcepart grammar belongs to slixmpp's parser, which enforces it at connect time through the
+typed errors of the ``xmpp`` wrapper; a connect-endpoint ``host`` string is used as-is against the platform
+resolver, whose accepted grammar is platform-dependent; and TLS trust material is validated by the TLS stack
+when the connect builds its context. An operator mistake such as a typo therefore fails at connect with a
+typed error instead of at configuration load, and the bridge only guarantees that its own logic never
+misinterprets a configuration value. Duplicating an executing layer's grammar at this boundary would create
+a second authority that drifts from the first, rejecting values the layer accepts and accepting values it
+rejects.
+
 Configuration surface
 =====================
 
 - top level: ``bridge_id`` (required, must match ``[A-Za-z0-9_-]+``) and ``initial_presence_mode`` (required,
   ``BRIDGE`` or ``CLIENT`` per 30-NATS-RPC.md);
 - ``[xmpp]``: ``jid`` (required), ``password`` (required), ``tls_mode`` (``STARTTLS`` default, ``DIRECT_TLS``,
-  or ``DISABLED``);
+  or ``DISABLED``), ``resource`` (optional resourcepart for resource binding; conflicts with a resource embedded in
+  ``jid``), ``tls_ca_file`` (optional absolute path of a PEM CA bundle that replaces the system trust store; rejected
+  together with ``tls_mode = "DISABLED"``), ``host`` and ``port`` (optional explicit connect endpoint, both or
+  neither; ``host`` is used as-is against the platform resolver, per "Validation layering"; when unset, address
+  selection delegates to slixmpp's SRV discovery per the ``xmpp`` package docstring), and ``sasl_mechanism``
+  (optional pinned SASL mechanism, ``SaslMechanism``; SCRAM mechanisms are rejected together with
+  ``tls_mode = "DISABLED"``);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -65,7 +86,7 @@ errors never contain input values. Server URLs may carry credentials as ``user:p
 stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
 any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
-Public API: ``TlsMode``, ``InitialPresenceMode``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
 ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
 ``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token charset
 of 20-NATS-Producer.md, shared with ``nats_io.validation``).
@@ -93,14 +114,10 @@ _ENV_FILE_VARIABLE = "XAB_CONFIG"
 BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # The expected stream name is an opaque identifier; the bridge deliberately reuses the same conservative charset.
 _STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
-# Light RFC 7622 syntax check only; PRECIS normalization stays with the XMPP layer at connect time.
-_JID_PATTERN = re.compile(r"[^@/\s]+@[^@/\s]+(?:/[^@/\s]+)?")
 _REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WHITESPACE_PATTERN = re.compile(r"\s")
 # Scheme-shaped guard for _redact_url's degraded display; the full URL rules live in NatsConfig.
 _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
-# RFC 7622 limits each JID part to 1023 bytes.
-_JID_PART_LIMIT = 1023
 
 # Budget ceilings. Byte ceilings bound operator error only: a value at a ceiling can exceed a NATS or JetStream
 # payload limit, so startup stream validation (20-NATS-Producer.md) is the enforcement point for that compatibility.
@@ -134,6 +151,24 @@ class TlsMode(StrEnum):
   DISABLED = "DISABLED"
 
 
+class SaslMechanism(StrEnum):
+  """SASL mechanisms the bridge can pin. The allowlist keeps operator intent predictable: SCRAM
+  mechanisms avoid sending reusable credentials (RFC 7590) and are TLS-only in every mode — XmppConfig
+  rejects a SCRAM pin together with ``tls_mode = "DISABLED"`` at load, and slixmpp's plaintext security
+  policy remains the runtime backstop; PLAIN is the universal fallback and the only mechanism permitted
+  on a plaintext stream (docs/00-Intro.md, transport-TLS opt-out)."""
+
+  SCRAM_SHA_256 = "SCRAM-SHA-256"
+  SCRAM_SHA_1 = "SCRAM-SHA-1"
+  PLAIN = "PLAIN"
+
+
+# SCRAM mechanisms refuse plaintext streams inside slixmpp's SASL security policy (see SaslMechanism), so
+# pinning one with tls_mode DISABLED is a configuration contradiction rejected at load time instead of
+# surfacing as a connect-time authentication failure.
+_SCRAM_MECHANISMS = frozenset((SaslMechanism.SCRAM_SHA_256, SaslMechanism.SCRAM_SHA_1))
+
+
 class InitialPresenceMode(StrEnum):
   """Who sends the first available presence after each fresh, non-resumed XMPP stream (30-NATS-RPC.md)."""
 
@@ -148,23 +183,97 @@ class _FrozenModel(BaseModel):
 
 
 class XmppConfig(_FrozenModel):
-  """XMPP account authentication and transport security."""
+  """XMPP account authentication, transport security, and connect addressing.
+
+  Value validity is delegated to the executing layer (module docstring, "Validation layering"): the JID and
+  resourcepart grammar is slixmpp's, enforced at connect time through the typed errors of the ``xmpp``
+  wrapper, and the ``host`` endpoint string is used as-is against the platform resolver. This model validates
+  only the bridge's own rules: the combinations below (resource versus a JID-embedded resourcepart,
+  ``host``/``port`` pairing, ``tls_ca_file`` and SCRAM pins versus ``tls_mode = "DISABLED"``), the
+  absolute-path requirement for ``tls_ca_file``, and the NUL-byte hygiene rule.
+
+  ``resource`` and the JID-embedded resourcepart are mutually exclusive spellings of the same protocol value,
+  so a configuration may carry either but not both. ``host``/``port`` override address selection as a pair; the
+  unset pair delegates to slixmpp's SRV discovery (see the ``xmpp`` package docstring).
+  """
 
   jid: str
   password: SecretStr = Field(min_length=1)
   tls_mode: TlsMode = TlsMode.STARTTLS
+  resource: str | None = Field(default=None, min_length=1)
+  tls_ca_file: str | None = Field(default=None, min_length=1)
+  host: str | None = Field(default=None, min_length=1)
+  port: int | None = Field(default=None, ge=1, le=65535)
+  sasl_mechanism: SaslMechanism | None = None
 
   @field_validator("jid")
   @classmethod
   def _validate_jid(cls, value: str) -> str:
-    match = _JID_PATTERN.fullmatch(value)
-    if match is None:
-      raise ValueError("jid must be localpart@domainpart or localpart@domainpart/resourcepart without whitespace")
-    localpart, _, remainder = value.partition("@")
-    domainpart, _, resourcepart = remainder.partition("/")
-    if any(len(part.encode()) > _JID_PART_LIMIT for part in (localpart, domainpart, resourcepart)):
-      raise ValueError(f"each JID part must be at most {_JID_PART_LIMIT} bytes")
+    # Hygiene only (module docstring, "Validation layering"): the JID grammar is slixmpp's, and an unusable
+    # value surfaces at connect time as XmppClientError through the xmpp wrapper's InvalidJID mapping.
+    if "\0" in value:
+      raise ValueError("jid must not contain NUL bytes")
     return value
+
+  @field_validator("password")
+  @classmethod
+  def _validate_password(cls, value: SecretStr) -> SecretStr:
+    # SASLprep refuses NUL in credentials, so slixmpp disconnects silently on such a value (the
+    # classified-as-connection-error gap in docs/99-TODO.md); a NUL-bearing password can never
+    # authenticate, so it is rejected here at load instead.
+    if "\0" in value.get_secret_value():
+      raise ValueError("password must not contain NUL bytes")
+    return value
+
+  @field_validator("resource")
+  @classmethod
+  def _validate_resource(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    # Hygiene only (module docstring, "Validation layering"); the resourcepart grammar is slixmpp's.
+    if "\0" in value:
+      raise ValueError("resource must not contain NUL bytes")
+    return value
+
+  @field_validator("tls_ca_file")
+  @classmethod
+  def _validate_tls_ca_file(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    if "\0" in value:
+      raise ValueError("tls_ca_file must not contain NUL bytes")
+    # Surface semantics, not value validation (module docstring, "Validation layering"): a daemon's working
+    # directory is indeterminate, so only an absolute path has a deployment-independent meaning. Readability
+    # and content are the TLS stack's to judge when the connect builds its context (XmppTlsError).
+    if not Path(value).is_absolute():
+      raise ValueError("tls_ca_file must be an absolute path")
+    return value
+
+  @field_validator("host")
+  @classmethod
+  def _validate_host(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    # Hygiene only (module docstring, "Validation layering"); the endpoint string is used as-is against the
+    # platform resolver, whose accepted grammar is platform-dependent and therefore not re-implemented here.
+    # A connect timeout names the configured endpoint (xmpp/client.py), so an unusable value stays traceable.
+    if "\0" in value:
+      raise ValueError("host must not contain NUL bytes")
+    return value
+
+  @model_validator(mode="after")
+  def _validate_combinations(self) -> XmppConfig:
+    _, _, remainder = self.jid.partition("@")
+    _, _, jid_resource = remainder.partition("/")
+    if jid_resource and self.resource is not None:
+      raise ValueError("jid already carries a resourcepart; set either jid's resource or resource, not both")
+    if (self.host is None) != (self.port is None):
+      raise ValueError("host and port must be set together as an explicit connect endpoint, or both unset")
+    if self.tls_ca_file is not None and self.tls_mode is TlsMode.DISABLED:
+      raise ValueError("tls_ca_file has no effect with tls_mode DISABLED; remove it or re-enable transport TLS")
+    if self.tls_mode is TlsMode.DISABLED and self.sasl_mechanism in _SCRAM_MECHANISMS:
+      raise ValueError("SCRAM mechanisms require transport TLS; pin PLAIN or re-enable transport TLS")
+    return self
 
 
 class NatsConfig(_FrozenModel):
@@ -191,6 +300,10 @@ class NatsConfig(_FrozenModel):
     if not value:
       raise ValueError("at least one NATS server URL is required")
     for url in value:
+      if "\0" in url:
+        # Uniform NUL-byte hygiene (module docstring): a NUL would also render into the redacted
+        # host text below, so this message omits the URL detail to keep diagnostics printable.
+        raise ValueError("NATS server URL must not contain NUL bytes")
       if _WHITESPACE_PATTERN.search(url):
         raise ValueError(f"NATS server URL must not contain whitespace: {_redact_url(url)}")
       try:
@@ -212,6 +325,18 @@ class NatsConfig(_FrozenModel):
         raise ValueError(f"NATS server URL has an invalid port: {_redact_url(url)}") from None
     # Wrap the validated URLs so every repr of the configuration stays credential-free (see _RedactedServerUrl).
     return tuple(_RedactedServerUrl(url) for url in value)
+
+  @field_validator("user", "password", "token")
+  @classmethod
+  def _validate_credential_nul(cls, value: str | SecretStr | None) -> str | SecretStr | None:
+    # Uniform NUL-byte hygiene (module docstring): a NUL is never meaningful in a credential and
+    # could corrupt downstream log and protocol renderings, so no NATS credential carries one.
+    if value is None:
+      return None
+    text = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if "\0" in text:
+      raise ValueError("NATS credential must not contain NUL bytes")
+    return value
 
   @field_validator("expected_stream")
   @classmethod

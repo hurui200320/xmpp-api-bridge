@@ -18,8 +18,7 @@ bridge_id = "CHANGE.ME"
 initial_presence_mode = "CHANGE-ME"
 
 [xmpp]
-# Account JID; the resource part is optional (the server assigns one during resource binding).
-# The placeholder is deliberately invalid so an unfilled copy fails loudly.
+# Account JID, localpart@domainpart. The placeholder is deliberately invalid so an unfilled copy fails loudly.
 jid = "CHANGE-ME"
 # Recommended: keep the password in the environment instead of this file.
 password = "${XAB_XMPP_PASSWORD}"
@@ -27,6 +26,21 @@ password = "${XAB_XMPP_PASSWORD}"
 # DISABLED is for isolated deployments only and is strongly discouraged (see docs/00-Intro.md); the bridge
 # warns at startup whenever it runs that way.
 # tls_mode = "STARTTLS"
+# Resourcepart requested during resource binding. Optional: omit it to let the server assign one.
+# Setting this conflicts with embedding a resource in jid; use one spelling, not both.
+# resource = "bridge"
+# Absolute path of a PEM CA bundle used to verify the server certificate instead of the system trust store.
+# Required only for private CAs (for example an internal XMPP server); the system store is used otherwise.
+# tls_ca_file = "/etc/xmpp-api-bridge/ca.pem"
+# Explicit connect endpoint, host and port together (both, or neither). The host string is used as-is
+# against the system resolver (a hostname or an IP address literal; an unusable value fails at connect with
+# a typed error, not at configuration load). When unset, the bridge lets slixmpp
+# discover the server through DNS SRV records (see the src/xmpp_api_bridge/xmpp package docstring).
+# host = "xmpp.example.com"
+# port = 5222
+# Pin one SASL mechanism instead of letting slixmpp negotiate: SCRAM-SHA-256 (recommended), SCRAM-SHA-1,
+# or PLAIN (SCRAM mechanisms require transport TLS). Unset lets slixmpp choose from what the server offers.
+# sasl_mechanism = "SCRAM-SHA-256"
 
 [nats]
 # One or more NATS server URLs using nats:// or tls://.

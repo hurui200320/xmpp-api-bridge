@@ -71,7 +71,20 @@ those callers MUST account for the effective deployment contract.
   default (STARTTLS, or direct TLS per XEP-0368). An operator MAY explicitly disable transport TLS for an isolated
   deployment that protects the path by other means, but this is strongly discouraged: account credentials and stanza
   plaintext then cross the network unencrypted. The bridge emits a clear warning at startup whenever it runs with
-  transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy.
+  transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy. Whenever
+  transport TLS is configured, the XMPP client wrapper verifies that the negotiated session is actually encrypted
+  before accepting it: a server that completes stream negotiation without STARTTLS or Direct TLS produces a
+  transport-TLS failure instead of an authenticated plaintext session. A server that offers no transport TLS at all
+  produces the same transport-TLS failure before authentication is even attempted: slixmpp's SASL security policy
+  refuses every mechanism on a plaintext stream, and the wrapper classifies that refusal as a TLS failure rather
+  than an authentication failure. The wrapper also refuses any session that
+  completed without authentication in every mode: SASL negotiation is mandatory before resource binding, so a
+  server that offers binding without any SASL mechanism produces an authentication failure instead of an
+  unauthenticated session. When transport TLS is disabled, the bridge
+  permits the PLAIN SASL mechanism on the plaintext stream (the XMPP library refuses every mechanism there by
+  default): the account password then crosses the network unprotected by any challenge mechanism, which is part of
+  why the opt-out is strongly discouraged. The SCRAM mechanisms remain TLS-only in every mode; pinning one while
+  transport TLS is disabled is rejected at configuration load.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

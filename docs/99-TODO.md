@@ -155,18 +155,33 @@ diagnostic only and the enum docstring forbids treating the reason as a definiti
 slice must act differently on a permission gap versus a transient outage, split the reason at that point using a
 cause signal the inspection path actually provides, and update the enum and wire seam together.
 
+## XMPP Connect Failure Classification for Credential Preparation
+
+slixmpp's SASL machinery applies SASLprep to the configured credentials and, when a value fails preparation, disconnects
+without firing any SASL event (`feature_mechanisms/mechanisms.py`, `_send_auth`, the `StringPrepError` branch). The
+wrapper therefore classifies such a connect failure through the `disconnected` event as `XmppConnectionError` ("stream
+closed before a session was established", see `on_disconnected` in `src/xmpp_api_bridge/xmpp/client.py`), although the
+operator-actionable cause is the configured JID or password, not the network. NUL-bearing credentials are rejected at
+configuration load (`XmppConfig`), so this gap concerns only values that fail SASLprep for other reasons.
+
+If a later slice tightens this, first decide and document the mechanism — for example pre-validating the credential
+charset at configuration time (which cannot replace SASLprep, only narrow it) or mapping the silent-disconnect shape
+onto `XmppAuthenticationError` — because a wrong typed error steers operators toward the wrong subsystem. The failure is
+typed and loud either way; only its label is imprecise.
+
 ## Integration Coverage Threshold Ratchet
 
 The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first
 integration-counted bridge code driven against the real broker; the former no-data escape hatch was removed in the
 same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
 
-The threshold is calibrated to the first data-producing suite (32%) because the layers without an integration driver
-yet still read 0%: `omemo_storage` until the `xmpp/` wrapper registers the slixmpp-omemo plugin and integration
-tests drive the storage through the real XMPP stack, and the `probe` listener until its stack-level suite exists.
-When those drivers land, raise the `--fail-under` value in the `Enforce integration coverage threshold` step of
-`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module instead
-of letting untested layers hide behind the low initial number.
+The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
+`nats_io` wrapper counted, and Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver, raising it to 50%
+(`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
+waits for the `xmpp/` wrapper to register the slixmpp-omemo plugin, and the probe listener for its own suite).
+Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
+`.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
+instead of letting untested layers hide behind a stale number.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 

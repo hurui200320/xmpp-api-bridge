@@ -76,6 +76,14 @@ single source of truth and this section only points at the relevant modules.
   account counts as stale, because the bridge is the account's only legitimate client. This converges the published
   list to the local OMEMO state after state loss, a crash during recovery, or a restored backup. Never restore an
   outdated storage-directory snapshot over a running OMEMO state directory.
+- Validation layering: configuration parsing validates only the bridge's own rules — cross-field consistency
+  (field pairing, conflicts, allowlist combinations), surface semantics (absolute paths, port bounds, credential
+  presence), and a uniform NUL-byte hygiene rule. It never re-implements the grammar of the executing layer: the
+  JID grammar belongs to slixmpp's connect-time parser (typed errors through the `xmpp/` wrapper), a connect-endpoint
+  host string is used as-is against the platform resolver, and TLS trust material is judged by the TLS stack.
+  Operator mistakes (typos, unresolvable names) surface as connect-time typed errors and are the operator's
+  responsibility; a duplicated grammar would drift from its authority and mislead. The policy statement lives in
+  the `config.py` module docstring ("Validation layering").
 - Media handling: stream into bounded temporary files under the configured temp dir and delete them in `finally`;
   no long-term file store.
 - XML parsing: all inbound/outbound XML parsing in bridge code uses `defusedxml`; `xml.etree.ElementTree` must not
@@ -112,8 +120,10 @@ underscore-prefixed names and package-internal entry points.
   one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
   OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
 - Constructor wiring: only the composition root (`main.py`) creates the probe listener, opens and locks the local
-  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and slixmpp client. Every other
-  component receives its collaborators through constructor parameters, never by acquiring them itself.
+  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and the XMPP client wrapper
+  (`XmppClient`; the wrapper itself builds a fresh slixmpp client per connect, see the `src/xmpp_api_bridge/xmpp`
+  package docstring). Every other component receives its collaborators through constructor parameters, never by
+  acquiring them itself.
 - Underscore means internal: a leading underscore marks names that belong to their module or class
   (`self._connection`, module-private helpers). Other modules MUST NOT import or call them; sharing at package
   level happens only through the public names a module exposes. Package-internal names that stay public carry no
@@ -170,7 +180,7 @@ uv run python -m unittest discover -s tests -p 'test_nats_schema.py'   # NATS pa
 uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
-uv run coverage run -m unittest discover -s tests/unit   # unit suite under coverage
+uv run coverage run -m unittest discover -s tests/unit -t tests   # unit suite under coverage
 uv run coverage report               # enforce the 95% unit coverage gate
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
@@ -199,7 +209,7 @@ by CI unless a discovery step covers it.
 During development iterations, run only the unit tests (they never touch docker):
 
 ```bash
-uv run python -m unittest discover -s tests/unit
+uv run python -m unittest discover -s tests/unit -t tests
 ```
 
 The full suite above must still run before finishing any change.
@@ -237,7 +247,7 @@ can report 100% while the integration suite exercises nothing against the real s
 
 - Unit gate: at least 95% branch coverage over all of `src/xmpp_api_bridge`, measured on the `tests/unit` run alone.
   Scope and threshold live in `[tool.coverage.run]` / `[tool.coverage.report]` of `pyproject.toml`; CI runs
-  `uv run coverage run -m unittest discover -s tests/unit` followed by `uv run coverage report`.
+  `uv run coverage run -m unittest discover -s tests/unit -t tests` followed by `uv run coverage report`.
 - Integration gate: measured on the `tests/integration` run alone, with its own threshold, to be calibrated from the
   first integration suite that exercises bridge code. The wiring (the threshold and the omit pattern, in the `Run
   integration tests with coverage` and `Enforce integration coverage threshold` steps) lives in
