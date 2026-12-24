@@ -25,7 +25,6 @@ from xmpp_api_bridge.xmpp.admission import StanzaViolationReason, _SecuredStream
 
 from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
 
-_VETOED_NAMESPACE = "urn:xmpp-api-bridge:internal:admission"
 _VETOED_TAG_FULL = "{urn:xmpp-api-bridge:internal:admission}vetoed"
 
 
@@ -172,6 +171,41 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertIsNone(parser.take_rejection())  # the stanza never completes, so no reply path runs
     parser.feed(b"never parsed")  # the abandoned parse drops everything after the fatal
     self.assertEqual(_drain(parser), [])
+
+  def test_parse_error_takes_precedence_over_the_allowance_gate(self) -> None:
+    # A framing-level parse error and an allowance breach sharing one drain leave exactly one verdict
+    # (module docstring): slixmpp's stock branch answers not-well-formed for the drain and closes the
+    # stream, so the allowance verdict is suppressed and the close stays single-shot.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _drain(parser)
+    parser.feed(b"<m xmlns='jabber:client' from='srv.unit.test/f'><body>" + b"y" * 1100 + b"&nope;")
+    with self.assertRaises(ParseError):
+      _ = _drain(parser)
+    self.assertFalse(parser.take_stream_fatal())
+    self.assertTrue(parser.take_framing_broken())
+    self.assertIsNone(parser.take_rejection())  # the stanza never completed
+    parser.feed(b"never parsed")  # the broken parse is terminal (the verdict is sticky)
+    self.assertEqual(_drain(parser), [])
+    self.assertTrue(parser.take_framing_broken())  # sticky, not single-shot: the parse never resumes
+
+  def test_parse_error_after_a_condemned_stanza_keeps_the_verdict_without_a_reply(self) -> None:
+    # A framing-level parse error surfaces after a terminated over-budget stanza in the same drain:
+    # the stock close already owns the stream's end, so the verdict stands but the reply is dropped
+    # (module docstring: nothing may follow a stream error on the wire).
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _drain(parser)
+    big = b"<message xmlns='jabber:client' from='srv.unit.test/f' id='big'><body>" + b"x" * 600 + b"</body></message>"
+    parser.feed(big + b"<m xmlns='jabber:client' from='srv.unit.test/f'><body>&nope;")
+    with self.assertRaises(ParseError):
+      _ = _drain(parser)
+    self.assertTrue(parser.take_framing_broken())
+    rejection = parser.take_rejection()
+    assert rejection is not None
+    self.assertIs(rejection.reason, StanzaViolationReason.SIZE)
+    self.assertEqual(rejection.stanza_id, "big")
+    self.assertFalse(parser.take_stream_fatal())
 
   def test_depth_violation_is_condemned(self) -> None:
     parser = _parser()
@@ -642,6 +676,77 @@ class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self._observations[0].count(b"<stream:error"), 1)
     self.assertEqual(self._observations[0].count(b"</stream:stream>"), 1)
     self.assertIn(b"resource-constraint", self._observations[0])
+
+  async def test_parse_error_and_allowance_breach_write_a_single_stream_error(self) -> None:
+    # A framing-level parse error and an allowance breach sharing one drain produce exactly one stream
+    # error (module docstring): the stock not-well-formed close owns the stream's end, the allowance
+    # verdict is suppressed, and teardown-window bytes cannot re-enter the closed parse.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await self._release.wait()
+      await peer.send(f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pump'><body>{'y' * 1100}&nope;")
+      await asyncio.sleep(0.3)  # the close and its footer land inside slixmpp's two-second teardown window
+      for _ in range(2):
+        try:
+          await peer.send("z" * 400)
+        except ConnectionError, OSError:
+          break
+        await asyncio.sleep(0.1)
+      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+
+    server = await self.start_server(post_bind=scenario)
+    await self._client_for(server).connect()
+    self._attach_recorder()
+    self._release.set()
+    await self._wait_for_observations(1)
+    wire = self._observations[0]
+    self.assertEqual(wire.count(b"not-well-formed"), 1)
+    self.assertNotIn(b"resource-constraint", wire)  # the allowance verdict is suppressed
+    self.assertEqual(wire.count(b"</stream:stream>"), 1)
+    self.assertEqual(self._dispatched, [])
+
+  async def test_parse_error_after_a_condemned_stanza_replies_nothing(self) -> None:
+    # The stock close owns the stream's end when framing breaks after a condemned stanza in one drain
+    # (module docstring): the verdict stands, but no reply may follow the stream error on the wire.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await self._release.wait()
+      big = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='big'><body>{'x' * 600}</body></message>"
+      await peer.send(big + "<message xmlns='jabber:client' from='srv.unit.test/f' id='e2'><body>&nope;")
+      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+
+    server = await self.start_server(post_bind=scenario)
+    await self._client_for(server).connect()
+    self._attach_recorder()
+    self._release.set()
+    await self._wait_for_observations(1)
+    wire = self._observations[0]
+    self.assertEqual(wire.count(b"not-well-formed"), 1)
+    self.assertNotIn(b"resource-constraint", wire)  # the reply cannot follow the stream error
+    self.assertEqual(wire.count(b"</stream:stream>"), 1)
+    self.assertEqual(self._dispatched, [])
+
+  async def test_fatal_close_answers_pending_rejections_before_the_stream_error(self) -> None:
+    # A fatal allowance close sharing a drain with a condemned terminated stanza answers that stanza's
+    # reply first, then ends the stream (module docstring): one reply, one stream error, one footer,
+    # and no partial event.
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await self._release.wait()
+      big = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='big'><body>{'x' * 600}</body></message>"
+      pump = f"<message xmlns='jabber:client' from='srv.unit.test/f' id='pump'><body>{'y' * 3000}"
+      await peer.send(big + pump)
+      self._observations.append(await peer.read_until_close(wait_seconds=6.0))
+
+    server = await self.start_server(post_bind=scenario)
+    await self._client_for(server).connect()
+    self._attach_recorder()
+    self._release.set()
+    await self._wait_for_observations(1)
+    wire = self._observations[0]
+    # The terminated stanza's rejection reply precedes the stream error; both carry the condition.
+    self.assertLess(wire.index(b'id="big"'), wire.index(b"<stream:error"))
+    self.assertEqual(wire.count(b"resource-constraint"), 2)  # the reply and the stream error
+    self.assertEqual(wire.count(b"<stream:error"), 1)
+    self.assertEqual(wire.count(b"</stream:stream>"), 1)
+    self.assertEqual(self._dispatched, [])
 
   async def test_prolog_dtd_attack_closes_with_restricted_xml(self) -> None:
     # A DOCTYPE in the prolog attacks the parser before the stream root exists; the connect fails and

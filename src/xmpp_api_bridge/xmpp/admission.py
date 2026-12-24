@@ -66,7 +66,10 @@ Enforcement shape (decisions recorded here once):
   endlessly pumped or unterminated stanza, junk that never forms a boundary) cannot be attributed safely,
   so the bridge abandons framing with a ``resource-constraint`` stream error (docs/20: close the stream
   when safe framing cannot continue) instead of growing memory without bound; from that verdict on, the
-  parser is terminal and no later chunk resumes the abandoned parse.
+  parser is terminal and no later chunk resumes the abandoned parse. A framing-level parse error (an
+  undefined entity or malformed framing) takes precedence over the allowance: the stock
+  ``not-well-formed`` close owns the stream's end and the allowance verdict for that drain is
+  suppressed, so the bridge writes exactly one stream error and one footer.
 - ``max_depth`` counts nesting inside the stanza (the stanza root is depth 1); ``max_attributes`` counts
   the total attributes over all elements of the stanza; ``max_extensions`` counts the direct children of
   the stanza root. The first violation wins.
@@ -74,11 +77,15 @@ Enforcement shape (decisions recorded here once):
   the protocol permits one: never for a stanza already of type ``error``, never for an IQ of type
   ``result``, and only for IQs of type ``get``/``set`` otherwise. The reply mirrors the original addressing
   and id and echoes none of the rejected payload; a stanza without a usable ``from`` cannot be answered
-  and is dropped with a log record.
+  and is dropped with a log record. When a fatal allowance close shares a drain with condemned terminated
+  stanzas, those replies are issued before the stream error; when framing is already broken (the stock
+  close ran), pending verdicts stand without replies, because nothing may follow a stream error on the
+  wire.
 
 Stream-management seam for later slices: every admission verdict is settled synchronously inside
-``data_received`` — an admitted stanza dispatches, a rejected stanza's reply (if any) is issued before
-``data_received`` returns, and a fatal framing violation closes the stream. The XEP-0198 acknowledgement
+``data_received`` — an admitted stanza dispatches, a rejected stanza's reply (if any) is issued or
+explicitly dropped before ``data_received`` returns, and a fatal framing violation closes the stream.
+The XEP-0198 acknowledgement
 slice must only ever mark stanzas handled after the publication contract of docs/20 completes and only for
 stanzas the admission layer did not reject; no rejected stanza can reach it earlier.
 
@@ -253,15 +260,20 @@ class _SecuredStreamParser:
     # Every stanza condemned since the last drain; data_received replies to each in order.
     self._pending_rejections: deque[StanzaRejection] = deque()
     # _fatal is the single-shot verdict data_received pops; _framing_abandoned is terminal: once the
-    # allowance is violated, no later chunk resumes the abandoned parse.
+    # allowance is violated, no later chunk resumes the abandoned parse. _framing_broken is the sticky
+    # stock-parse-error verdict: a framing-level ParseError surfaced from a drain, slixmpp's stock
+    # branch already answered not-well-formed and closed the stream, the allowance verdict is
+    # suppressed, and the parse is terminal the same way (module docstring, single-shot close).
     self._fatal = False
     self._framing_abandoned = False
+    self._framing_broken = False
 
   def feed(self, data: bytes | str) -> None:
     """Feed one transport chunk; DTD and entity rejections propagate, budget verdicts accumulate."""
-    if self._framing_abandoned:
-      # Framing was abandoned (module docstring, parse allowance); slixmpp still drains the transport
-      # until its teardown lands, and none of it may resume the condemned parse.
+    if self._framing_abandoned or self._framing_broken:
+      # The parse was condemned (module docstring): the allowance abandoned it, or a framing-level
+      # parse error surfaced and the stock close owns the stream's end. slixmpp still drains the
+      # transport until its teardown lands, and none of it may re-enter the condemned parse.
       return
     if isinstance(data, str):
       # The transport normally delivers bytes; a str arrival is encoded so the byte accounting stays
@@ -278,6 +290,12 @@ class _SecuredStreamParser:
     try:
       for event, element in events:
         yield (event, self._track(event, element))
+    except ET.ParseError:
+      # A framing-level parse error (undefined entity, malformed framing) surfaced from the drain;
+      # slixmpp's stock branch answers not-well-formed and closes the stream itself (module docstring),
+      # so the allowance verdict for this drain is suppressed and the stock close stays the only one.
+      self._framing_broken = True
+      raise
     finally:
       # Runs on normal exhaustion (slixmpp drains fully in each data_received) and on mid-iteration
       # abandonment (a stream footer aborts slixmpp's loop; the check then runs at generator close,
@@ -292,7 +310,7 @@ class _SecuredStreamParser:
     only the shapes without a boundary: an open stanza's growing span, or the gap of bytes that never
     formed one.
     """
-    if self._framing_abandoned:
+    if self._framing_abandoned or self._framing_broken:
       return
     region_start = self._open_stanza_start if self._open_stanza_start is not None else self._consumed_through
     if region_start >= 0 and self._fed_total - region_start > _PARSE_ALLOWANCE * self._budgets.max_stanza_bytes:
@@ -309,6 +327,17 @@ class _SecuredStreamParser:
     """Pop the framing-abandoned verdict, if the parse allowance was exceeded since the previous call."""
     fatal, self._fatal = self._fatal, False
     return fatal
+
+  def take_framing_broken(self) -> bool:
+    """Report the stock-parse-error verdict, once a framing-level ParseError has surfaced from a drain.
+
+    When True, slixmpp's stock branch already answered ``not-well-formed`` and closed the stream inside
+    the same ``data_received`` (module docstring); the caller must not write a second stream error and
+    must latch the stream against teardown-window bytes. The verdict is sticky, not single-shot: a
+    broken parse never resumes, so the terminal ``feed`` behavior and repeated reads keep reporting it
+    until the stream object is discarded (a fresh stream gets a fresh parser).
+    """
+    return self._framing_broken
 
   def _track(self, event: str, element: ET.Element) -> ET.Element:
     """Account one event and return the element slixmpp should receive for it."""
@@ -413,15 +442,16 @@ class AdmissionClientXMPP(ClientXMPP):
     # Installed by init_parser before any data can arrive; asyncio delivers no data callback before
     # connection_made, which is where slixmpp builds its parser.
     self._admission: _SecuredStreamParser | None = None
-    # Set by the first stream-error close; data_received then drops everything (see init_parser for the
-    # per-stream reset).
+    # Set by the first stream-error close (admission close or the stock ParseError latch);
+    # data_received then drops everything (see init_parser for the per-stream reset).
     self._closing = False
 
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream
     self._admission = _SecuredStreamParser(self._budgets)
-    # A fresh stream also clears the close latch: _closing is set only by an admission close, a closed
-    # stream never restarts, and a reconnect builds a new stream on the same client object.
+    # A fresh stream also clears the close latch: _closing is set only by a stream-error close (an
+    # admission close or the stock ParseError latch), a closed stream never restarts, and a reconnect
+    # builds a new stream on the same client object.
     self._closing = False
     # The parser slot is duck-typed: slixmpp 1.18 only calls feed/read_events on it (xmlstream.py
     # data_received); the base class annotation names ET.XMLPullParser, which this wrapper is not.
@@ -446,13 +476,34 @@ class AdmissionClientXMPP(ClientXMPP):
       # Defensive parity with slixmpp's own parser-None branch in data_received: unreachable through
       # asyncio, which delivers no data before connection_made or after connection_lost.
       return
-    if admission.take_stream_fatal():
-      self._close_stream_with_error("resource-constraint", "an inbound stanza exceeded the parse allowance")
-      return
+    rejections: list[StanzaRejection] = []
     while True:
       rejection = admission.take_rejection()
       if rejection is None:
         break
+      rejections.append(rejection)
+    if admission.take_framing_broken():
+      # slixmpp's stock ParseError branch answered not-well-formed and closed the stream inside
+      # super().data_received(); the single-shot close spans both paths (module docstring), so the
+      # stream is latched against teardown-window bytes. Nothing may follow the stream error on the
+      # wire (docs/20), so the pending verdicts stand without replies.
+      for rejection in rejections:
+        _LOGGER.warning(
+          "rejected inbound %s stanza (%s) from %r; the stream closed before a reply could be issued",
+          rejection.name,
+          rejection.reason.value,
+          rejection.from_addr,
+        )
+      self._closing = True
+      return
+    if admission.take_stream_fatal():
+      # Framing is still parseable: the terminated violations are answered first (module docstring),
+      # then the stream error ends the stream.
+      for rejection in rejections:
+        self._reply_rejection(rejection)
+      self._close_stream_with_error("resource-constraint", "an inbound stanza exceeded the parse allowance")
+      return
+    for rejection in rejections:
       self._reply_rejection(rejection)
 
   def _close_stream_with_error(self, condition: str, detail: str) -> None:
@@ -462,13 +513,18 @@ class AdmissionClientXMPP(ClientXMPP):
     elements: a duplicated prefix-mapping block in ``tostring`` (xmlstream/tostring.py) emits every
     StreamError — including its own stock parse errors — as a malformed ``<stream:stream:error>``.
     The bridge writes the RFC 6120 element directly; the condition set is fixed and the detail goes
-    to the log only, so no dynamic content is serialized. ``data_received`` drops every byte after the
-    first close (the ``_closing`` latch): slixmpp's teardown window keeps the transport open, and
-    neither a repeated violation nor leftover chunks may write a second stream error behind the footer.
-    ``disconnect`` rather than ``abort``:
-    ``transport.write`` buffers, and an immediate ``abort`` discards those bytes before they flush;
-    ``disconnect`` flushes them together with its footer and bounds the wait with its own abort
-    fallback, the same shape as the stock parse-error close.
+    to the log only, so no dynamic content is serialized. Once the session started, the raw element
+    is queued through the ordinary send queue instead of written immediately, so it stays ordered
+    behind any rejection replies queued in the same drain, and ``disconnect`` drains the queue before
+    its footer (xmlstream.py ``_consume_send_queue_before_disconnecting``): replies, then the stream
+    error, then the footer. Before the session started (a prolog attack) no reply can precede the
+    header and a queued element would never flush, so the element is written directly. ``data_received``
+    drops every byte after the first close (the ``_closing`` latch): slixmpp's teardown window keeps
+    the transport open, and neither a repeated violation nor leftover chunks may write a second stream
+    error behind the footer. ``disconnect`` rather than ``abort``: ``transport.write`` buffers, and an
+    immediate ``abort`` discards those bytes before they flush; ``disconnect`` flushes them together
+    with its footer and bounds the wait with its own abort fallback, the same shape as the stock
+    parse-error close.
     """
     _LOGGER.warning("closing the stream with %s: %s", condition, detail)
     error = (
@@ -477,7 +533,10 @@ class AdmissionClientXMPP(ClientXMPP):
       "</stream:error>"
     )
     try:
-      self.send_raw(error)
+      if self._session_started:
+        self.send(error)  # run_filters writes str payloads verbatim (xmlstream.py run_filters)
+      else:
+        self.send_raw(error)
     except Exception as exc:  # the transport died concurrently; the disconnect below still ends the stream
       _LOGGER.debug("stream error %s could not be delivered: %s", condition, exc)
     self.disconnect(reason=f"admission: {condition}")  # pyright: ignore[reportUnknownMemberType] — slixmpp's disconnect return is untyped
