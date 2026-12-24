@@ -22,6 +22,7 @@ from xmpp_api_bridge.config import (
   SaslMechanism,
   StorageConfig,
   TlsMode,
+  XmppConfig,
   load_config,
 )
 
@@ -726,6 +727,31 @@ class XmppConnectSettingsTest(ConfigTestCase):
   def test_host_rejects_whitespace(self) -> None:
     self.assert_xmpp_rejected('host = "xmpp example.com"', "must not contain whitespace")
 
+  def test_host_rejects_invalid_hostname_charset(self) -> None:
+    # RFC 1123 labels: letters and digits with inner hyphens only; underscore and empty labels
+    # can never resolve, so they are rejected at load instead of surfacing as a connect timeout.
+    self.assert_xmpp_rejected('host = "xmpp_server.example.com"', "RFC 1123 hostname or an IP address literal")
+    self.assert_xmpp_rejected('host = "a..example.com"', "RFC 1123 hostname or an IP address literal")
+    self.assert_xmpp_rejected('host = "-a.example.com"', "RFC 1123 hostname or an IP address literal")
+
+  def test_host_rejects_over_253_bytes(self) -> None:
+    # Four maximal 63-byte labels plus separators exceed the RFC 1035 presentation limit while
+    # still matching the label pattern, so this exercises the byte-cap branch specifically.
+    oversized = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 63])
+    self.assert_xmpp_rejected(f'host = "{oversized}"', "RFC 1123 hostname or an IP address literal")
+
+  def test_host_rejects_host_port_typos_and_impossible_addresses(self) -> None:
+    # A "host:port" spelling is not an address literal, and a dotted-quad-shaped value must be a
+    # valid address: leading-zero octets are ambiguous (resolvers may read them as octal).
+    self.assert_xmpp_rejected('host = "xmpp.example.com:5222"', "RFC 1123 hostname or an IP address literal")
+    self.assert_xmpp_rejected('host = "127.0.0.01"', "RFC 1123 hostname or an IP address literal")
+
+  def test_host_accepts_hostnames_and_ip_literals(self) -> None:
+    for host in ("localhost", "xmpp.example.com", "127.0.0.1", "::1", "2001:db8::1"):
+      with self.subTest(host=host):
+        config = load_config(self.write_config(self._with_xmpp_line(f'host = "{host}"\nport = 5222')))
+        self.assertEqual(config.xmpp.host, host)
+
   def test_port_bounds(self) -> None:
     self.assert_xmpp_rejected("port = 0", "port")
     self.assert_xmpp_rejected("port = 65536", "port")
@@ -734,8 +760,35 @@ class XmppConnectSettingsTest(ConfigTestCase):
     config = load_config(self.write_config(self._with_xmpp_line('sasl_mechanism = "SCRAM-SHA-256"')))
     self.assertIs(config.xmpp.sasl_mechanism, SaslMechanism.SCRAM_SHA_256)
 
+  def test_explicit_none_connect_settings_are_accepted(self) -> None:
+    # An explicit None is the documented "unset" spelling: the Optional-field validators run on a
+    # provided None like any other value (components construct the models directly), so the unset
+    # branch of each validator must hold.
+    config = XmppConfig(
+      jid="bot@example.com",
+      password=SecretStr("secret"),
+      resource=None,
+      tls_ca_file=None,
+      host=None,
+      port=None,
+      sasl_mechanism=None,
+    )
+    self.assertIsNone(config.resource)
+    self.assertIsNone(config.tls_ca_file)
+    self.assertIsNone(config.host)
+    self.assertIsNone(config.port)
+    self.assertIsNone(config.sasl_mechanism)
+
   def test_sasl_mechanism_outside_allowlist_is_rejected(self) -> None:
     self.assert_xmpp_rejected('sasl_mechanism = "OAUTHBEARER"', "SCRAM-SHA-256")
+
+  def test_scram_mechanism_with_disabled_tls_is_rejected(self) -> None:
+    # SCRAM is TLS-only in every mode (SaslMechanism): the contradiction is rejected at
+    # configuration load instead of surfacing as a connect-time authentication failure.
+    for mechanism in ("SCRAM-SHA-256", "SCRAM-SHA-1"):
+      with self.subTest(mechanism=mechanism):
+        toml = self._with_xmpp_line(f'sasl_mechanism = "{mechanism}"\ntls_mode = "DISABLED"')
+        self.assertIn("require transport TLS", self.load_failure(self.write_config(toml)))
 
 
 if __name__ == "__main__":

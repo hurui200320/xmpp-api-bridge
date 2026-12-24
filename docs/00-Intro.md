@@ -80,7 +80,8 @@ those callers MUST account for the effective deployment contract.
   unauthenticated session. When transport TLS is disabled, the bridge
   permits the PLAIN SASL mechanism on the plaintext stream (the XMPP library refuses every mechanism there by
   default): the account password then crosses the network unprotected by any challenge mechanism, which is part of
-  why the opt-out is strongly discouraged. The SCRAM mechanisms remain TLS-only in every mode.
+  why the opt-out is strongly discouraged. The SCRAM mechanisms remain TLS-only in every mode; pinning one while
+  transport TLS is disabled is rejected at configuration load.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

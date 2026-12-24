@@ -39,8 +39,9 @@ Configuration surface
   or ``DISABLED``), ``resource`` (optional resourcepart for resource binding; conflicts with a resource embedded in
   ``jid``), ``tls_ca_file`` (optional absolute path of a PEM CA bundle that replaces the system trust store; rejected
   together with ``tls_mode = "DISABLED"``), ``host`` and ``port`` (optional explicit connect endpoint, both or
-  neither; when unset, address selection delegates to slixmpp's SRV discovery per the ``xmpp`` package docstring),
-  and ``sasl_mechanism`` (optional pinned SASL mechanism, ``SaslMechanism``);
+  neither; ``host`` must be an RFC 1123 hostname or an IP address literal; when unset, address selection delegates
+  to slixmpp's SRV discovery per the ``xmpp`` package docstring), and ``sasl_mechanism`` (optional pinned SASL
+  mechanism, ``SaslMechanism``; SCRAM mechanisms are rejected together with ``tls_mode = "DISABLED"``);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -107,6 +108,16 @@ _WHITESPACE_PATTERN = re.compile(r"\s")
 _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 # RFC 7622 limits each JID part to 1023 bytes.
 _JID_PART_LIMIT = 1023
+# RFC 1123 hostname shape for the explicit connect endpoint: dot-separated labels of letters and digits with
+# inner hyphens, each label at most 63 bytes. IP address literals are gated separately by ipaddress (see
+# XmppConfig._validate_host); anything else can never resolve, so it is rejected at configuration load instead
+# of surfacing as a bounded connect-window timeout.
+_HOSTNAME_PATTERN = re.compile(
+  r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+  r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+# RFC 1035 bounds a fully qualified domain name at 253 bytes in textual presentation.
+_HOSTNAME_LIMIT_BYTES = 253
 
 # Budget ceilings. Byte ceilings bound operator error only: a value at a ceiling can exceed a NATS or JetStream
 # payload limit, so startup stream validation (20-NATS-Producer.md) is the enforcement point for that compatibility.
@@ -142,13 +153,20 @@ class TlsMode(StrEnum):
 
 class SaslMechanism(StrEnum):
   """SASL mechanisms the bridge can pin. The allowlist keeps operator intent predictable: SCRAM
-  mechanisms avoid sending reusable credentials (RFC 7590) and stay TLS-only in every mode; PLAIN is
-  the universal fallback and the only mechanism permitted on a plaintext stream (docs/00-Intro.md,
-  transport-TLS opt-out)."""
+  mechanisms avoid sending reusable credentials (RFC 7590) and are TLS-only in every mode — XmppConfig
+  rejects a SCRAM pin together with ``tls_mode = "DISABLED"`` at load, and slixmpp's plaintext security
+  policy remains the runtime backstop; PLAIN is the universal fallback and the only mechanism permitted
+  on a plaintext stream (docs/00-Intro.md, transport-TLS opt-out)."""
 
   SCRAM_SHA_256 = "SCRAM-SHA-256"
   SCRAM_SHA_1 = "SCRAM-SHA-1"
   PLAIN = "PLAIN"
+
+
+# SCRAM mechanisms refuse plaintext streams inside slixmpp's SASL security policy (see SaslMechanism), so
+# pinning one with tls_mode DISABLED is a configuration contradiction rejected at load time instead of
+# surfacing as a connect-time authentication failure.
+_SCRAM_MECHANISMS = frozenset((SaslMechanism.SCRAM_SHA_256, SaslMechanism.SCRAM_SHA_1))
 
 
 class InitialPresenceMode(StrEnum):
@@ -230,6 +248,19 @@ class XmppConfig(_FrozenModel):
       raise ValueError("host must not contain NUL bytes")
     if _WHITESPACE_PATTERN.search(value):
       raise ValueError("host must not contain whitespace")
+    # slixmpp hands an explicit endpoint host straight to loop.create_connection, which accepts hostname
+    # forms and IP address literals alike, so both spellings are valid here. A dotted-quad-shaped value is
+    # gated by ipaddress even though the hostname pattern alone would admit it: octets with leading zeros
+    # are ambiguous (resolvers may read them as octal), and impossible octets can never resolve.
+    dotted_quad = value.count(".") == 3 and all(part.isdigit() for part in value.split("."))
+    if ":" in value or dotted_quad:
+      try:
+        ipaddress.ip_address(value)
+      except ValueError as exc:
+        raise ValueError("host must be an RFC 1123 hostname or an IP address literal") from exc
+      return value
+    if _HOSTNAME_PATTERN.fullmatch(value) is None or len(value.encode()) > _HOSTNAME_LIMIT_BYTES:
+      raise ValueError("host must be an RFC 1123 hostname or an IP address literal")
     return value
 
   @model_validator(mode="after")
@@ -242,6 +273,8 @@ class XmppConfig(_FrozenModel):
       raise ValueError("host and port must be set together as an explicit connect endpoint, or both unset")
     if self.tls_ca_file is not None and self.tls_mode is TlsMode.DISABLED:
       raise ValueError("tls_ca_file has no effect with tls_mode DISABLED; remove it or re-enable transport TLS")
+    if self.tls_mode is TlsMode.DISABLED and self.sasl_mechanism in _SCRAM_MECHANISMS:
+      raise ValueError("SCRAM mechanisms require transport TLS; pin PLAIN or re-enable transport TLS")
     return self
 
 

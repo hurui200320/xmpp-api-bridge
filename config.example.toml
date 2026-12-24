@@ -32,12 +32,13 @@ password = "${XAB_XMPP_PASSWORD}"
 # Absolute path of a PEM CA bundle used to verify the server certificate instead of the system trust store.
 # Required only for private CAs (for example an internal XMPP server); the system store is used otherwise.
 # tls_ca_file = "/etc/xmpp-api-bridge/ca.pem"
-# Explicit connect endpoint, host and port together (both, or neither). When unset, the bridge lets slixmpp
+# Explicit connect endpoint, host and port together (both, or neither); host takes an RFC 1123
+# hostname or an IP address literal. When unset, the bridge lets slixmpp
 # discover the server through DNS SRV records (see the src/xmpp_api_bridge/xmpp package docstring).
 # host = "xmpp.example.com"
 # port = 5222
 # Pin one SASL mechanism instead of letting slixmpp negotiate: SCRAM-SHA-256 (recommended), SCRAM-SHA-1,
-# or PLAIN. Unset lets slixmpp choose from what the server offers.
+# or PLAIN (SCRAM mechanisms require transport TLS). Unset lets slixmpp choose from what the server offers.
 # sasl_mechanism = "SCRAM-SHA-256"
 
 [nats]

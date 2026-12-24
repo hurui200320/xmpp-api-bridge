@@ -128,14 +128,15 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(session.resource, "it-1")
 
   async def test_pinned_mechanism_not_advertised_is_rejected(self) -> None:
-    # Pinning a mechanism for an unregistered account must fail authentication instead of silently
-    # falling back to another mechanism. The negative outcome is robust either way: the failure is
-    # an authentication failure whether Prosody omits the pinned mechanism from its advertised set
-    # or rejects the credential check for the nonexistent account, so no registration is needed.
+    # The test server advertises SCRAM-SHA-1 (not SCRAM-SHA-256), so pinning SCRAM-SHA-256 leaves
+    # no usable mechanism. Registering the account isolates the mechanism-availability path from
+    # the credential-rejection path: an unregistered account would also fail authentication, but
+    # as a rejected credential, which is a different operator-actionable cause.
+    user, password = await get_test_server().register_ephemeral_account()
     client = self.client(
       self.config(
-        "probe",
-        SecretStr("not-needed"),
+        user,
+        SecretStr(password),
         tls_mode=TlsMode.STARTTLS,
         port=STARTTLS_PORT,
         sasl_mechanism=SaslMechanism.SCRAM_SHA_256,
@@ -144,6 +145,9 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
     with self.assertRaises(XmppAuthenticationError):
       await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
     self.assertFalse(client.is_connected)
+    # White-box: the failed attempt tore the slixmpp client down completely (AGENTS.md,
+    # "Underscore means internal", white-box tests may exercise internals).
+    self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
 
   async def test_untrusted_certificate_is_rejected_on_both_transports(self) -> None:
     # No tls_ca_file: the system trust store cannot verify the locally generated CA.

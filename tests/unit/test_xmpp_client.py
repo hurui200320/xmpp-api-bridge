@@ -70,7 +70,6 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
     *,
     tls: str = "none",
     advertise_mechanisms: bool = True,
-    advertise_scram: bool = False,
     reject_auth: bool = False,
     close_after_header: bool = False,
     drop_pings: bool = False,
@@ -79,7 +78,6 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
     server = FakeXmppServer(
       tls=tls,
       advertise_mechanisms=advertise_mechanisms,
-      advertise_scram=advertise_scram,
       reject_auth=reject_auth,
       close_after_header=close_after_header,
       drop_pings=drop_pings,
@@ -209,8 +207,17 @@ class ConnectLifecycleTest(XmppClientTestCase):
       await client.connect(timeout_seconds=0.0)
     with self.assertRaises(ValueError):
       await client.disconnect(timeout_seconds=0.0)
+    # ping() validates its argument on a connected client: the lifecycle check precedes the timeout
+    # argument (the same precedence as connect), so the argument rule needs the lifecycle state met.
+    plain = await self.start_server(tls="none")
+    connected = self.client(self.config(plain, tls_mode=TlsMode.DISABLED))
+    await connected.connect()
     with self.assertRaises(ValueError):
-      await client.ping(timeout_seconds=0.0)
+      await connected.ping(timeout_seconds=0.0)
+    await connected.disconnect()
+    # An invalid-state call names the lifecycle problem even with an invalid timeout argument.
+    with self.assertRaises(XmppClientError):
+      await connected.ping(timeout_seconds=0.0)
 
 
 class PingBehaviorTest(XmppClientTestCase):
@@ -355,6 +362,8 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     await client.disconnect(timeout_seconds=0.2)
     self.assertTrue(outcome.future.done())
     self.assertIsInstance(outcome.future.exception(), XmppConnectionError)
+    # The abort marker is the settlement record the teardown log refines on (see _abandon).
+    self.assertTrue(outcome.aborted_by_disconnect)
     self.assertIsNone(client._outcome)  # pyright: ignore[reportPrivateUsage]
     await assert_quiescent(self)
 
@@ -487,15 +496,6 @@ class ConnectFailureTest(XmppClientTestCase):
     client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, sasl_mechanism=SaslMechanism.SCRAM_SHA_256))
     with self.assertRaises(XmppAuthenticationError):
       await client.connect(timeout_seconds=10.0)
-
-  async def test_disabled_tls_with_pinned_scram_is_rejected(self) -> None:
-    # SCRAM stays TLS-only in every mode (SaslMechanism): the server advertises SCRAM-SHA-1, so
-    # the rejection is slixmpp's plaintext-security policy rather than mechanism availability.
-    server = await self.start_server(tls="none", advertise_scram=True)
-    client = self.client(self.config(server, tls_mode=TlsMode.DISABLED, sasl_mechanism=SaslMechanism.SCRAM_SHA_1))
-    with self.assertRaises(XmppAuthenticationError):
-      await client.connect(timeout_seconds=10.0)
-    self.assertFalse(client.is_connected)
 
   async def test_unencrypted_session_is_rejected_by_guard(self) -> None:
     # Bind-only features complete a session without any SASL round, the only way a session can end up

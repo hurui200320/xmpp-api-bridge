@@ -81,22 +81,28 @@ class _ConnectOutcome:
 
   Exactly one of ``set_result``/``set_exception`` settles the future; after settlement (including the
   cancellation ``asyncio.wait_for`` performs on timeout) every setter becomes a no-op, so late events
-  from a torn-down attempt can never crash inside slixmpp's event dispatch.
+  from a torn-down attempt can never crash inside slixmpp's event dispatch. ``fail`` reports whether
+  the call performed the settlement so ``disconnect`` can mark the aborts it actually caused (see
+  ``aborted_by_disconnect``).
   """
 
   def __init__(self) -> None:
     self.future: asyncio.Future[SessionInfo] = asyncio.Future()
     self.last_transport_failure: str | None = None
+    # True exactly when disconnect() settled this outcome with its abort error; the attempt's teardown
+    # (_abandon) uses it to report a deterministic owner-initiated abort instead of a failure.
+    self.aborted_by_disconnect = False
 
   def succeed(self, session: SessionInfo) -> None:
     if self.future.done():
       return
     self.future.set_result(session)
 
-  def fail(self, error: XmppClientError) -> None:
+  def fail(self, error: XmppClientError) -> bool:
     if self.future.done():
-      return
+      return False
     self.future.set_exception(error)
+    return True
 
   def record_transport_failure(self, data: object) -> None:
     # Retryable transport failures stay non-terminal: slixmpp's retry loop keeps working the bounded
@@ -192,12 +198,12 @@ class XmppClient:
       # the wrapper would stay wedged in connecting. Unreachable with slixmpp 1.18, whose
       # connect() only schedules the attempt task; kept for teardown symmetry with that guarantee.
       # The pragma marks the unreachability the comment above establishes.
-      await self._abandon(client)
+      await self._abandon(client, outcome)
       raise
     try:
       session = await asyncio.wait_for(outcome.future, timeout_seconds)
     except TimeoutError as exc:
-      await self._abandon(client)
+      await self._abandon(client, outcome)
       detail = (
         f"; last transport failure: {outcome.last_transport_failure}"
         if outcome.last_transport_failure is not None
@@ -209,7 +215,7 @@ class XmppClient:
       # failure: a cancelled connect must not leave slixmpp's retry loop running behind the
       # caller's back, or it could later establish a session nobody owns (module docstring:
       # nothing survives a connect/disconnect cycle).
-      await self._abandon(client)
+      await self._abandon(client, outcome)
       raise
     # A concurrent disconnect() aborts an in-flight attempt: it settles the outcome (disconnect)
     # and tears the client down. When that settles or completes before this coroutine resumes, this
@@ -245,8 +251,10 @@ class XmppClient:
     # even when slixmpp's teardown emits no failure event, and cancel the attempt so it stops
     # retrying behind the caller's back (class docstring).
     outcome = self._outcome
-    if outcome is not None:
-      outcome.fail(XmppConnectionError("disconnect aborted the in-flight connect"))
+    if outcome is not None and outcome.fail(XmppConnectionError("disconnect aborted the in-flight connect")):
+      # Mark only a settlement this call performed: an already settled outcome (a session or an earlier
+      # failure) keeps its own cause for the teardown log (see _abandon).
+      outcome.aborted_by_disconnect = True
     client.cancel_connection_attempt()
     try:
       await self._close_client(client, timeout_seconds)
@@ -265,11 +273,13 @@ class XmppClient:
 
   async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS) -> float:
     """Send one XEP-0199 ping IQ to the server's domain and return the round-trip seconds."""
-    if timeout_seconds <= 0:
-      raise ValueError("timeout_seconds must be positive")
     client = self._client
     if client is None or self._state is not _ClientState.CONNECTED:
+      # The lifecycle error precedes the timeout argument, mirroring connect(): an invalid-state call
+      # names the specific problem instead of a generic ValueError.
       raise XmppClientError("ping() requires a connected client")
+    if timeout_seconds <= 0:
+      raise ValueError("timeout_seconds must be positive")
     iq = client.make_iq_get(ito=client.boundjid.domain)
     iq.enable("ping")
     started = time.monotonic()
@@ -390,8 +400,12 @@ class XmppClient:
     client.add_event_handler("disconnected", on_disconnected)
     return outcome
 
-  async def _abandon(self, client: ClientXMPP) -> None:
-    """Tear down a failed connect attempt and return the wrapper to the disconnected state."""
+  async def _abandon(self, client: ClientXMPP, outcome: _ConnectOutcome | None = None) -> None:
+    """Tear down a failed connect attempt and return the wrapper to the disconnected state.
+
+    ``outcome`` is the attempt's settlement channel when the caller holds it; it only refines the
+    teardown log (a disconnect-caused abort is reported as such instead of a failure).
+    """
     # The first cancel stops the in-flight attempt (and its rescheduled retry sleeps); the second is a
     # safety net for an attempt rescheduled between the failure event and this cleanup.
     try:
@@ -408,7 +422,10 @@ class XmppClient:
         self._state = _ClientState.DISCONNECTED
         self._client = None
         self._outcome = None
-      _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
+      if outcome is not None and outcome.aborted_by_disconnect:
+        _LOGGER.info("XMPP connect for %s was aborted by a concurrent disconnect and torn down", self._config.jid)
+      else:
+        _LOGGER.warning("XMPP connect for %s failed and was torn down", self._config.jid)
 
   async def _close_client(self, client: ClientXMPP, close_wait_seconds: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
     # Mirrors the proven disconnect sequence of tests/integration/xmpp_server.py: slixmpp 1.18 only

@@ -2,14 +2,13 @@
 
 Drives the real slixmpp client stack over real localhost sockets (no docker, no mocking): a scripted
 C2S session offering exactly what one scenario needs — Direct TLS, a STARTTLS upgrade, plaintext SASL
-PLAIN (optionally with SCRAM-SHA-1 advertised for client-side policy probes), resource binding, and
-XEP-0199 ping answers. The certificates are self-signed, generated per server with cryptography; a
-client configured with ``cert_path`` as its CA bundle verifies the server, while the system trust
-store rejects it. A server with ``advertise_mechanisms=False`` offers bind without any SASL round,
-so a session can complete without authentication — the scripted shape that exercises the wrapper's
-session guards (transport-TLS enforcement for the TLS modes, authentication enforcement in every
-mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own unless the wrapper
-relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
+PLAIN, resource binding, and XEP-0199 ping answers. The certificates are self-signed, generated per
+server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
+while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
+without any SASL round, so a session can complete without authentication — the scripted shape that
+exercises the wrapper's session guards (transport-TLS enforcement for the TLS modes, authentication
+enforcement in every mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own
+unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
 
 Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``domain``, ``cert_path``).
 """
@@ -45,7 +44,6 @@ _MECHANISMS_FEATURE = (
   "<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>{mechanisms}</mechanisms></stream:features>"
 )
 _PLAIN_MECHANISM = "<mechanism>PLAIN</mechanism>"
-_SCRAM_MECHANISM = "<mechanism>SCRAM-SHA-1</mechanism>"
 _BIND_FEATURE = "<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
 _PROCEED = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 _SASL_SUCCESS = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
@@ -138,7 +136,6 @@ class FakeXmppServer:
     *,
     tls: str = "none",
     advertise_mechanisms: bool = True,
-    advertise_scram: bool = False,
     reject_auth: bool = False,
     close_after_header: bool = False,
     drop_pings: bool = False,
@@ -147,7 +144,6 @@ class FakeXmppServer:
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
-    self.advertise_scram = advertise_scram
     self.reject_auth = reject_auth
     self.close_after_header = close_after_header
     self.drop_pings = drop_pings
@@ -229,12 +225,7 @@ class FakeXmppServer:
         await peer.take_until(b">")
       features = _BIND_FEATURE
       if self.advertise_mechanisms:
-        mechanisms = [_PLAIN_MECHANISM]
-        if self.advertise_scram:
-          # Advertised but never answered: this server only speaks PLAIN, so the SCRAM entry
-          # exists to probe the client-side security policy (SCRAM refuses plaintext streams).
-          mechanisms.append(_SCRAM_MECHANISM)
-        features = _MECHANISMS_FEATURE.format(mechanisms="".join(mechanisms))
+        features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
       await peer.send(header + features)
       if self.advertise_mechanisms:
         await self._run_sasl(peer)
