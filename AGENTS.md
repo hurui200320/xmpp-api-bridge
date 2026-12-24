@@ -45,6 +45,8 @@ code, look for bugs from the following perspectives:
   depends on NATS, XMPP, JetStream retention, or downstream consumers.
 - Prefer the solution that fail fast and cause no silent data loss. If loss is unavoidable, we must fail loudly.
 
+This project has automated checks for linting and formatting, during review, focus on actual logic instead of formatting.
+
 ## Internal architecture invariants
 
 These constraints come from the design discussion (see Reference) and must hold in the implementation.
