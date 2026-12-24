@@ -1,6 +1,6 @@
 # Checks from AGENTS.md: the NATS payload schema gate (tests/test_nats_schema.py),
 # lint (ruff check + format),
-# typecheck (pyright strict), the two coverage gates (95% unit branch coverage
+# typecheck (pyright strict), the two coverage gates (97% unit branch coverage
 # and the integration gate, both defined in pyproject.toml / the workflow, see
 # AGENTS.md "Coverage gates"), the mock hygiene gate, and a packaging build.
 # The unit coverage gate enforces its threshold from the first real slice; the
@@ -86,7 +86,7 @@ jobs:
         # pyrightconfig.json selects strict mode and resolves imports from .venv.
         run: uv run pyright
 
-      # The unit coverage gate: source scope, branch mode and the 95% threshold
+      # The unit coverage gate: source scope, branch mode and the 97% threshold
       # live in [tool.coverage.run] / [tool.coverage.report] of pyproject.toml.
       # Fails when unit branch coverage drops below the threshold (see
       # AGENTS.md, "Coverage gates").

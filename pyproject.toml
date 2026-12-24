@@ -46,7 +46,7 @@ source_pkgs = ["xmpp_api_bridge"]
 branch = true
 
 [tool.coverage.report]
-fail_under = 95
+fail_under = 97
 show_missing = true
 # Two decimals so a failing total (e.g. 94.9%) never displays as "95%".
 precision = 2

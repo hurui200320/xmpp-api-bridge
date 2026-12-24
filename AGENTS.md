@@ -183,7 +183,7 @@ uv run pyright                       # 0 errors (strict)
 uv run ruff check .                  # all checks passed
 uv run ruff format --check .         # no diff
 uv run coverage run -m unittest discover -s tests/unit -t tests   # unit suite under coverage
-uv run coverage report               # enforce the 95% unit coverage gate
+uv run coverage report               # enforce the 7% unit coverage gate
 uv run python -m unittest discover -s tests   # unit + integration tests
 ```
 
@@ -247,7 +247,7 @@ Two independent gates are enforced, one per test suite; they are never merged in
 Coverage takes the logical OR over all tests, so a strong suite can mask a weak one: unit tests that mock everything
 can report 100% while the integration suite exercises nothing against the real server.
 
-- Unit gate: at least 95% branch coverage over all of `src/xmpp_api_bridge`, measured on the `tests/unit` run alone.
+- Unit gate: at least 97% branch coverage over all of `src/xmpp_api_bridge`, measured on the `tests/unit` run alone.
   Scope and threshold live in `[tool.coverage.run]` / `[tool.coverage.report]` of `pyproject.toml`; CI runs
   `uv run coverage run -m unittest discover -s tests/unit -t tests` followed by `uv run coverage report`.
 - Integration gate: measured on the `tests/integration` run alone, with its own threshold, to be calibrated from the
