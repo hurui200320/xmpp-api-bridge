@@ -225,6 +225,11 @@ class MalformedValuesTest(ConfigTestCase):
     # The only jid check at configuration load: hygiene, not grammar (module docstring, "Validation layering").
     self.assert_rejected('jid = "bot@example.com"', 'jid = "a\\u0000b@example.com"', "must not contain NUL bytes")
 
+  def test_xmpp_password_rejects_nul_bytes(self) -> None:
+    # SASLprep refuses NUL in credentials, so slixmpp would disconnect silently on such a value
+    # (docs/99-TODO.md); rejecting it at load keeps the failure typed and actionable.
+    self.assert_rejected('password = "${XAB_TEST_PASSWORD}"', 'password = "a\\u0000b"', "must not contain NUL bytes")
+
   def test_expected_stream_charset(self) -> None:
     self.assert_rejected(
       'expected_stream = "XMPP_EVENTS"',
@@ -241,6 +246,25 @@ class MalformedValuesTest(ConfigTestCase):
       'servers = ["nats://my host"]',
       "must not contain whitespace",
     )
+
+  def test_server_url_rejects_nul_bytes(self) -> None:
+    # Uniform NUL-byte hygiene (module docstring); the message omits the URL because a NUL would
+    # render into the redacted host text.
+    self.assert_rejected(
+      'servers = ["nats://127.0.0.1:4222"]',
+      'servers = ["nats://a\\u0000b:4222"]',
+      "must not contain NUL bytes",
+    )
+
+  def test_nats_credentials_reject_nul_bytes(self) -> None:
+    # Uniform NUL-byte hygiene (module docstring): a NUL is never meaningful in a credential.
+    for field in ("user", "password", "token"):
+      with self.subTest(field=field):
+        self.assert_rejected(
+          'expected_stream = "XMPP_EVENTS"',
+          f'expected_stream = "XMPP_EVENTS"\n{field} = "a\\u0000b"',
+          "must not contain NUL bytes",
+        )
 
   def test_server_url_with_unknown_scheme(self) -> None:
     self.assert_rejected(

@@ -515,6 +515,18 @@ class ConnectFailureTest(XmppClientTestCase):
     with self.assertRaises(XmppTlsError):
       await client.connect(timeout_seconds=10.0)
 
+  async def test_starttls_mode_rejects_a_plaintext_only_server(self) -> None:
+    # A server that offers no STARTTLS leaves slixmpp's SASL security policy refusing every
+    # mechanism on the plaintext stream, so no authentication is ever attempted; the wrapper
+    # classifies the refusal as a transport-TLS failure instead of an authentication error
+    # (xmpp package docstring), pointing the operator at the TLS mismatch, not the credentials.
+    server = await self.start_server(tls="none")
+    client = self.client(self.config(server, tls_mode=TlsMode.STARTTLS))
+    with self.assertRaises(XmppTlsError) as caught:
+      await client.connect(timeout_seconds=10.0)
+    self.assertIn("no transport TLS", str(caught.exception))
+    self.assertFalse(client.is_connected)
+
   async def test_encrypted_session_without_authentication_is_rejected(self) -> None:
     # The authentication refusal is independent of the transport-TLS guard: an encrypted stream
     # whose server skips SASL entirely completes no authentication, and the wrapper must reject the

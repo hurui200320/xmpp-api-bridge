@@ -22,7 +22,10 @@ sources (only the delegation itself is probed):
 - slixmpp itself does not stop authentication when a server skips STARTTLS (the feature handler simply
   steps aside), so the wrapper guards session establishment: with transport TLS configured, an
   unencrypted session is torn down and reported as ``XmppTlsError`` (docs/00-Intro.md, mandatory
-  transport TLS).
+  transport TLS). When the server offers no transport TLS at all, slixmpp's SASL security policy
+  refuses every mechanism on the plaintext stream and none is ever attempted, so the wrapper
+  classifies that refusal as ``XmppTlsError`` too (``on_failed_all_auth``) instead of an
+  authentication error that would point the operator at the credentials.
 - slixmpp skips SASL and binds directly when a server advertises no mechanisms at all, so the wrapper
   refuses any session that completed without authentication as ``XmppAuthenticationError`` in every
   mode; SASL negotiation is mandatory before resource binding (RFC 6120).

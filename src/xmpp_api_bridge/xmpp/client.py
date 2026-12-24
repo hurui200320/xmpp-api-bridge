@@ -376,6 +376,15 @@ class XmppClient:
       # Fires when slixmpp cannot attempt any mechanism at all: credentials unusable, the pinned
       # mechanism missing, or every mechanism refusing the stream's security state (an unencrypted
       # stream cancels PLAIN/SCRAM inside slixmpp). slixmpp disconnects on its own afterwards.
+      # With transport TLS required, the plaintext-stream refusal IS the missing-TLS signal: no
+      # mechanism is ever attempted on an unencrypted stream (only tls_mode DISABLED permits one,
+      # and then this branch is skipped), so classify it as XmppTlsError instead of an
+      # authentication error that would send the operator credential-hunting (package docstring).
+      # The same reasoning makes a server-side mechanism rejection (failed_auth) unreachable on a
+      # required-TLS plaintext stream, so on_auth_failed needs no such branch.
+      if self._config.tls_mode is not TlsMode.DISABLED and not _stream_is_encrypted(client):
+        outcome.fail(XmppTlsError("the server offered no transport TLS for the configured tls_mode"))
+        return
       outcome.fail(XmppAuthenticationError("no usable SASL mechanism or the server rejected authentication"))
 
     def on_connection_failed(data: object) -> None:

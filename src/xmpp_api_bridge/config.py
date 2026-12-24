@@ -215,6 +215,16 @@ class XmppConfig(_FrozenModel):
       raise ValueError("jid must not contain NUL bytes")
     return value
 
+  @field_validator("password")
+  @classmethod
+  def _validate_password(cls, value: SecretStr) -> SecretStr:
+    # SASLprep refuses NUL in credentials, so slixmpp disconnects silently on such a value (the
+    # classified-as-connection-error gap in docs/99-TODO.md); a NUL-bearing password can never
+    # authenticate, so it is rejected here at load instead.
+    if "\0" in value.get_secret_value():
+      raise ValueError("password must not contain NUL bytes")
+    return value
+
   @field_validator("resource")
   @classmethod
   def _validate_resource(cls, value: str | None) -> str | None:
@@ -290,6 +300,10 @@ class NatsConfig(_FrozenModel):
     if not value:
       raise ValueError("at least one NATS server URL is required")
     for url in value:
+      if "\0" in url:
+        # Uniform NUL-byte hygiene (module docstring): a NUL would also render into the redacted
+        # host text below, so this message omits the URL detail to keep diagnostics printable.
+        raise ValueError("NATS server URL must not contain NUL bytes")
       if _WHITESPACE_PATTERN.search(url):
         raise ValueError(f"NATS server URL must not contain whitespace: {_redact_url(url)}")
       try:
@@ -311,6 +325,18 @@ class NatsConfig(_FrozenModel):
         raise ValueError(f"NATS server URL has an invalid port: {_redact_url(url)}") from None
     # Wrap the validated URLs so every repr of the configuration stays credential-free (see _RedactedServerUrl).
     return tuple(_RedactedServerUrl(url) for url in value)
+
+  @field_validator("user", "password", "token")
+  @classmethod
+  def _validate_credential_nul(cls, value: str | SecretStr | None) -> str | SecretStr | None:
+    # Uniform NUL-byte hygiene (module docstring): a NUL is never meaningful in a credential and
+    # could corrupt downstream log and protocol renderings, so no NATS credential carries one.
+    if value is None:
+      return None
+    text = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if "\0" in text:
+      raise ValueError("NATS credential must not contain NUL bytes")
+    return value
 
   @field_validator("expected_stream")
   @classmethod

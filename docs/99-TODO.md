@@ -161,7 +161,8 @@ slixmpp's SASL machinery applies SASLprep to the configured credentials and, whe
 without firing any SASL event (`feature_mechanisms/mechanisms.py`, `_send_auth`, the `StringPrepError` branch). The
 wrapper therefore classifies such a connect failure through the `disconnected` event as `XmppConnectionError` ("stream
 closed before a session was established", see `on_disconnected` in `src/xmpp_api_bridge/xmpp/client.py`), although the
-operator-actionable cause is the configured JID or password, not the network.
+operator-actionable cause is the configured JID or password, not the network. NUL-bearing credentials are rejected at
+configuration load (`XmppConfig`), so this gap concerns only values that fail SASLprep for other reasons.
 
 If a later slice tightens this, first decide and document the mechanism — for example pre-validating the credential
 charset at configuration time (which cannot replace SASLprep, only narrow it) or mapping the silent-disconnect shape

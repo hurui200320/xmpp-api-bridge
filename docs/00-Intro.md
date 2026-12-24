@@ -74,7 +74,10 @@ those callers MUST account for the effective deployment contract.
   transport TLS disabled; the opt-out never changes how the NATS connection selects its own TLS policy. Whenever
   transport TLS is configured, the XMPP client wrapper verifies that the negotiated session is actually encrypted
   before accepting it: a server that completes stream negotiation without STARTTLS or Direct TLS produces a
-  transport-TLS failure instead of an authenticated plaintext session. The wrapper also refuses any session that
+  transport-TLS failure instead of an authenticated plaintext session. A server that offers no transport TLS at all
+  produces the same transport-TLS failure before authentication is even attempted: slixmpp's SASL security policy
+  refuses every mechanism on a plaintext stream, and the wrapper classifies that refusal as a TLS failure rather
+  than an authentication failure. The wrapper also refuses any session that
   completed without authentication in every mode: SASL negotiation is mandatory before resource binding, so a
   server that offers binding without any SASL mechanism produces an authentication failure instead of an
   unauthenticated session. When transport TLS is disabled, the bridge
