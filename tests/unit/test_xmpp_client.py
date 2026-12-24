@@ -146,6 +146,16 @@ class ConnectLifecycleTest(XmppClientTestCase):
     self.assertEqual(session.resource, "bridge-1")
     self.assertEqual(session.bound_jid, f"probe@{server.domain}/bridge-1")
 
+  async def test_resource_validity_is_delegated_to_slixmpp(self) -> None:
+    # Configuration round-trips a resourcepart the old charset rule would have rejected (module
+    # docstring, "Validation layering"): the JID parser and the server decide, and the binding
+    # succeeds with the exact resourcepart grammar they accept.
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS, resource="bridge/1"))
+    session = await client.connect()
+    self.assertEqual(session.resource, "bridge/1")
+    self.assertEqual(session.bound_jid, f"probe@{server.domain}/bridge/1")
+
   async def test_pinned_sasl_mechanism(self) -> None:
     # The fake server advertises PLAIN only, so pinning it exercises the sasl_mechanism passthrough.
     server = await self.start_server(tls="direct")
@@ -596,7 +606,10 @@ class ConnectFailureTest(XmppClientTestCase):
     )
     with self.assertRaises(XmppTimeoutError) as caught:
       await client.connect(timeout_seconds=1.5)
-    self.assertIn("no XMPP session within 1.5s", str(caught.exception))
+    # The timeout names the configured endpoint: slixmpp's DNS-failure payload reports the JID domain,
+    # so the endpoint clause is what makes an unusable host value traceable (config.py, "Validation
+    # layering" delegates the endpoint grammar to the resolver).
+    self.assertIn("no XMPP session within 1.5s (endpoint 127.0.0.1:", str(caught.exception))
 
   async def test_missing_ca_file_maps_to_typed_tls_error(self) -> None:
     # The CA bundle is read during client construction, before any network I/O; the failure must
@@ -620,8 +633,9 @@ class ConnectFailureTest(XmppClientTestCase):
       await client.connect(timeout_seconds=10.0)
 
   async def test_unusable_jid_maps_to_typed_client_error(self) -> None:
-    # The config's conservative charset admits characters slixmpp's JID parser rejects; PRECIS
-    # validation happens at connect time and must surface as a typed error (class docstring).
+    # Value validity is delegated to slixmpp's JID parser (config.py, "Validation layering"): this JID
+    # loads without configuration errors and the parser rejects it at connect time, so the wrapper's
+    # typed mapping is the only JID validation layer.
     client = self.client(
       XmppConfig(
         jid="probe\x01@srv.unit.test",
@@ -682,7 +696,10 @@ class AddressSelectionTest(XmppClientTestCase):
     )
     with self.assertRaises(XmppTimeoutError) as caught:
       await client.connect(timeout_seconds=2.0)
+    # Discovery has no configured endpoint, so the timeout names none (the endpoint clause of the
+    # timeout error is reserved for the explicit host/port pair).
     self.assertIn("no XMPP session within 2.0s", str(caught.exception))
+    self.assertNotIn("endpoint", str(caught.exception))
 
 
 class DisconnectCycleTest(XmppClientTestCase):

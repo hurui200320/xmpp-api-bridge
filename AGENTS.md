@@ -76,6 +76,14 @@ single source of truth and this section only points at the relevant modules.
   account counts as stale, because the bridge is the account's only legitimate client. This converges the published
   list to the local OMEMO state after state loss, a crash during recovery, or a restored backup. Never restore an
   outdated storage-directory snapshot over a running OMEMO state directory.
+- Validation layering: configuration parsing validates only the bridge's own rules — cross-field consistency
+  (field pairing, conflicts, allowlist combinations), surface semantics (absolute paths, port bounds, credential
+  presence), and a uniform NUL-byte hygiene rule. It never re-implements the grammar of the executing layer: the
+  JID grammar belongs to slixmpp's connect-time parser (typed errors through the `xmpp/` wrapper), a connect-endpoint
+  host string is used as-is against the platform resolver, and TLS trust material is judged by the TLS stack.
+  Operator mistakes (typos, unresolvable names) surface as connect-time typed errors and are the operator's
+  responsibility; a duplicated grammar would drift from its authority and mislead. The policy statement lives in
+  the `config.py` module docstring ("Validation layering").
 - Media handling: stream into bounded temporary files under the configured temp dir and delete them in `finally`;
   no long-term file store.
 - XML parsing: all inbound/outbound XML parsing in bridge code uses `defusedxml`; `xml.etree.ElementTree` must not

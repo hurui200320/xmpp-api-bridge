@@ -204,12 +204,21 @@ class XmppClient:
       session = await asyncio.wait_for(outcome.future, timeout_seconds)
     except TimeoutError as exc:
       await self._abandon(client, outcome)
+      # Name the configured endpoint explicitly: slixmpp's DNS-failure events report the JID domain rather
+      # than the connect host (xmlstream._attempt_connection), so without this clause a typo in the host
+      # setting would point the operator at the wrong knob. Configuration does not validate the endpoint
+      # grammar (config.py, "Validation layering"); the resolver's verdict arrives here as the timeout.
+      endpoint = (
+        f" (endpoint {self._config.host}:{self._config.port})"
+        if self._config.host is not None and self._config.port is not None
+        else ""
+      )
       detail = (
         f"; last transport failure: {outcome.last_transport_failure}"
         if outcome.last_transport_failure is not None
         else ""
       )
-      raise XmppTimeoutError(f"no XMPP session within {timeout_seconds:.1f}s{detail}") from exc
+      raise XmppTimeoutError(f"no XMPP session within {timeout_seconds:.1f}s{endpoint}{detail}") from exc
     except BaseException:
       # Cancellation (and any unexpected error) must tear the attempt down exactly like a typed
       # failure: a cancelled connect must not leave slixmpp's retry loop running behind the

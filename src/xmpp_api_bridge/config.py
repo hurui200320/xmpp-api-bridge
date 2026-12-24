@@ -30,6 +30,21 @@ Keys mirror the Python field names of the frozen value objects below. Non-string
 boolean, datetime) are taken literally; string leaves are expanded first and then coerced by pydantic's regular
 rules, so ``listen_port = "${PROBE_PORT}"`` with ``PROBE_PORT=8080`` parses as the integer ``8080``.
 
+Validation layering
+===================
+
+Configuration validates only the bridge's own rules: cross-field consistency (field pairing, conflicts,
+allowlist combinations) and surface semantics (absolute paths, port bounds, credential presence), plus a
+uniform NUL-byte hygiene rule for string values. It never re-implements the grammar of the executing layer:
+the JID and resourcepart grammar belongs to slixmpp's parser, which enforces it at connect time through the
+typed errors of the ``xmpp`` wrapper; a connect-endpoint ``host`` string is used as-is against the platform
+resolver, whose accepted grammar is platform-dependent; and TLS trust material is validated by the TLS stack
+when the connect builds its context. An operator mistake such as a typo therefore fails at connect with a
+typed error instead of at configuration load, and the bridge only guarantees that its own logic never
+misinterprets a configuration value. Duplicating an executing layer's grammar at this boundary would create
+a second authority that drifts from the first, rejecting values the layer accepts and accepting values it
+rejects.
+
 Configuration surface
 =====================
 
@@ -39,9 +54,10 @@ Configuration surface
   or ``DISABLED``), ``resource`` (optional resourcepart for resource binding; conflicts with a resource embedded in
   ``jid``), ``tls_ca_file`` (optional absolute path of a PEM CA bundle that replaces the system trust store; rejected
   together with ``tls_mode = "DISABLED"``), ``host`` and ``port`` (optional explicit connect endpoint, both or
-  neither; ``host`` must be an RFC 1123 hostname or an IP address literal; when unset, address selection delegates
-  to slixmpp's SRV discovery per the ``xmpp`` package docstring), and ``sasl_mechanism`` (optional pinned SASL
-  mechanism, ``SaslMechanism``; SCRAM mechanisms are rejected together with ``tls_mode = "DISABLED"``);
+  neither; ``host`` is used as-is against the platform resolver, per "Validation layering"; when unset, address
+  selection delegates to slixmpp's SRV discovery per the ``xmpp`` package docstring), and ``sasl_mechanism``
+  (optional pinned SASL mechanism, ``SaslMechanism``; SCRAM mechanisms are rejected together with
+  ``tls_mode = "DISABLED"``);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -98,26 +114,10 @@ _ENV_FILE_VARIABLE = "XAB_CONFIG"
 BRIDGE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # The expected stream name is an opaque identifier; the bridge deliberately reuses the same conservative charset.
 _STREAM_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
-# Light RFC 7622 syntax check only; PRECIS normalization stays with the XMPP layer at connect time.
-_JID_PATTERN = re.compile(r"[^@/\s]+@[^@/\s]+(?:/[^@/\s]+)?")
-# Resourcepart charset shared by _JID_PATTERN's optional resource and XmppConfig.resource.
-_RESOURCE_PART_PATTERN = re.compile(r"[^@/\s]+")
 _REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WHITESPACE_PATTERN = re.compile(r"\s")
 # Scheme-shaped guard for _redact_url's degraded display; the full URL rules live in NatsConfig.
 _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
-# RFC 7622 limits each JID part to 1023 bytes.
-_JID_PART_LIMIT = 1023
-# RFC 1123 hostname shape for the explicit connect endpoint: dot-separated labels of letters and digits with
-# inner hyphens, each label at most 63 bytes. IP address literals are gated separately by ipaddress (see
-# XmppConfig._validate_host); anything else can never resolve, so it is rejected at configuration load instead
-# of surfacing as a bounded connect-window timeout.
-_HOSTNAME_PATTERN = re.compile(
-  r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-  r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
-)
-# RFC 1035 bounds a fully qualified domain name at 253 bytes in textual presentation.
-_HOSTNAME_LIMIT_BYTES = 253
 
 # Budget ceilings. Byte ceilings bound operator error only: a value at a ceiling can exceed a NATS or JetStream
 # payload limit, so startup stream validation (20-NATS-Producer.md) is the enforcement point for that compatibility.
@@ -185,6 +185,13 @@ class _FrozenModel(BaseModel):
 class XmppConfig(_FrozenModel):
   """XMPP account authentication, transport security, and connect addressing.
 
+  Value validity is delegated to the executing layer (module docstring, "Validation layering"): the JID and
+  resourcepart grammar is slixmpp's, enforced at connect time through the typed errors of the ``xmpp``
+  wrapper, and the ``host`` endpoint string is used as-is against the platform resolver. This model validates
+  only the bridge's own rules: the combinations below (resource versus a JID-embedded resourcepart,
+  ``host``/``port`` pairing, ``tls_ca_file`` and SCRAM pins versus ``tls_mode = "DISABLED"``), the
+  absolute-path requirement for ``tls_ca_file``, and the NUL-byte hygiene rule.
+
   ``resource`` and the JID-embedded resourcepart are mutually exclusive spellings of the same protocol value,
   so a configuration may carry either but not both. ``host``/``port`` override address selection as a pair; the
   unset pair delegates to slixmpp's SRV discovery (see the ``xmpp`` package docstring).
@@ -202,15 +209,10 @@ class XmppConfig(_FrozenModel):
   @field_validator("jid")
   @classmethod
   def _validate_jid(cls, value: str) -> str:
+    # Hygiene only (module docstring, "Validation layering"): the JID grammar is slixmpp's, and an unusable
+    # value surfaces at connect time as XmppClientError through the xmpp wrapper's InvalidJID mapping.
     if "\0" in value:
       raise ValueError("jid must not contain NUL bytes")
-    match = _JID_PATTERN.fullmatch(value)
-    if match is None:
-      raise ValueError("jid must be localpart@domainpart or localpart@domainpart/resourcepart without whitespace")
-    localpart, _, remainder = value.partition("@")
-    domainpart, _, resourcepart = remainder.partition("/")
-    if any(len(part.encode()) > _JID_PART_LIMIT for part in (localpart, domainpart, resourcepart)):
-      raise ValueError(f"each JID part must be at most {_JID_PART_LIMIT} bytes")
     return value
 
   @field_validator("resource")
@@ -218,14 +220,9 @@ class XmppConfig(_FrozenModel):
   def _validate_resource(cls, value: str | None) -> str | None:
     if value is None:
       return None
+    # Hygiene only (module docstring, "Validation layering"); the resourcepart grammar is slixmpp's.
     if "\0" in value:
       raise ValueError("resource must not contain NUL bytes")
-    # Same conservative charset as the resourcepart of _JID_PATTERN; the JID grammar is the single home of
-    # the bridge's JID syntax decisions, and this field reuses its resourcepart rules.
-    if _RESOURCE_PART_PATTERN.fullmatch(value) is None:
-      raise ValueError("resource must not contain whitespace, '@', or '/'")
-    if len(value.encode()) > _JID_PART_LIMIT:
-      raise ValueError(f"resource must be at most {_JID_PART_LIMIT} bytes")
     return value
 
   @field_validator("tls_ca_file")
@@ -235,6 +232,9 @@ class XmppConfig(_FrozenModel):
       return None
     if "\0" in value:
       raise ValueError("tls_ca_file must not contain NUL bytes")
+    # Surface semantics, not value validation (module docstring, "Validation layering"): a daemon's working
+    # directory is indeterminate, so only an absolute path has a deployment-independent meaning. Readability
+    # and content are the TLS stack's to judge when the connect builds its context (XmppTlsError).
     if not Path(value).is_absolute():
       raise ValueError("tls_ca_file must be an absolute path")
     return value
@@ -244,23 +244,11 @@ class XmppConfig(_FrozenModel):
   def _validate_host(cls, value: str | None) -> str | None:
     if value is None:
       return None
+    # Hygiene only (module docstring, "Validation layering"); the endpoint string is used as-is against the
+    # platform resolver, whose accepted grammar is platform-dependent and therefore not re-implemented here.
+    # A connect timeout names the configured endpoint (xmpp/client.py), so an unusable value stays traceable.
     if "\0" in value:
       raise ValueError("host must not contain NUL bytes")
-    if _WHITESPACE_PATTERN.search(value):
-      raise ValueError("host must not contain whitespace")
-    # slixmpp hands an explicit endpoint host straight to loop.create_connection, which accepts hostname
-    # forms and IP address literals alike, so both spellings are valid here. A dotted-quad-shaped value is
-    # gated by ipaddress even though the hostname pattern alone would admit it: octets with leading zeros
-    # are ambiguous (resolvers may read them as octal), and impossible octets can never resolve.
-    dotted_quad = value.count(".") == 3 and all(part.isdigit() for part in value.split("."))
-    if ":" in value or dotted_quad:
-      try:
-        ipaddress.ip_address(value)
-      except ValueError as exc:
-        raise ValueError("host must be an RFC 1123 hostname or an IP address literal") from exc
-      return value
-    if _HOSTNAME_PATTERN.fullmatch(value) is None or len(value.encode()) > _HOSTNAME_LIMIT_BYTES:
-      raise ValueError("host must be an RFC 1123 hostname or an IP address literal")
     return value
 
   @model_validator(mode="after")

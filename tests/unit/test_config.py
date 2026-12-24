@@ -221,14 +221,8 @@ class MalformedValuesTest(ConfigTestCase):
     message = self.load_failure(self.write_config(_MINIMAL_TOML.replace(old, new)))
     self.assertIn(needle, message)
 
-  def test_jid_without_domain(self) -> None:
-    self.assert_rejected('jid = "bot@example.com"', 'jid = "no-at-sign"', "jid must be")
-
-  def test_jid_part_over_1023_bytes(self) -> None:
-    oversized = "a" * 1024
-    self.assert_rejected('jid = "bot@example.com"', f'jid = "{oversized}@example.com"', "1023 bytes")
-
   def test_jid_rejects_nul_bytes(self) -> None:
+    # The only jid check at configuration load: hygiene, not grammar (module docstring, "Validation layering").
     self.assert_rejected('jid = "bot@example.com"', 'jid = "a\\u0000b@example.com"', "must not contain NUL bytes")
 
   def test_expected_stream_charset(self) -> None:
@@ -681,20 +675,19 @@ class XmppConnectSettingsTest(ConfigTestCase):
     config = load_config(self.write_config(self._with_xmpp_line('resource = "bridge"')))
     self.assertEqual(config.xmpp.resource, "bridge")
 
+  def test_resource_is_passed_through_unvalidated(self) -> None:
+    # The resourcepart grammar is slixmpp's (module docstring, "Validation layering"); configuration
+    # round-trips the value as-is, and a value the parser rejects surfaces at connect time instead.
+    for resource in ("has space", "re@source", "re/source"):
+      with self.subTest(resource=resource):
+        config = load_config(self.write_config(self._with_xmpp_line(f'resource = "{resource}"')))
+        self.assertEqual(config.xmpp.resource, resource)
+
   def test_resource_conflicts_with_jid_resource(self) -> None:
     toml = self._with_xmpp_line('resource = "bridge"').replace(
       'jid = "bot@example.com"', 'jid = "bot@example.com/bridge"'
     )
     self.assertIn("either jid's resource or resource", self.load_failure(self.write_config(toml)))
-
-  def test_resource_rejects_whitespace(self) -> None:
-    self.assert_xmpp_rejected('resource = "has space"', "must not contain whitespace, '@', or '/'")
-
-  def test_resource_rejects_at_sign(self) -> None:
-    self.assert_xmpp_rejected('resource = "re@source"', "must not contain whitespace, '@', or '/'")
-
-  def test_resource_rejects_over_1023_bytes(self) -> None:
-    self.assert_xmpp_rejected(f'resource = "{"a" * 1024}"', "1023 bytes")
 
   def test_resource_rejects_nul_bytes(self) -> None:
     self.assert_xmpp_rejected('resource = "a\\u0000b"', "must not contain NUL bytes")
@@ -724,30 +717,19 @@ class XmppConnectSettingsTest(ConfigTestCase):
   def test_host_rejects_nul_bytes(self) -> None:
     self.assert_xmpp_rejected('host = "a\\u0000b"', "must not contain NUL bytes")
 
-  def test_host_rejects_whitespace(self) -> None:
-    self.assert_xmpp_rejected('host = "xmpp example.com"', "must not contain whitespace")
-
-  def test_host_rejects_invalid_hostname_charset(self) -> None:
-    # RFC 1123 labels: letters and digits with inner hyphens only; underscore and empty labels
-    # can never resolve, so they are rejected at load instead of surfacing as a connect timeout.
-    self.assert_xmpp_rejected('host = "xmpp_server.example.com"', "RFC 1123 hostname or an IP address literal")
-    self.assert_xmpp_rejected('host = "a..example.com"', "RFC 1123 hostname or an IP address literal")
-    self.assert_xmpp_rejected('host = "-a.example.com"', "RFC 1123 hostname or an IP address literal")
-
-  def test_host_rejects_over_253_bytes(self) -> None:
-    # Four maximal 63-byte labels plus separators exceed the RFC 1035 presentation limit while
-    # still matching the label pattern, so this exercises the byte-cap branch specifically.
-    oversized = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 63])
-    self.assert_xmpp_rejected(f'host = "{oversized}"', "RFC 1123 hostname or an IP address literal")
-
-  def test_host_rejects_host_port_typos_and_impossible_addresses(self) -> None:
-    # A "host:port" spelling is not an address literal, and a dotted-quad-shaped value must be a
-    # valid address: leading-zero octets are ambiguous (resolvers may read them as octal).
-    self.assert_xmpp_rejected('host = "xmpp.example.com:5222"', "RFC 1123 hostname or an IP address literal")
-    self.assert_xmpp_rejected('host = "127.0.0.01"', "RFC 1123 hostname or an IP address literal")
-
-  def test_host_accepts_hostnames_and_ip_literals(self) -> None:
-    for host in ("localhost", "xmpp.example.com", "127.0.0.1", "::1", "2001:db8::1"):
+  def test_host_is_passed_through_to_the_resolver(self) -> None:
+    # The endpoint grammar is the platform resolver's (module docstring, "Validation layering"):
+    # configuration round-trips the value as-is, including spellings a home-grown hostname grammar
+    # would reject, and an unusable value surfaces as a connect-time timeout naming the endpoint.
+    for host in (
+      "localhost",
+      "xmpp.example.com",
+      "127.0.0.1",
+      "::1",
+      "2001:db8::1",
+      "1.2.3",
+      "xmpp_server.example.com",
+    ):
       with self.subTest(host=host):
         config = load_config(self.write_config(self._with_xmpp_line(f'host = "{host}"\nport = 5222')))
         self.assertEqual(config.xmpp.host, host)
