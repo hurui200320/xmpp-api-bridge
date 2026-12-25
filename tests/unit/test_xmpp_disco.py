@@ -25,7 +25,7 @@ from slixmpp.exceptions import XMPPError
 from slixmpp.plugins.xep_0115 import XEP_0115
 
 from support.caps import xep0115_verstring
-from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING
+from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING, wait_for_verstring
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import DiscoConfig, InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient, XmppClientError, XmppConnectionError
@@ -151,23 +151,6 @@ class DiscoTestCase(unittest.IsolatedAsyncioTestCase):
   def bridge_jid(self, server: FakeXmppServer) -> str:
     return f"probe@{server.domain}/srv-assigned"
 
-  async def assigned_verstring(self, client: XmppClient, jid: str) -> str | None:
-    assert client._client is not None  # pyright: ignore[reportPrivateUsage]
-    verstring = await _caps_plugin(client._client).get_verstring(jid)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]
-    return cast("str | None", verstring)
-
-  async def wait_for_verstring(self, client: XmppClient, jid: str, expected: str | None) -> None:
-    """Wait until the library's caps state settles on ``expected`` for ``jid``, else fail loudly."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-      current = await self.assigned_verstring(client, jid)
-      if current == expected:
-        return
-      if loop.time() >= deadline:
-        self.fail(f"caps verstring for {jid} never settled on {expected!r} (last: {current!r})")
-      await asyncio.sleep(0.05)
-
   async def connect_and_wait(self, server: FakeXmppServer, exchange: _ScriptedExchange) -> XmppClient:
     """Connect the bridge client and release the scripted scenario's gate, then await its completion."""
     client = self.client(server)
@@ -192,15 +175,15 @@ class DiscoveryAnsweringTest(DiscoTestCase):
       info_block = exchange.record(await peer.take_iq())
       # disco#items: the bridge is a client, not a service, and lists no items.
       await peer.send(f"<iq id='d2' type='get' to='{target}'><query xmlns='{_DISCO_ITEMS_NS}'/></iq>")
-      items_block = exchange.record(await peer.take_iq())
+      exchange.record(await peer.take_iq())
       # An unknown node is answered with item-not-found, not silence and not an empty success.
       await peer.send(
         f"<iq id='d3' type='get' to='{target}'><query xmlns='{_DISCO_INFO_NS}' node='unknown-node'/></iq>"
       )
-      unknown_block = exchange.record(await peer.take_iq())
+      exchange.record(await peer.take_iq())
       # XEP-0199 ping is answered inside the stream (30-NATS-RPC.md, IQ Handling).
       await peer.send(f"<iq id='d4' type='get' to='{target}'><ping xmlns='{_PING_NS}'/></iq>")
-      ping_block = exchange.record(await peer.take_iq())
+      exchange.record(await peer.take_iq())
       # node#ver: the verification string is recomputed from the base reply's own content — the
       # acceptance criterion — and the node lookup must succeed with identical advertised data.
       ver = xep0115_verstring(_identities(_parse(info_block)), _features(_parse(info_block)))
@@ -208,8 +191,7 @@ class DiscoveryAnsweringTest(DiscoTestCase):
         f"<iq id='d5' type='get' to='{target}'>"
         f"<query xmlns='{_DISCO_INFO_NS}' node='{self._DISCO.caps_node}#{ver}'/></iq>"
       )
-      node_block = exchange.record(await peer.take_iq())
-      del items_block, unknown_block, ping_block, node_block
+      exchange.record(await peer.take_iq())
       exchange.done.set()
 
     server.post_bind = scenario  # pyright: ignore[reportAttributeAccessIssue]
@@ -350,9 +332,9 @@ class PeerCapsProcessingTest(DiscoTestCase):
     self.assertEqual(fallback.get("type"), "get")
     self.assertIsNone(_query(fallback, _DISCO_INFO_NS).get("node"), "the fallback queries the full disco#info")
     # No verification string may ever be assigned for an unsupported hash.
-    await self.wait_for_verstring(client, "srv.unit.test", None)
+    await wait_for_verstring(self, client, "srv.unit.test", None)
     await asyncio.sleep(_SETTLE_SECONDS)
-    await self.wait_for_verstring(client, "srv.unit.test", None)
+    await wait_for_verstring(self, client, "srv.unit.test", None)
 
   async def test_valid_caps_are_cached_and_reused_without_a_second_query(self) -> None:
     server = await self.start_server()
@@ -388,7 +370,7 @@ class PeerCapsProcessingTest(DiscoTestCase):
 
     # Exactly one node#ver fetch happened, and the verstring was assigned for the peer's JID.
     self.assertEqual(len([block for block in exchange.blocks if b"disco#info" in block]), 1)
-    await self.wait_for_verstring(client, peer_jid, served)
+    await wait_for_verstring(self, client, peer_jid, served)
 
   async def test_invalid_caps_verstring_is_rejected_and_requeried(self) -> None:
     server = await self.start_server()
@@ -430,9 +412,9 @@ class PeerCapsProcessingTest(DiscoTestCase):
     # Both presences produced a network fetch: rejected caps are never trusted from any cache.
     self.assertEqual(len([block for block in exchange.blocks if b"disco#info" in block]), 2)
     # The rejected verification string is never assigned for the peer's JID.
-    await self.wait_for_verstring(client, peer_jid, None)
+    await wait_for_verstring(self, client, peer_jid, None)
     await asyncio.sleep(_SETTLE_SECONDS)
-    await self.wait_for_verstring(client, peer_jid, None)
+    await wait_for_verstring(self, client, peer_jid, None)
 
 
 if __name__ == "__main__":

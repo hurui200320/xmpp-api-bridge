@@ -106,7 +106,16 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+  BaseModel,
+  ConfigDict,
+  Field,
+  SecretStr,
+  ValidationError,
+  ValidationInfo,
+  field_validator,
+  model_validator,
+)
 
 _ENV_FILE_VARIABLE = "XAB_CONFIG"
 
@@ -202,9 +211,11 @@ class DiscoConfig(_FrozenModel):
 
   @field_validator("identity_category", "identity_type", "identity_name", "caps_node")
   @classmethod
-  def _reject_nul(cls, value: str) -> str:
+  def _reject_nul(cls, value: str, info: ValidationInfo) -> str:
     if "\0" in value:
-      raise ValueError("disco values must not contain NUL bytes")
+      # One validator enforces the section's uniform NUL rule; the message names the offending field
+      # like every other validator's message in this module does.
+      raise ValueError(f"{info.field_name} must not contain NUL bytes")
     return value
 
   @field_validator("caps_node")

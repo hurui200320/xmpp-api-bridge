@@ -227,6 +227,11 @@ strings becomes a flood of bridge-initiated queries. This is the library's stand
 slixmpp-based client shares the exposure — and the stanza flood itself is already bounded by the admission layer's
 XML budgets; only the per-unique-string query amplification is unbounded.
 
+The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a second, benign face: every reconnect
+discards the library's in-memory peer-caps cache (`MemoryCache`), so after a reconnect each peer's next caps
+presence re-issues its verification-string query. Whether peer caps should be cached across connections is a
+decision for the keepalive/reconnect slice, not an accident of the cache's lifetime.
+
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
 

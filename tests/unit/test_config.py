@@ -837,8 +837,10 @@ class DiscoSettingsTest(ConfigTestCase):
   def test_nul_bytes_are_rejected(self) -> None:
     for field in ("identity_category", "identity_type", "identity_name", "caps_node"):
       with self.subTest(field=field):
-        with self.assertRaises(ValidationError):
+        with self.assertRaises(ValidationError) as caught:
           DiscoConfig(**{field: "a\0b"})
+        # The message names the offending field, like every other config validator's message.
+        self.assertIn(f"{field} must not contain NUL bytes", str(caught.exception))
 
   def test_caps_node_rejects_the_ver_separator(self) -> None:
     # The wire node is composed as node#ver (XEP-0115); a '#' in the configured node would make the

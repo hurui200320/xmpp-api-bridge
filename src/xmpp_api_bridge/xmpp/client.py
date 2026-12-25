@@ -321,10 +321,13 @@ class XmppClient:
 
     Runs after session establishment while the attempt owns the wrapper, so the bound JID is final:
     the static disco store keys its nodes by it, and the prepared ``caps_node#ver`` node answers peer
-    queries for the lifetime of the stream. ``update_caps`` derives the verification string from the
-    advertised disco#info and swallows ``XMPPError`` internally, so the verstring re-check below is
-    the fail-loud gate (docs/00-Intro.md): a bridge whose caps derivation failed is unusable, not
-    degradable, and its ``connect`` fails with a typed error.
+    queries for the lifetime of the stream. Every await here resolves against local state — the
+    static disco store and the caps cache — with no network I/O, so the preparation needs no share of
+    ``connect``'s bounded wait; that window covers session establishment alone. ``update_caps``
+    derives the verification string from the advertised disco#info and swallows ``XMPPError``
+    internally, so the verstring re-check below is the fail-loud gate (docs/00-Intro.md): a bridge
+    whose caps derivation failed is unusable, not degradable, and its ``connect`` fails with a typed
+    error.
     """
     disco = _disco_plugin(client)
     caps = _caps_plugin(client)

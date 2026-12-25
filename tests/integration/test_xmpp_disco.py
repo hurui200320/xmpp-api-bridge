@@ -29,13 +29,10 @@ from slixmpp.xmlstream.handler import Callback
 from slixmpp.xmlstream.matcher import StanzaPath
 
 from support.caps import xep0115_verstring
-from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING
+from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING, wait_for_verstring
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import DiscoConfig, InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient
-
-# White-box: the bridge's caps state is the library's, inspected through the wrapper's own accessor.
-from xmpp_api_bridge.xmpp.client import _caps_plugin  # pyright: ignore[reportPrivateUsage]
 
 from .compose_stack import docker_compose_available
 from .xmpp_server import (
@@ -121,24 +118,6 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.fail(f"the bridge never issued {minimum} disco queries (observed: {gets})")
       await asyncio.sleep(0.05)
 
-  async def bridge_verstring(self, jid: str) -> str | None:
-    assert self._client is not None
-    assert self._client._client is not None  # pyright: ignore[reportPrivateUsage]
-    verstring = await _caps_plugin(self._client._client).get_verstring(jid)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]
-    return cast("str | None", verstring)
-
-  async def wait_for_bridge_verstring(self, jid: str, expected: str | None) -> None:
-    """Wait until the bridge's caps state settles on ``expected`` for ``jid``, else fail loudly."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-      current = await self.bridge_verstring(jid)
-      if current == expected:
-        return
-      if loop.time() >= deadline:
-        self.fail(f"the bridge's verstring for {jid} never settled on {expected!r} (last: {current!r})")
-      await asyncio.sleep(0.05)
-
   def disco_data(self, info: DiscoInfo) -> tuple[list[tuple[str, str, str, str]], set[str]]:
     """Extract (identities, features) from a slixmpp disco#info payload."""
     identities: list[tuple[str, str, str, str]] = list(info["identities"])  # pyright: ignore[reportUnknownArgumentType]
@@ -216,7 +195,7 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     await self.wait_for_gets(gets1, 1)
     # The bridge fetched exactly the peer's caps node and validated it (assignment proves validation).
     self.assertEqual(gets1[0], f"{node1}#{ver1}")
-    await self.wait_for_bridge_verstring(f"{peer1_user}@{DOMAIN}/{peer1.boundjid.resource}", ver1)
+    await wait_for_verstring(self, bridge, f"{peer1_user}@{DOMAIN}/{peer1.boundjid.resource}", ver1)
 
     # peer2 republishes the same caps (same node, same verification string) from its own account:
     # the bridge must assign from its per-verstring cache without querying peer1 again.
@@ -226,7 +205,7 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     presence["caps"]["hash"] = "sha-1"
     presence["caps"]["ver"] = ver1
     presence.send()
-    await self.wait_for_bridge_verstring(f"{peer2_user}@{DOMAIN}/{peer2.boundjid.resource}", ver1)
+    await wait_for_verstring(self, bridge, f"{peer2_user}@{DOMAIN}/{peer2.boundjid.resource}", ver1)
     # Assignment implies every fetch already happened: peer1 saw exactly its one node#ver query.
     self.assertEqual(gets1, [f"{node1}#{ver1}"])
 
@@ -259,9 +238,9 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # Two presences, two full fallback queries, and no verification string ever assigned: unsupported
     # caps are re-fetched rather than cached as support the bridge cannot verify.
     peer_full = f"{peer_jid}/{peer.boundjid.resource}"
-    await self.wait_for_bridge_verstring(peer_full, None)
+    await wait_for_verstring(self, bridge, peer_full, None)
     await asyncio.sleep(0.5)
-    await self.wait_for_bridge_verstring(peer_full, None)
+    await wait_for_verstring(self, bridge, peer_full, None)
 
   async def test_invalid_caps_verstring_is_rejected_and_requeried(self) -> None:
     server = get_test_server()
@@ -295,9 +274,9 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # Both presences produced a network fetch and the invalid string is never assigned: rejected
     # caps are never trusted from any cache.
     peer_full = f"{peer_user}@{DOMAIN}/{peer.boundjid.resource}"
-    await self.wait_for_bridge_verstring(peer_full, None)
+    await wait_for_verstring(self, bridge, peer_full, None)
     await asyncio.sleep(0.5)
-    await self.wait_for_bridge_verstring(peer_full, None)
+    await wait_for_verstring(self, bridge, peer_full, None)
 
 
 if __name__ == "__main__":
