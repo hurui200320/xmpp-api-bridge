@@ -90,9 +90,10 @@ those callers MUST account for the effective deployment contract.
   (category, type, name) and its XEP-0115 capabilities node are operator-configurable under `[xmpp.disco]`
   (`config.example.toml` lists the defaults); the capability verification string is never configured or hardcoded — the
   XMPP library computes it from the actually advertised disco#info with its supported hash algorithm, so the advertised
-  feature set is exactly the set of protocol state machines the bridge enables, no more and no less. Capabilities ride
-  on available presence as the initial-presence bootstrap defines (30-NATS-RPC.md); the bridge publishes no presence
-  before that gate opens.
+  feature set is exactly the set of protocol state machines the bridge enables, plus the one library contribution
+  `jabber:x:data` for the data forms the caps machinery itself processes (the precise list lives in the `xmpp` package
+  docstring). Capabilities ride on available presence as the initial-presence bootstrap defines (30-NATS-RPC.md); the
+  bridge publishes no presence before that gate opens.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

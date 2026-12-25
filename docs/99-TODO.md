@@ -217,6 +217,19 @@ string — the behavior verified by the Phase 0.3.3 tests.
 Worth revisiting on the next slixmpp upgrade: if the library learns sha-256 generation, switch the advertised hash
 deliberately as a compatibility decision (it changes every published verification string), not silently.
 
+## Peer Caps Presences Trigger One Disco Query per Unique Verification String
+
+Any peer that can reach the bridge with directed presence can carry a `<c/>` caps element whose verification string
+is unique per presence; slixmpp's XEP-0115 processing (`slixmpp/plugins/xep_0115/caps.py`,
+`_process_caps_wrapped`) issues one disco#info query for every verification string it has not yet seen, with no rate
+limit. The per-verstring lock deduplicates only concurrent processing of the same string, so a flood of unique
+strings becomes a flood of bridge-initiated queries. This is the library's standard client behavior — every
+slixmpp-based client shares the exposure — and the stanza flood itself is already bounded by the admission layer's
+XML budgets; only the per-unique-string query amplification is unbounded.
+
+Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
+a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
+
 ## Rejection Reply and Log Volume Under Violation Floods
 
 The admission layer answers every rejected stanza with a `resource-constraint` stanza error where the protocol

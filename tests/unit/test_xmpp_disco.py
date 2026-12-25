@@ -14,19 +14,21 @@ criterion shared with the lifecycle suites.
 """
 
 import asyncio
-import base64
 import unittest
 import xml.etree.ElementTree
 from typing import cast
+from unittest import mock
 
 from defusedxml.ElementTree import fromstring
 from pydantic import SecretStr
 from slixmpp.exceptions import XMPPError
+from slixmpp.plugins.xep_0115 import XEP_0115
 
 from support.caps import xep0115_verstring
+from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import DiscoConfig, InboundXmlBudgets, TlsMode, XmppConfig
-from xmpp_api_bridge.xmpp import XmppClient, XmppClientError
+from xmpp_api_bridge.xmpp import XmppClient, XmppClientError, XmppConnectionError
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
 from xmpp_api_bridge.xmpp.client import (
@@ -42,14 +44,6 @@ _DISCO_ITEMS_NS = "http://jabber.org/protocol/disco#items"
 _CAPS_NS = "http://jabber.org/protocol/caps"
 _PING_NS = "urn:xmpp:ping"
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
-
-# The feature set the wrapper's registered plugins advertise at session bind: the three protocol
-# namespaces plus jabber:x:data, which the library's XEP-0004 dependency adds for the data forms the
-# caps machinery itself processes (xmpp package docstring).
-_ADVERTISED_FEATURES = (_CAPS_NS, "jabber:x:data", _DISCO_INFO_NS, _PING_NS)
-
-# A verification string that can never match a recomputed hash: valid base64, wrong content.
-_GARBAGE_VERSTRING = base64.b64encode(b"not-the-real-hash-bits").decode()
 
 _WAIT_SECONDS = 10.0
 _SETTLE_SECONDS = 0.8
@@ -225,7 +219,7 @@ class DiscoveryAnsweringTest(DiscoTestCase):
     info = _parse(exchange.blocks[0])
     self.assertEqual(info.get("type"), "result")
     self.assertEqual(_identities(info), [("client", "bot", "", "unit-bridge")])
-    self.assertEqual(_features(info), set(_ADVERTISED_FEATURES))
+    self.assertEqual(_features(info), set(ADVERTISED_FEATURES))
 
     items = _parse(exchange.blocks[1])
     self.assertEqual(items.get("type"), "result")
@@ -245,7 +239,8 @@ class DiscoveryAnsweringTest(DiscoTestCase):
 
 
 class DiscoveryPreparationTest(DiscoTestCase):
-  """White-box: the verstring derivation over a real (unconnected) slixmpp client."""
+  """White-box: the verstring derivation over a real (unconnected) slixmpp client, and the connect
+  ownership guard around the preparation's await points."""
 
   async def test_derives_verstring_from_the_configured_identity(self) -> None:
     client = XmppClient(
@@ -295,6 +290,37 @@ class DiscoveryPreparationTest(DiscoTestCase):
     with self.assertRaises(XmppClientError):
       _require_verstring("")
     _require_verstring("a-valid-verstring=")
+
+  async def test_connect_fails_when_disconnected_during_preparation(self) -> None:
+    """The post-preparation ownership guard in connect: a concurrent disconnect completing inside the
+    preparation's await points fails the pending connect instead of reporting a session nobody owns
+    (class docstring)."""
+    server = await self.start_server()
+    client = self.client(server)
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    real_update_caps = XEP_0115.update_caps
+
+    async def gated_update_caps(plugin: XEP_0115, *, broadcast: bool) -> None:
+      entered.set()
+      # Park inside the preparation's await window until the test's disconnect has fully completed
+      # its teardown, so the ownership re-check observes the post-teardown wrapper state.
+      await gate.wait()
+      await real_update_caps(plugin, broadcast=broadcast)
+
+    # The slixmpp plugin object is the wrapper's declared library seam (AGENTS.md, "Mock hygiene"):
+    # the stub only injects a suspension point into the real derivation and then delegates to it,
+    # so the guard runs against a genuine preparation over a genuinely connected stream.
+    with mock.patch.object(XEP_0115, "update_caps", new=gated_update_caps):
+      connect_task = asyncio.create_task(client.connect())
+      await asyncio.wait_for(entered.wait(), _WAIT_SECONDS)
+      disconnect_task = asyncio.create_task(client.disconnect())
+      await asyncio.wait_for(disconnect_task, _WAIT_SECONDS)
+      gate.set()
+      with self.assertRaises(XmppConnectionError) as caught:
+        await connect_task
+    self.assertIn("concurrent disconnect", str(caught.exception))
+    self.assertFalse(client.is_connected)
 
 
 class PeerCapsProcessingTest(DiscoTestCase):
@@ -375,25 +401,25 @@ class PeerCapsProcessingTest(DiscoTestCase):
       await exchange.gate.wait()
       presence = (
         f"<presence from='{peer_jid}' to='{self.bridge_jid(server)}'>"
-        f"<c xmlns='{_CAPS_NS}' hash='sha-1' node='{node}' ver='{_GARBAGE_VERSTRING}'/></presence>"
+        f"<c xmlns='{_CAPS_NS}' hash='sha-1' node='{node}' ver='{GARBAGE_VERSTRING}'/></presence>"
       )
       # First presence with a verification string that does not match the recomputed hash.
       await peer.send(presence)
       ver_get = exchange.record(await peer.take_iq())
-      self.assertIn(f'node="{node}#{_GARBAGE_VERSTRING}"', ver_get.decode())
+      self.assertIn(f'node="{node}#{GARBAGE_VERSTRING}"', ver_get.decode())
       await peer.send(
         _disco_info_result(
-          ver_get, self.bridge_jid(server), f"{node}#{_GARBAGE_VERSTRING}", "peer-bridge", peer_features
+          ver_get, self.bridge_jid(server), f"{node}#{GARBAGE_VERSTRING}", "peer-bridge", peer_features
         )
       )
       # Second presence with the same invalid string: nothing was cached or assigned, so the library
       # must re-query the network rather than trust the rejected data.
       await peer.send(presence)
       ver_get_again = exchange.record(await peer.take_iq())
-      self.assertIn(f'node="{node}#{_GARBAGE_VERSTRING}"', ver_get_again.decode())
+      self.assertIn(f'node="{node}#{GARBAGE_VERSTRING}"', ver_get_again.decode())
       await peer.send(
         _disco_info_result(
-          ver_get_again, self.bridge_jid(server), f"{node}#{_GARBAGE_VERSTRING}", "peer-bridge", peer_features
+          ver_get_again, self.bridge_jid(server), f"{node}#{GARBAGE_VERSTRING}", "peer-bridge", peer_features
         )
       )
       exchange.done.set()

@@ -108,24 +108,14 @@ class _ScriptedPeer:
     await self.writer.drain()
 
   async def take_iq(self) -> bytes:
-    """Wait for and pop one complete ``<iq>...</iq>`` block.
-
-    A childless result serializes self-closing (``<iq ... />``, slixmpp's form for empty answers), so
-    an attribute-only prefix ending in ``/>`` counts as a complete block too; an iq with children
-    always waits for its ``</iq>``.
-    """
+    """Wait for and pop one complete ``<iq>...</iq>`` block (see ``_iq_block_end`` for the boundaries)."""
     while True:
       start = self._buffer.find(b"<iq ")
       if start != -1:
-        end = self._buffer.find(b"</iq>", start)
-        if end != -1:
-          block = self._buffer[start : end + 5]
-          self._buffer = self._buffer[:start] + self._buffer[end + 5 :]
-          return block
-        close = self._buffer.find(b"/>", start)
-        if close != -1 and b"<" not in self._buffer[start + 4 : close]:
-          block = self._buffer[start : close + 2]
-          self._buffer = self._buffer[:start] + self._buffer[close + 2 :]
+        block_end = _iq_block_end(self._buffer, start)
+        if block_end is not None:
+          block = self._buffer[start:block_end]
+          self._buffer = self._buffer[:start] + self._buffer[block_end:]
           return block
       if b"</stream:stream>" in self._buffer:
         # The client sent its stream footer (a graceful disconnect): close immediately so the
@@ -170,6 +160,26 @@ class _ScriptedPeer:
       if not chunk:
         return bytes(accumulated)
       accumulated += chunk
+
+
+def _iq_block_end(buffer: bytes, start: int) -> int | None:
+  """Return the exclusive end of the complete ``<iq>`` block beginning at ``start``, or None.
+
+  A complete block ends at whichever boundary arrives first: a childless iq serializes self-closing
+  (``<iq ... />``, slixmpp's form for empty answers) and an iq with children ends at its ``</iq>``.
+  The earliest-boundary rule keeps a self-closing iq followed by another iq from being returned as
+  one concatenated block. The ``<`` check between the open tag and a ``/>`` candidate distinguishes
+  an attribute-only prefix from an open tag with children (XML forbids raw ``<`` in attribute
+  values, so a nested element is always visible there); attribute values themselves are produced by
+  slixmpp or scripted under this repository's control and never contain ``>``.
+  """
+  end = buffer.find(b"</iq>", start)
+  close = buffer.find(b"/>", start)
+  if close != -1 and b"<" not in buffer[start + 4 : close] and (end == -1 or close < end):
+    return close + 2
+  if end != -1:
+    return end + 5
+  return None
 
 
 def _extract_attribute(block: bytes, name: bytes) -> str:

@@ -29,6 +29,7 @@ from slixmpp.xmlstream.handler import Callback
 from slixmpp.xmlstream.matcher import StanzaPath
 
 from support.caps import xep0115_verstring
+from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import DiscoConfig, InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient
@@ -49,15 +50,6 @@ from .xmpp_server import (
   get_test_server,
 )
 
-# The feature set the bridge's registered plugins advertise at session bind (xmpp package docstring).
-_ADVERTISED_FEATURES = {
-  "http://jabber.org/protocol/caps",
-  "http://jabber.org/protocol/disco#info",
-  "urn:xmpp:ping",
-  "jabber:x:data",
-}
-
-_GARBAGE_VERSTRING = "0BAdBase64ThatNeverMatches=="
 _WAIT_SECONDS = 10.0
 
 
@@ -169,7 +161,7 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     info_iq = await peer.plugin["xep_0030"].get_info(jid=JID(bridge_jid), timeout=10)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     identities, features = self.disco_data(info_iq["disco_info"])
     self.assertEqual(identities, [("client", "bot", None, "it-bridge")])
-    self.assertEqual(features, _ADVERTISED_FEATURES)
+    self.assertEqual(features, ADVERTISED_FEATURES)
 
     # The acceptance criterion: recompute the published verification string from this very response
     # with the independent implementation, then receive a valid node#ver response.
@@ -285,19 +277,19 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     peer = await self.connect_peer(peer_user, peer_password, caps=True)
     gets = self.record_disco_gets(peer)
     node = "https://peer4.test/caps"
-    peer.plugin["xep_0030"].add_identity("client", "bot", "peer-four", node=f"{node}#{_GARBAGE_VERSTRING}")  # pyright: ignore[reportUnknownMemberType]
-    peer.plugin["xep_0030"].add_feature("urn:example:peer4", node=f"{node}#{_GARBAGE_VERSTRING}")  # pyright: ignore[reportUnknownMemberType]
+    peer.plugin["xep_0030"].add_identity("client", "bot", "peer-four", node=f"{node}#{GARBAGE_VERSTRING}")  # pyright: ignore[reportUnknownMemberType]
+    peer.plugin["xep_0030"].add_feature("urn:example:peer4", node=f"{node}#{GARBAGE_VERSTRING}")  # pyright: ignore[reportUnknownMemberType]
 
     def publish() -> None:
       presence = peer.make_presence(pto=JID(bridge_jid))
       presence["caps"]["node"] = node
       presence["caps"]["hash"] = "sha-1"
-      presence["caps"]["ver"] = _GARBAGE_VERSTRING
+      presence["caps"]["ver"] = GARBAGE_VERSTRING
       presence.send()
 
     publish()
     await self.wait_for_gets(gets, 1)
-    self.assertEqual(gets[0], f"{node}#{_GARBAGE_VERSTRING}")
+    self.assertEqual(gets[0], f"{node}#{GARBAGE_VERSTRING}")
     publish()
     await self.wait_for_gets(gets, 2)
     # Both presences produced a network fetch and the invalid string is never assigned: rejected

@@ -190,9 +190,9 @@ class DiscoConfig(_FrozenModel):
 
   The capability verification string is never configured: the ``xmpp`` wrapper derives it from the actually
   advertised disco#info with the slixmpp library's hash (docs/99-TODO.md records the algorithm limitation), and
-  the advertised feature set is not configurable either — it is exactly the protocol state machines the bridge
-  enables. ``caps_node`` must not contain ``#`` because the wire node is composed as ``caps_node#ver``; every
-  other value choice is the operator's.
+  the advertised feature set is not configurable either: it is the library's session-bind feature set (the
+  ``xmpp`` package docstring lists it), not an operator choice. ``caps_node`` must not contain ``#`` because the
+  wire node is composed as ``caps_node#ver``; every other value choice is the operator's.
   """
 
   identity_category: str = Field(default="client", min_length=1)
