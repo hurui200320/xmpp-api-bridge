@@ -1,12 +1,16 @@
-"""The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement, ping probe.
+"""The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement, ping probe,
+discovery and entity-capabilities advertisement.
 
 The behavioral contract lives in the package docstring (verified library behavior) and in
-docs/00-Intro.md (mandatory transport TLS); this module implements it. One ``XmppClient`` drives one
-account through successive fresh slixmpp clients: every ``connect`` builds a new ``ClientXMPP``, and a
-finished, failed, or cancelled attempt tears it down completely before the state returns to
-disconnected, so no retry loop, transport, or filter task survives a connect/disconnect cycle.
+docs/00-Intro.md (mandatory transport TLS, the discovery surface); this module implements it. One
+``XmppClient`` drives one account through successive fresh slixmpp clients: every ``connect`` builds a
+new ``ClientXMPP``, and a finished, failed, or cancelled attempt tears it down completely before the
+state returns to disconnected, so no retry loop, transport, or filter task survives a
+connect/disconnect cycle.
 Runtime-status reporting and the process-level reconnect policy arrive with their own slices; this
-module neither reports nor retries on its own.
+module neither reports nor retries on its own. The registered xep_0030/xep_0115/xep_0199 plugins answer
+protocol IQ inside the stream (30-NATS-RPC.md, IQ Handling); the wrapper only writes the configured
+disco identity and derives the caps verification string at session establishment (issue #14).
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 slixmpp invokes its event handlers on that same loop, synchronously for plain-function handlers, which
@@ -28,8 +32,8 @@ from typing import cast
 from slixmpp import ClientXMPP
 from slixmpp.exceptions import IqError, IqTimeout
 from slixmpp.jid import InvalidJID
-from slixmpp.stanza import Iq
-from slixmpp.xmlstream import ElementBase, register_stanza_plugin
+from slixmpp.plugins.xep_0030 import XEP_0030
+from slixmpp.plugins.xep_0115 import XEP_0115
 
 from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
@@ -58,23 +62,6 @@ class _ClientState(StrEnum):
   DISCONNECTED = "disconnected"
   CONNECTING = "connecting"
   CONNECTED = "connected"
-
-
-class _PingPayload(ElementBase):
-  """The `urn:xmpp:ping` IQ payload (XEP-0199), registered on Iq once at import time.
-
-  A hand-registered payload keeps the wrapper free of plugin policy: XEP-0199's keepalive scheduling is
-  a later slice's decision, while the ping capability probe needs only this stanza.
-  """
-
-  name = "ping"
-  namespace = "urn:xmpp:ping"
-  plugin_attrib = "ping"
-
-
-# register_stanza_plugin mutates slixmpp's shared stanza plugin maps; registering once per process (like
-# slixmpp's own plugin registrations) keeps repeated XmppClient construction side-effect free.
-register_stanza_plugin(Iq, _PingPayload)
 
 
 class _ConnectOutcome:
@@ -169,8 +156,11 @@ class XmppClient:
     ``XmppTlsError`` instead of being accepted; in every TLS mode, a session that completed without
     authentication is reported as ``XmppAuthenticationError`` (package docstring). A session that was
     established but concurrently aborted by a ``disconnect()`` is reported as ``XmppConnectionError``
-    instead of success (class docstring). ``connect`` returns at session establishment; stream
-    liveness afterwards is the caller's concern (no keepalive or reconnect policy exists yet).
+    instead of success (class docstring). Before returning, ``connect`` writes the configured disco
+    identity and derives the caps verification string (``_prepare_discovery``, issue #14): a failure
+    there fails the connect with a typed error, and the returned session is immediately ready to answer
+    discovery queries. Stream liveness afterwards is the caller's concern (no keepalive or reconnect
+    policy exists yet).
     """
     if self._state is not _ClientState.DISCONNECTED:
       raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
@@ -231,13 +221,29 @@ class XmppClient:
       # nothing survives a connect/disconnect cycle).
       await self._abandon(client, outcome)
       raise
-    # A concurrent disconnect() aborts an in-flight attempt: it settles the outcome (disconnect)
-    # and tears the client down. When that settles or completes before this coroutine resumes, this
-    # attempt no longer owns the wrapper, and reporting the session as success would leave the
-    # wrapper wedged in connected with no client; fail the pending connect instead (class
-    # docstring). The concurrent teardown has already restored the disconnected state.
-    if self._disconnecting or self._outcome is not outcome or self._client is not client:
-      raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+    try:
+      # A concurrent disconnect() aborts an in-flight attempt: it settles the outcome (disconnect)
+      # and tears the client down. When that settles or completes before this coroutine resumes, this
+      # attempt no longer owns the wrapper, and reporting the session as success would leave the
+      # wrapper wedged in connected with no client; fail the pending connect instead (class
+      # docstring). The concurrent teardown has already restored the disconnected state.
+      if self._disconnecting or self._outcome is not outcome or self._client is not client:
+        raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+      # Discovery and capabilities are prepared while this attempt still owns the wrapper, so a
+      # failure (or a cancellation, or a concurrent disconnect inside preparation's await points)
+      # tears the attempt down through the same cleanup path as any other failure (module docstring:
+      # nothing survives a connect/disconnect cycle).
+      await self._prepare_discovery(client)
+      # Preparation awaits the event loop, so a concurrent disconnect may complete its teardown
+      # inside that window; the same ownership rule as the check above applies before the wrapper
+      # reports success (class docstring).
+      if self._disconnecting or self._outcome is not outcome or self._client is not client:
+        raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+    except BaseException:
+      # The cleanup is idempotent and ownership-guarded: when a concurrent disconnect already tore the
+      # attempt down, _abandon restores nothing and only refines the log (see _abandon).
+      await self._abandon(client, outcome)
+      raise
     self._outcome = None
     self._state = _ClientState.CONNECTED
     _LOGGER.info("XMPP session established for %s (tls=%s)", session.bound_jid, session.tls_version)
@@ -310,6 +316,29 @@ class XmppClient:
       raise XmppClientError(f"ping() was answered with an IQ error ({condition})") from exc
     return time.monotonic() - started
 
+  async def _prepare_discovery(self, client: ClientXMPP) -> None:
+    """Write the configured disco identity and derive the caps verification string (issue #14).
+
+    Runs after session establishment while the attempt owns the wrapper, so the bound JID is final:
+    the static disco store keys its nodes by it, and the prepared ``caps_node#ver`` node answers peer
+    queries for the lifetime of the stream. ``update_caps`` derives the verification string from the
+    advertised disco#info and swallows ``XMPPError`` internally, so the verstring re-check below is
+    the fail-loud gate (docs/00-Intro.md): a bridge whose caps derivation failed is unusable, not
+    degradable, and its ``connect`` fails with a typed error.
+    """
+    disco = _disco_plugin(client)
+    caps = _caps_plugin(client)
+    _add_disco_identity(
+      disco,
+      self._config.disco.identity_category,
+      self._config.disco.identity_type,
+      self._config.disco.identity_name,
+    )
+    # broadcast=False: initial presence is the bootstrap's decision (30-NATS-RPC.md), and the caps
+    # out-filter stamps any future available presence once the verstring exists.
+    await _caps_update(caps)
+    _require_verstring(await _caps_verstring(caps))
+
   def _build_client(self) -> ClientXMPP:
     """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper).
 
@@ -337,6 +366,17 @@ class XmppClient:
     client.enable_starttls = config.tls_mode is TlsMode.STARTTLS
     client.enable_direct_tls = config.tls_mode is TlsMode.DIRECT_TLS
     client.enable_plaintext = config.tls_mode is TlsMode.DISABLED
+    # The protocol plugins answer their IQ exchanges inside the stream (package docstring); this wrapper
+    # only writes the configured identity and derives the caps verification string at session
+    # establishment (_prepare_discovery). XEP-0115 pulls its declared dependencies (xep_0030, xep_0128,
+    # xep_0004) automatically; registering xep_0030 first keeps that ordering deterministic.
+    _register_plugin(client, "xep_0030")
+    # sha-1 is the library's only ecosystem-baseline generation algorithm (docs/99-TODO.md); the
+    # verification string itself is always derived from the advertised disco#info (docs/00-Intro.md).
+    _register_plugin(client, "xep_0115", {"hash": "sha-1", "caps_node": config.disco.caps_node})
+    # XEP-0199 answers inbound pings (30-NATS-RPC.md, IQ Handling); its keepalive scheduling stays a
+    # later slice's decision, so it is pinned off explicitly instead of relying on the library default.
+    _register_plugin(client, "xep_0199", {"keepalive": False})
     return client
 
   def _start_connect(self, client: ClientXMPP) -> None:
@@ -503,3 +543,68 @@ def _tls_version(client: ClientXMPP) -> str | None:
   if isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject)):
     return client.socket.version()
   return None
+
+
+def _require_verstring(verstring: str | None) -> None:
+  """The fail-loud gate of ``_prepare_discovery``: an empty derivation is a typed failure.
+
+  ``update_caps`` swallows ``XMPPError`` internally, so the derived verification string is the only
+  signal the preparation left behind (docs/00-Intro.md): a bridge without it is unusable, not
+  degradable, and its ``connect`` fails instead of advertising a caps-less session.
+  """
+  if not verstring:
+    raise XmppClientError("entity capabilities derivation produced no verification string")
+
+
+def _register_plugin(client: ClientXMPP, name: str, pconfig: dict[str, str | bool] | None = None) -> None:
+  """Enable one slixmpp protocol plugin on the client (the wrapper's only plugin seam).
+
+  slixmpp 1.18 declares ``register_plugin`` partially untyped, so the call is confined here like the
+  other library-boundary helpers; a KeyError from an unknown plugin name is a programming error, not
+  an operator-facing failure.
+  """
+  client.register_plugin(name, pconfig)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _disco_plugin(client: ClientXMPP) -> XEP_0030:
+  """Return the client's XEP-0030 plugin (issue #14 discovery advertisement).
+
+  slixmpp's plugin manager is a string-keyed registry with untyped ``__getitem__`` (slixmpp 1.18);
+  reaching into it is confined to this thin accessor inside the wrapper (AGENTS.md, "XMPP access
+  through the wrapper").
+  """
+  plugin: XEP_0030 = client.plugin["xep_0030"]  # pyright: ignore[reportUnknownVariableType]
+  return plugin
+
+
+def _caps_plugin(client: ClientXMPP) -> XEP_0115:
+  """Return the client's XEP-0115 plugin; see ``_disco_plugin`` for the registry boundary."""
+  plugin: XEP_0115 = client.plugin["xep_0115"]  # pyright: ignore[reportUnknownVariableType]
+  return plugin
+
+
+def _add_disco_identity(disco: XEP_0030, category: str, itype: str, name: str) -> None:
+  """Register one disco identity on the client's base node; only the side effect is needed.
+
+  slixmpp 1.18 leaves ``add_identity``'s Future unparameterized, so the call is confined here like the
+  other library-boundary helpers.
+  """
+  disco.add_identity(category, itype, name)  # pyright: ignore[reportUnknownMemberType]
+
+
+async def _caps_update(caps: XEP_0115) -> None:
+  """Derive the caps verification string and register the ``caps_node#ver`` node (issue #14).
+
+  ``broadcast=False`` always: initial presence is the bootstrap's decision (30-NATS-RPC.md), and the
+  caps out-filter stamps any future available presence once the verstring exists.
+  """
+  await caps.update_caps(broadcast=False)
+
+
+async def _caps_verstring(caps: XEP_0115) -> str | None:
+  """Return the caps verification string assigned to the bridge's own JID, or None.
+
+  slixmpp 1.18 leaves ``get_verstring``'s parameter and Future unparameterized; the value is a
+  base64 string (XEP-0115).
+  """
+  return cast("str | None", await caps.get_verstring())  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]

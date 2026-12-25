@@ -85,6 +85,14 @@ those callers MUST account for the effective deployment contract.
   default): the account password then crosses the network unprotected by any challenge mechanism, which is part of
   why the opt-out is strongly discouraged. The SCRAM mechanisms remain TLS-only in every mode; pinning one while
   transport TLS is disabled is rejected at configuration load.
+- **Configurable service discovery and entity capabilities**: as a standard C2S client the bridge answers XEP-0030
+  discovery and XEP-0199 pings directly inside the XMPP layer (30-NATS-RPC.md, IQ Handling). The identity it advertises
+  (category, type, name) and its XEP-0115 capabilities node are operator-configurable under `[xmpp.disco]`
+  (`config.example.toml` lists the defaults); the capability verification string is never configured or hardcoded — the
+  XMPP library computes it from the actually advertised disco#info with its supported hash algorithm, so the advertised
+  feature set is exactly the set of protocol state machines the bridge enables, no more and no less. Capabilities ride
+  on available presence as the initial-presence bootstrap defines (30-NATS-RPC.md); the bridge publishes no presence
+  before that gate opens.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

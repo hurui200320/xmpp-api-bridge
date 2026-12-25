@@ -3,14 +3,14 @@
 Only this package touches slixmpp (AGENTS.md, "XMPP access through the wrapper"); other packages receive
 typed methods and plain value objects and never see slixmpp client objects, stanza implementation objects,
 or slixmpp error types. This package owns the client factory, the bounded connect/disconnect lifecycle,
-the transport-TLS enforcement, the XEP-0199 ping probe (issue #12), and the secure inbound XML admission
+the transport-TLS enforcement, the XEP-0199 ping probe (issue #12), the secure inbound XML admission
 (issue #13, see the ``admission`` module for its contract and for why slixmpp's ``safer-xml-parsing``
-extra is not used); stanza projection, discovery, keepalive policy, and RPC handling arrive with their
-own slices.
+extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities advertisement (issue #14);
+stanza projection, keepalive policy, and RPC handling arrive with their own slices.
 
-Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
-except the address-selection bullet, which is delegated library behavior documented from the slixmpp
-sources (only the delegation itself is probed):
+Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py
+and tests/unit/test_xmpp_disco.py, except the address-selection bullet, which is delegated library
+behavior documented from the slixmpp sources (only the delegation itself is probed):
 
 - JID normalization lowercases localpart and domainpart and keeps the resourcepart case-sensitive, so bare
   JIDs compare case-insensitively while full JIDs compare resourcepart-exactly (RFC 7622 equivalence).
@@ -34,6 +34,20 @@ sources (only the delegation itself is probed):
   ``tls_mode = DISABLED`` the wrapper permits unencrypted PLAIN — the only mechanism allowed off TLS
   (SaslMechanism) — to keep the documented opt-out operational (docs/00-Intro.md); SCRAM stays
   TLS-only in every mode.
+- Protocol IQ answering is delegated to the library: the registered xep_0030/xep_0199 handlers answer
+  disco#info, disco#items, and ping gets inside the stream (30-NATS-RPC.md, IQ Handling), and any other
+  inbound IQ get/set receives slixmpp's own feature-not-implemented error reply (RFC 6120 section 8.2.3
+  requires one). No bridge handler routes these exchanges to events or downstream code, so a
+  ping/discovery exchange cannot produce a duplicate downstream response.
+- Entity capabilities: the published verification string is computed by the library from the actually
+  advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
+  ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.
+  The advertised feature set is the library's session-bind result: ``http://jabber.org/protocol/disco#info``,
+  ``urn:xmpp:ping``, and ``http://jabber.org/protocol/caps``, plus ``jabber:x:data``, which the caps
+  machinery's XEP-0004 dependency adds for the data forms it processes.
+  Incoming peer caps are processed entirely by the library: an unknown hash falls back to a full
+  disco#info query without caching or assignment, and a verification string that does not match the
+  recomputed hash is rejected, so caps never fabricate support the bridge does not have.
 
 Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
 ``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``admission``, ``client``,

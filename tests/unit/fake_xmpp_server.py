@@ -108,7 +108,12 @@ class _ScriptedPeer:
     await self.writer.drain()
 
   async def take_iq(self) -> bytes:
-    """Wait for and pop one complete ``<iq>...</iq>`` block."""
+    """Wait for and pop one complete ``<iq>...</iq>`` block.
+
+    A childless result serializes self-closing (``<iq ... />``, slixmpp's form for empty answers), so
+    an attribute-only prefix ending in ``/>`` counts as a complete block too; an iq with children
+    always waits for its ``</iq>``.
+    """
     while True:
       start = self._buffer.find(b"<iq ")
       if start != -1:
@@ -116,6 +121,11 @@ class _ScriptedPeer:
         if end != -1:
           block = self._buffer[start : end + 5]
           self._buffer = self._buffer[:start] + self._buffer[end + 5 :]
+          return block
+        close = self._buffer.find(b"/>", start)
+        if close != -1 and b"<" not in self._buffer[start + 4 : close]:
+          block = self._buffer[start : close + 2]
+          self._buffer = self._buffer[:start] + self._buffer[close + 2 :]
           return block
       if b"</stream:stream>" in self._buffer:
         # The client sent its stream footer (a graceful disconnect): close immediately so the
@@ -179,6 +189,7 @@ class FakeXmppServer:
     close_after_header: bool = False,
     drop_pings: bool = False,
     ping_error: bool = False,
+    blanket_iq_results: bool = True,
     assigned_resource: str = "srv-assigned",
     prolog_dtd: str | None = None,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
@@ -191,6 +202,10 @@ class FakeXmppServer:
     self.close_after_header = close_after_header
     self.drop_pings = drop_pings
     self.ping_error = ping_error
+    # The default serving loop answers every non-bind IQ with an empty result (enough for the ping
+    # probe). The discovery scenarios answer their own scripted exchanges inside ``post_bind`` and
+    # disable the blanket so a late bridge-initiated IQ can never receive a bogus empty result.
+    self.blanket_iq_results = blanket_iq_results
     self.assigned_resource = assigned_resource
     # A DTD injected into the server prolog (valid XML position, before the stream root); the
     # admission scenarios use it to attack the client's parser during the connect phase. The client's
@@ -383,5 +398,9 @@ class FakeXmppServer:
           f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
           f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
         )
+      elif not self.blanket_iq_results:
+        # The scripted scenarios answer their own IQ exchanges; late bridge-initiated IQs are
+        # consumed silently instead of receiving a bogus empty result (constructor docstring).
+        pass
       else:
         await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')
