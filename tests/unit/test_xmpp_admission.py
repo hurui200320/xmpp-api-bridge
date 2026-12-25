@@ -121,6 +121,23 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertFalse(parser.take_stream_fatal())
     self.assertIsNone(parser.take_rejection())  # the verdict is single-shot
 
+  def test_non_ascii_stanza_name_bills_its_wire_bytes(self) -> None:
+    # The closing tag's width is billed in bytes, not characters (module docstring): the one-character
+    # CJK stanza name carries three wire bytes, so this stanza's bill lands at 514 against a 512 budget
+    # and is condemned. A character-counting bill would read 512 and admit it.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    stanza = "<消 xmlns='jabber:client' id='cjk' from='srv.unit.test/f'><body>" + "y" * 436 + "</body></消>"
+    parser.feed(stanza.encode())
+    _ = _drain(parser)
+    rejection = parser.take_rejection()
+    assert rejection is not None
+    self.assertIs(rejection.reason, StanzaViolationReason.SIZE)
+    self.assertEqual(rejection.name, "消")
+    self.assertEqual(rejection.stanza_id, "cjk")
+    self.assertFalse(parser.take_stream_fatal())
+
   def test_after_a_rejection_the_stream_still_admits_the_next_stanza(self) -> None:
     parser = _parser()
     parser.feed(b"<s:stream xmlns:s='jabber:client'>")

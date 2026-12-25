@@ -36,8 +36,8 @@ sources (only the delegation itself is probed):
   TLS-only in every mode.
 
 Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
-``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``client``, ``values``,
-and ``errors`` modules are package-internal: cross-package callers import only from
+``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``admission``, ``client``,
+``values``, and ``errors`` modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """

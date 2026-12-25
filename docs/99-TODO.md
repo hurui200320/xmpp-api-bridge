@@ -193,6 +193,13 @@ serializer for its own stream-error closes by writing the RFC 6120 element raw
 (`src/xmpp_api_bridge/xmpp/admission.py`, `_close_stream_with_error`); slixmpp's stock parse-error close still
 goes through the broken serializer.
 
+Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
+well-formedness, so a conforming peer parser cannot read the error element at all and only observes the
+connection close; the stream error condition is lost to the peer. No bridge functionality depends on the peer
+reading the condition: the stock close always follows a framing violation the peer itself produced, and the
+bridge's own admission closes bypass the serializer and stay well-formed. The defect is therefore accepted as
+an upstream issue and only tracked here.
+
 Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
 in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.

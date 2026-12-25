@@ -398,15 +398,20 @@ class _SecuredStreamParser:
     # fallback keeps the verdict conservative instead of under-counting.
     open_start = self._open_stanza_start
     self._open_stanza_start = None
+    # The closing tag's width in wire bytes: "</" plus the name's UTF-8 bytes plus ">". Characters are
+    # not wire bytes (a one-character CJK name carries three bytes), so the bill counts the name's byte
+    # length; the closing tag's namespace prefix is not observable at this event and stays the residual
+    # corner documented in the module docstring.
+    name_bytes = len(self._addressing.name.encode())
     if self._violation is None:
       bill = -1
       if offset >= 0 and open_start is not None and open_start >= 0:
-        bill = offset - open_start + len(self._addressing.name) + 3  # the closing tag's minimum width
+        bill = offset - open_start + name_bytes + 3
       if bill < 0 or bill > self._budgets.max_stanza_bytes:
         self._violation = StanzaViolationReason.SIZE
     violation, self._violation = self._violation, None
     if offset >= 0:
-      self._consumed_through = offset + len(self._addressing.name) + 3
+      self._consumed_through = offset + name_bytes + 3
     else:
       self._consumed_through = self._fed_total
     if violation is None:
