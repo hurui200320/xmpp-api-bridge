@@ -176,12 +176,44 @@ integration-counted bridge code driven against the real broker; the former no-da
 same change, so a suite that fails before exercising counted code fails the gate instead of passing with a warning.
 
 The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
-`nats_io` wrapper counted, and Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver, raising it to 50%
-(`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
+`nats_io` wrapper counted, Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver and raised it to 50%, and
+Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to the newly measured
+55% (`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
 waits for the `xmpp/` wrapper to register the slixmpp-omemo plugin, and the probe listener for its own suite).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
+
+## Upstream slixmpp Stream-Error Serializer Defect
+
+slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix-mapping block, so every
+top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
+prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
+serializer for its own stream-error closes by writing the RFC 6120 element raw
+(`src/xmpp_api_bridge/xmpp/admission.py`, `_close_stream_with_error`); slixmpp's stock parse-error close still
+goes through the broken serializer.
+
+Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
+well-formedness, so a conforming peer parser cannot read the error element at all and only observes the
+connection close; the stream error condition is lost to the peer. No bridge functionality depends on the peer
+reading the condition: the stock close always follows a framing violation the peer itself produced, and the
+bridge's own admission closes bypass the serializer and stay well-formed. The defect is therefore accepted as
+an upstream issue and only tracked here.
+
+Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
+in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
+form.
+
+## Rejection Reply and Log Volume Under Violation Floods
+
+The admission layer answers every rejected stanza with a `resource-constraint` stanza error where the protocol
+permits one (20-NATS-Producer.md, Inbound XML Admission) and records one WARNING log line per rejection
+(`src/xmpp_api_bridge/xmpp/admission.py`, `_reply_rejection`). Depth, attribute, and extension violations can
+condemn stanzas far below `max_stanza_bytes`: a minimal depth-violating stanza is tens of bytes on the wire while
+each reply is one to two hundred, so a remote entity pumping such stanzas through the server obtains a bounded but
+repeated reply amplification and a log record per rejected stanza. The behavior matches the documented contract;
+this entry records the operational characteristic so a later slice can decide whether rejection replies or
+admission log records need their own rate bound.
 
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 

@@ -31,7 +31,8 @@ from slixmpp.jid import InvalidJID
 from slixmpp.stanza import Iq
 from slixmpp.xmlstream import ElementBase, register_stanza_plugin
 
-from xmpp_api_bridge.config import TlsMode, XmppConfig
+from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
+from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.errors import (
   XmppAuthenticationError,
   XmppClientError,
@@ -120,7 +121,8 @@ class _ConnectOutcome:
 class XmppClient:
   """One XMPP account connection: typed connect/disconnect/ping over a privately owned slixmpp client.
 
-  The slixmpp client never leaves this class. ``connect`` waits a bounded time for session
+  The slixmpp client never leaves this class; it enforces the secure inbound XML admission (admission.py)
+  with the ``inbound_budgets`` passed to the constructor. ``connect`` waits a bounded time for session
   establishment and returns a ``SessionInfo``; every failure mode maps to a typed error from
   ``xmpp_api_bridge.xmpp.errors``. ``connect`` and ``ping`` are driven sequentially by the owner;
   ``disconnect`` may additionally be called from another task to abort a ``connect`` in progress,
@@ -135,8 +137,11 @@ class XmppClient:
   synchronously while slixmpp's abort fallback finishes the stream teardown.
   """
 
-  def __init__(self, xmpp_config: XmppConfig) -> None:
+  def __init__(self, xmpp_config: XmppConfig, *, inbound_budgets: InboundXmlBudgets) -> None:
     self._config = xmpp_config
+    # The inbound XML admission budgets are their own config section (``[xml.inbound]``), so the
+    # composition root passes them next to the XMPP section (admission.py owns their enforcement).
+    self._inbound_budgets = inbound_budgets
     self._client: ClientXMPP | None = None
     self._state = _ClientState.DISCONNECTED
     # The in-flight connect's settlement channel; non-None exactly while an attempt owns the wrapper,
@@ -306,7 +311,11 @@ class XmppClient:
     return time.monotonic() - started
 
   def _build_client(self) -> ClientXMPP:
-    """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper)."""
+    """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper).
+
+    The client is an ``AdmissionClientXMPP``: slixmpp's inbound parser is replaced by the secure
+    admission layer (see ``admission.py`` for its contract), with the budgets this wrapper received.
+    """
     config = self._config
     jid = f"{config.jid}/{config.resource}" if config.resource is not None else config.jid
     # A custom context changes only the trust roots: slixmpp's default context and this one both keep
@@ -317,9 +326,10 @@ class XmppClient:
     # authenticate at all (docs/00-Intro.md). Permit PLAIN there — the only mechanism allowed off
     # TLS, per the SaslMechanism allowlist; SCRAM stays TLS-only in every mode.
     plugin_config = {"feature_mechanisms": {"unencrypted_plain": True}} if config.tls_mode is TlsMode.DISABLED else None
-    client = ClientXMPP(
+    client = AdmissionClientXMPP(
       jid,
       config.password.get_secret_value(),
+      self._inbound_budgets,
       plugin_config=plugin_config,
       ssl_context=ssl_context,
       sasl_mech=config.sasl_mechanism.value if config.sasl_mechanism is not None else None,

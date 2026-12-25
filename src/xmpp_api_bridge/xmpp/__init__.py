@@ -2,10 +2,11 @@
 
 Only this package touches slixmpp (AGENTS.md, "XMPP access through the wrapper"); other packages receive
 typed methods and plain value objects and never see slixmpp client objects, stanza implementation objects,
-or slixmpp error types. This slice (issue #12) owns the client factory, the bounded connect/disconnect
-lifecycle, the transport-TLS enforcement, and the XEP-0199 ping probe; parser hardening (secure inbound
-XML admission) is tracked as issue #13, and stanza projection, discovery, keepalive policy, and RPC
-handling arrive with their own slices.
+or slixmpp error types. This package owns the client factory, the bounded connect/disconnect lifecycle,
+the transport-TLS enforcement, the XEP-0199 ping probe (issue #12), and the secure inbound XML admission
+(issue #13, see the ``admission`` module for its contract and for why slixmpp's ``safer-xml-parsing``
+extra is not used); stanza projection, discovery, keepalive policy, and RPC handling arrive with their
+own slices.
 
 Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
 except the address-selection bullet, which is delegated library behavior documented from the slixmpp
@@ -35,8 +36,8 @@ sources (only the delegation itself is probed):
   TLS-only in every mode.
 
 Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
-``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``client``, ``values``,
-and ``errors`` modules are package-internal: cross-package callers import only from
+``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``admission``, ``client``,
+``values``, and ``errors`` modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """
