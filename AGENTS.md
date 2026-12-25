@@ -91,6 +91,11 @@ single source of truth and this section only points at the relevant modules.
 - XML parsing: all inbound/outbound XML parsing in bridge code uses `defusedxml`; `xml.etree.ElementTree` must not
   be imported in `src/` (slixmpp's internal parser usage is out of scope). Enforcing this on the inbound stream is
   implemented inside the `xmpp/` wrapper by wrapping slixmpp's parser; there is no second XML parsing path.
+- Non-blocking upstream issues should be recorded instead of fix. For example, if slixmpp has non-standard
+  implementation, but it's not blocking us from implementing our code, then we should record that defect to TODO, so
+  we can re-verify them when we upgrade packages. If the upstream bug is blocking us, we should apply the fix or
+  workaround with detailed docstring or comments to explain, so we can re-verify upstream and avoid double fix when we
+  upgrade packages.
 
 ## Module boundaries — Kotlin-style encapsulation
 
