@@ -82,6 +82,19 @@ class SecuredStreamParserTest(unittest.TestCase):
     with self.assertRaises(ParseError):
       _drain(parser)
 
+  def test_malformed_framing_error_is_queued_for_read_events_not_feed(self) -> None:
+    # The framing-level counterpart of the entity test: a mismatched tag must not raise from feed
+    # (a synchronous raise would escape slixmpp's ParseError-only handling into the transport) but
+    # surface from read_events, where the stock not-well-formed branch consumes it and the
+    # broken-parse verdict latches.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _drain(parser)
+    parser.feed(b"</mess>")
+    with self.assertRaises(ParseError):
+      _drain(parser)
+    self.assertTrue(parser.take_framing_broken())
+
   def test_predefined_entities_parse_without_declarations(self) -> None:
     parser = _parser()
     parser.feed(b"<s:stream xmlns:s='jabber:client'><m xmlns='jabber:client'><b>a &amp; b &lt; c</b></m>")

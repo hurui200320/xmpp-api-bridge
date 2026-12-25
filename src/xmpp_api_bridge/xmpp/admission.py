@@ -89,7 +89,8 @@ Enforcement shape (decisions recorded here once):
   ``_deliver_reply``). When a fatal allowance close shares a drain with condemned terminated
   stanzas, those replies are issued before the stream error; when framing is already broken (the stock
   close ran), pending verdicts stand without replies, because nothing may follow a stream error on the
-  wire.
+  wire. The reply and log volume this produces under a flood of violating stanzas is recorded in
+  docs/99-TODO.md ("Rejection Reply and Log Volume Under Violation Floods").
 
 Stream-management seam for later slices: every admission verdict is settled synchronously inside
 ``data_received`` — an admitted stanza dispatches, a rejected stanza's reply (if any) is issued or
@@ -365,8 +366,10 @@ class _SecuredStreamParser:
     self._stanza_depth += 1
     if self._stanza_depth == 1:
       # The stanza root opens: bill from its own opening tag (exact billing, module docstring) and
-      # start the per-stanza counters.
-      self._open_stanza_start = offset if offset >= 0 else self._fed_total
+      # start the per-stanza counters. A missing offset (a builder/event desync that cannot happen
+      # while the callbacks and events stay 1:1) leaves the start unset, so the closing bill falls
+      # back to -1 and the stanza is condemned: an unmeasurable bill must reject, not under-count.
+      self._open_stanza_start = offset if offset >= 0 else None
       self._attribute_total = len(element.attrib)
       self._child_count = 0
       self._addressing = _StanzaAddressing.from_element(element)
@@ -394,8 +397,8 @@ class _SecuredStreamParser:
           self._violation = StanzaViolationReason.EXTENSIONS
       return element
     # depth == 1: the stanza completes, and slixmpp dispatches exactly this element. The byte bill is
-    # the exact wire span from the opening tag to the closing tag (module docstring); a negative offset
-    # fallback keeps the verdict conservative instead of under-counting.
+    # the exact wire span from the opening tag to the closing tag (module docstring); a missing offset
+    # on either end bills -1 and condemns the stanza (see _track_start for the desync rationale).
     open_start = self._open_stanza_start
     self._open_stanza_start = None
     # The closing tag's width in wire bytes: "</" plus the name's UTF-8 bytes plus ">". Characters are
@@ -652,6 +655,24 @@ def _verify_composition() -> None:
     raise RuntimeError(f"secure parser composition broke, unexpected events: {events!r}")
   if probe.take_stream_fatal() or probe.take_rejection() is not None:
     raise RuntimeError("secure parser composition produced a verdict for a clean document")
+  framing = _SecuredStreamParser(InboundXmlBudgets())
+  try:
+    framing.feed(b"<r></mess>")
+  except Exception as exc:
+    raise RuntimeError(
+      "framing errors must stay queued for read_events (slixmpp's stock branch consumes them there); "
+      "a synchronous feed raise would escape its ParseError-only handling into the transport"
+    ) from exc
+  raised = False
+  try:
+    list(framing.read_events())
+  except ET.ParseError:
+    raised = True
+  if not raised or not framing.take_framing_broken():
+    raise RuntimeError(
+      "malformed framing must surface as a ParseError from read_events and latch the broken-parse "
+      "verdict; a swallowed error would let slixmpp keep parsing an unreadable stream"
+    )
   attack = _SecuredStreamParser(InboundXmlBudgets())
   try:
     attack.feed(b'<!DOCTYPE r [<!ENTITY e "boom">]><r/>')

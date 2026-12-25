@@ -204,6 +204,17 @@ Worth reporting upstream and revisiting on the next slixmpp upgrade: if the seri
 in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
 
+## Rejection Reply and Log Volume Under Violation Floods
+
+The admission layer answers every rejected stanza with a `resource-constraint` stanza error where the protocol
+permits one (20-NATS-Producer.md, Inbound XML Admission) and records one WARNING log line per rejection
+(`src/xmpp_api_bridge/xmpp/admission.py`, `_reply_rejection`). Depth, attribute, and extension violations can
+condemn stanzas far below `max_stanza_bytes`: a minimal depth-violating stanza is tens of bytes on the wire while
+each reply is one to two hundred, so a remote entity pumping such stanzas through the server obtains a bounded but
+repeated reply amplification and a log record per rejected stanza. The behavior matches the documented contract;
+this entry records the operational characteristic so a later slice can decide whether rejection replies or
+admission log records need their own rate bound.
+
 ## Concurrent Integration Runs: Random Compose Project Name and Ports
 
 The test stack currently runs under the fixed compose project name `xmppbridge-test` with fixed `127.0.0.1` host
