@@ -21,6 +21,7 @@ from unittest import mock
 
 from defusedxml.ElementTree import fromstring
 from pydantic import SecretStr
+from slixmpp import __version__
 from slixmpp.exceptions import XMPPError
 from slixmpp.plugins.xep_0115 import XEP_0115
 
@@ -161,9 +162,10 @@ class DiscoTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class DiscoveryAnsweringTest(DiscoTestCase):
-  """The bridge answers protocol IQ inside the stream with the configured identity (issue #14)."""
+  """The bridge answers protocol IQ inside the stream with the configured identity, and the
+  library's own fallback errors unknown IQ gets (issue #14)."""
 
-  async def test_bridge_answers_disco_info_items_node_ver_and_ping(self) -> None:
+  async def test_bridge_answers_protocol_iq_inside_the_stream(self) -> None:
     server = await self.start_server()
     exchange = _ScriptedExchange()
 
@@ -192,6 +194,11 @@ class DiscoveryAnsweringTest(DiscoTestCase):
         f"<query xmlns='{_DISCO_INFO_NS}' node='{self._DISCO.caps_node}#{ver}'/></iq>"
       )
       exchange.record(await peer.take_iq())
+      # An unknown-namespace IQ get matches no handler: the library's own fallback answers it with
+      # feature-not-implemented inside the stream (30-NATS-RPC.md, IQ Handling) — never silence,
+      # never a downstream event (package docstring).
+      await peer.send(f"<iq id='d6' type='get' to='{target}'><query xmlns='urn:example:unknown'/></iq>")
+      exchange.record(await peer.take_iq())
       exchange.done.set()
 
     server.post_bind = scenario  # pyright: ignore[reportAttributeAccessIssue]
@@ -218,6 +225,10 @@ class DiscoveryAnsweringTest(DiscoTestCase):
     self.assertEqual(node.get("type"), "result")
     self.assertEqual(_identities(node), _identities(info), "node#ver repeats the advertised data")
     self.assertEqual(_features(node), _features(info))
+
+    unhandled = _parse(exchange.blocks[5])
+    self.assertEqual(unhandled.get("type"), "error")
+    self.assertIn(b"feature-not-implemented", exchange.blocks[5])
 
 
 class DiscoveryPreparationTest(DiscoTestCase):
@@ -257,11 +268,11 @@ class DiscoveryPreparationTest(DiscoTestCase):
       await caps.get_verstring(str(inner.boundjid.full)),  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
       verstring,
     )
-    # The slixmpp default caps node holds nothing: the configuration, not the library default, is
-    # what the bridge publishes.
+    # The library's built-in default caps node holds nothing: the configuration, not the library
+    # default, decides what the bridge publishes.
     with self.assertRaises(XMPPError):
       await disco.get_info(  # pyright: ignore[reportUnknownMemberType]
-        local=True, node=f"https://github.com/hurui200320/xmpp-api-bridge#{verstring}"
+        local=True, node=f"http://slixmpp.com/ver/{__version__}#{verstring}"
       )
 
   async def test_an_empty_derivation_fails_the_wrapper_loudly(self) -> None:
