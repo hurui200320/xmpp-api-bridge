@@ -55,6 +55,22 @@ Establishes a resilient C2S connection before handling chat traffic.
 - **XEP-0115 (Entity Capabilities)**: Publishes a hash of `disco#info` features in `<presence>` to avoid repeated IQ
   discovery storms on connect.
 - **XEP-0199 (XMPP Ping)**: Application-layer heartbeat to detect half-open connections dropped by NAT or firewalls.
+  The XMPP layer answers inbound pings inside the stream and can explicitly ping the server or a peer's full JID; a
+  successful ping returns round-trip seconds measured on a monotonic clock, an IQ error answer is a typed remote-error
+  outcome that carries the stanza condition, a missing reply before the deadline is a typed timeout, and a stream that
+  ends while a ping is pending is a typed connection failure. Internal ping exchanges never produce NATS events
+  (30-NATS-RPC.md, IQ Handling).
+  After session establishment the wrapper runs one server probe at a time, waiting the configured `[xmpp.keepalive]`
+  interval before the first and each subsequent probe; a correlated IQ error answer still demonstrates that the stream
+  is responsive. The wrapper owns reconnection: when a keepalive reply misses its deadline, or an established stream
+  ends for any other reason the wrapper did not cause, it ends a half-open stream itself and re-establishes the stream
+  on the same slixmpp client through its own connect seam, which keeps XEP-0198 stream resumption (below) possible for
+  a recovered stream. The session owner observes every such transition through a typed wrapper callback (DISCONNECTED,
+  then RECONNECTED_FRESH, or RESUMED once XEP-0198 is active) and re-runs the fresh-stream bootstrap defined in
+  30-NATS-RPC.md; recovery failure escalation (for example giving up or exiting after exhausted retries) is a
+  composition-layer policy deferred to Phase 0.4 (docs/99-TODO.md). An intentional shutdown cancels the probe loop
+  and pending requests; liveness and readiness never change because of ordinary XMPP loss or recovery
+  (40-Health-Probe.md).
 - **XEP-0198 (Stream Management)**: Tracks inbound/outbound stanza counts with ACKs and enables Stream Resumption to
   prevent message loss across transient disconnects.
 

@@ -51,6 +51,14 @@ password = "${XAB_XMPP_PASSWORD}"
 # identity_name = "xmpp-api-bridge"
 # caps_node = "https://github.com/hurui200320/xmpp-api-bridge"
 
+# [xmpp.keepalive]
+# Periodic XEP-0199 server probes (docs/10-XMPP-Roadmap.md, Phase 0). The wrapper probes the server every
+# interval and re-establishes the stream on the same client when a reply misses the timeout (or the stream
+# ends unexpectedly); the timeout must stay below the interval. Both times must be finite and positive.
+# enabled = true
+# interval_seconds = 300.0
+# timeout_seconds = 30.0
+
 [nats]
 # One or more NATS server URLs using nats:// or tls://.
 servers = ["nats://127.0.0.1:4222"]

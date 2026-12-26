@@ -23,12 +23,18 @@ from xmpp_api_bridge.xmpp import (
   XmppClient,
   XmppClientError,
   XmppConnectionError,
+  XmppPingError,
   XmppTimeoutError,
   XmppTlsError,
 )
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.client import _ClientState, _ConnectOutcome, _tls_version  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.xmpp.client import (  # pyright: ignore[reportPrivateUsage]
+  _ClientState,  # pyright: ignore[reportPrivateUsage]
+  _ConnectOutcome,  # pyright: ignore[reportPrivateUsage]
+  _reason_text,  # pyright: ignore[reportPrivateUsage]
+  _tls_version,  # pyright: ignore[reportPrivateUsage]
+)
 
 from .fake_xmpp_server import FakeXmppServer
 
@@ -238,13 +244,15 @@ class PingBehaviorTest(XmppClientTestCase):
     with self.assertRaises(XmppTimeoutError):
       await client.ping(timeout_seconds=0.5)
 
-  async def test_ping_error_reply_maps_to_client_error(self) -> None:
+  async def test_ping_error_reply_maps_to_ping_error(self) -> None:
     server = await self.start_server(tls="direct", ping_error=True)
     client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
     await client.connect()
-    with self.assertRaises(XmppClientError) as caught:
+    with self.assertRaises(XmppPingError) as caught:
       await client.ping()
     self.assertIn("IQ error", str(caught.exception))
+    self.assertEqual(caught.exception.target, server.domain)
+    self.assertEqual(caught.exception.condition, "feature-not-implemented")
 
 
 class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
@@ -255,6 +263,30 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
   """
 
   _session = SessionInfo(bound_jid="probe@srv.unit.test/r", resource="r", tls_version=None)
+
+  async def test_stream_ended_refuses_the_settled_session(self) -> None:
+    # The ownership guard turns a stream that died between session_start and connect() resuming into
+    # a typed failure instead of a success reporting a dead stream (_ConnectOutcome.stream_ended).
+    outcome = _ConnectOutcome()
+    outcome.stream_ended = True
+    wrapper = XmppClient(
+      XmppConfig(jid="probe@srv.unit.test", password=SecretStr("pw")), inbound_budgets=InboundXmlBudgets()
+    )
+    bare = ClientXMPP("probe@srv.unit.test", "pw")
+    wrapper._client = bare  # pyright: ignore[reportPrivateUsage]
+    wrapper._outcome = outcome  # pyright: ignore[reportPrivateUsage]
+    try:
+      with self.assertRaises(XmppConnectionError):
+        wrapper._require_connect_owner(bare, outcome)  # pyright: ignore[reportPrivateUsage]
+    finally:
+      wrapper._client = None  # pyright: ignore[reportPrivateUsage]
+
+  def test_reason_text_renders_strings_and_exceptions(self) -> None:
+    # slixmpp delivers either the disconnect reason string or the transport exception (client.py);
+    # a missing reason names its absence instead of rendering "None".
+    self.assertEqual(_reason_text(None), "stream lost without a reason")
+    self.assertEqual(_reason_text("footer timeout"), "footer timeout")
+    self.assertEqual(_reason_text(ValueError("boom")), "ValueError: boom")
 
   async def test_success_is_single_shot(self) -> None:
     outcome = _ConnectOutcome()

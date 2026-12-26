@@ -3,14 +3,17 @@
 Only this package touches slixmpp (AGENTS.md, "XMPP access through the wrapper"); other packages receive
 typed methods and plain value objects and never see slixmpp client objects, stanza implementation objects,
 or slixmpp error types. This package owns the client factory, the bounded connect/disconnect lifecycle,
-the transport-TLS enforcement, the XEP-0199 ping probe (issue #12), the secure inbound XML admission
-(issue #13, see the ``admission`` module for its contract and for why slixmpp's ``safer-xml-parsing``
-extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities advertisement (issue #14);
-stanza projection, keepalive policy, and RPC handling arrive with their own slices.
+the transport-TLS enforcement, XEP-0199 ping requests, the keepalive probe loop with same-client recovery
+and the typed stream-transition reporting (issue #15, see ``ping.py`` for the request mapping), the
+secure inbound XML admission (issue #13, see the ``admission`` module for its contract and for why
+slixmpp's ``safer-xml-parsing`` extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities
+advertisement (issue #14); stanza projection, stream resumption, and RPC handling arrive with their own
+slices.
 
-Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py
-and tests/unit/test_xmpp_disco.py, except the address-selection bullet, which is delegated library
-behavior documented from the slixmpp sources (only the delegation itself is probed):
+Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
+tests/unit/test_xmpp_disco.py, and tests/unit/test_xmpp_ping.py, except the address-selection bullet,
+which is delegated library behavior documented from the slixmpp sources (only the delegation itself is
+probed):
 
 - JID normalization lowercases localpart and domainpart and keeps the resourcepart case-sensitive, so bare
   JIDs compare case-insensitively while full JIDs compare resourcepart-exactly (RFC 7622 equivalence).
@@ -39,6 +42,20 @@ behavior documented from the slixmpp sources (only the delegation itself is prob
   inbound IQ get/set receives slixmpp's own feature-not-implemented error reply (RFC 6120 section 8.2.3
   requires one). No bridge handler routes these exchanges to events or downstream code, so a
   ping/discovery exchange cannot produce a duplicate downstream response.
+- Keepalive and recovery (issue #15): slixmpp 1.18 has no automatic reconnection at all — a transport
+  loss fires ``session_end`` and ``disconnected`` and nothing retries, and the xep_0199 keepalive would
+  both disable itself on that event and, for a ping timeout, call ``reconnect`` outside the wrapper's
+  lifecycle. The wrapper therefore owns the probe loop (``ping.py``) and every reconnection: a
+  half-open stream is ended by the wrapper itself (``disconnect(0.0)``), and the ``disconnected``
+  handler starts the fresh connection on the same client object through the wrapper's own ``connect``
+  seam. slixmpp's ``XMLStream.reconnect`` is deliberately not used (its disposable event handler is
+  neither owned nor cancellable, so a teardown racing the recovery could start an unowned attempt).
+  The same-client object keeps the library's plugin state (disco store, caps node, and — from issue
+  #16 — the XEP-0198 resumption state) alive across recovery. The plugin's higher-level ``ping`` is
+  not used: it swallows an own-host IQ error answer and times on the wall clock. A keepalive task
+  cancelled mid-probe leaves slixmpp's deadline housekeeping to clean the registered handler up; the
+  library's timeout callback guards already-done futures, so no late exception escapes a cancelled
+  probe.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.
@@ -49,9 +66,9 @@ behavior documented from the slixmpp sources (only the delegation itself is prob
   disco#info query without caching or assignment, and a verification string that does not match the
   recomputed hash is rejected, so caps never fabricate support the bridge does not have.
 
-Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
-``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``admission``, ``client``,
-``values``, and ``errors`` modules are package-internal: cross-package callers import only from
+Package-public names: ``XmppClient``, ``SessionInfo``, ``StreamTransition``, ``XmppClientError``,
+``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``, and
+``XmppPingError``. The other modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """
@@ -61,17 +78,20 @@ from xmpp_api_bridge.xmpp.errors import (
   XmppAuthenticationError,
   XmppClientError,
   XmppConnectionError,
+  XmppPingError,
   XmppTimeoutError,
   XmppTlsError,
 )
-from xmpp_api_bridge.xmpp.values import SessionInfo
+from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
 
 __all__ = [
   "XmppClient",
   "SessionInfo",
+  "StreamTransition",
   "XmppAuthenticationError",
   "XmppClientError",
   "XmppConnectionError",
+  "XmppPingError",
   "XmppTlsError",
   "XmppTimeoutError",
 ]
