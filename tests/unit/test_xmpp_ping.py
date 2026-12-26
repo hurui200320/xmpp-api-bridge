@@ -1,0 +1,394 @@
+"""Unit tests for the typed XEP-0199 ping mapping and the wrapper's keepalive loop (issue #15).
+
+The ping module maps slixmpp's raw request outcomes onto the wrapper's typed errors; the keepalive
+loop in ``client.py`` probes the server on the configured cadence and recovers a lost or half-open
+stream by re-establishing it on the same slixmpp client (docs/10-XMPP-Roadmap.md, Phase 0). These
+tests drive the real slixmpp stack against the scripted fake server: transport, IQ correlation, and
+the event dispatch are all real; only the server side is scripted.
+
+Every keepalive scenario runs on shortened cadences (interval below a second), so a full
+timeout-recovery-establishment cycle completes in well under the unit suite's budget. The final
+per-test ``disconnect`` also proves the recovery bookkeeping tears down cleanly (quiescence check).
+"""
+
+import asyncio
+import math
+import unittest
+from collections.abc import Callable
+
+from pydantic import SecretStr
+from slixmpp import ClientXMPP
+
+from support.quiescence import assert_quiescent
+from xmpp_api_bridge.config import InboundXmlBudgets, KeepaliveConfig, TlsMode, XmppConfig
+from xmpp_api_bridge.events import ConnectionState
+from xmpp_api_bridge.xmpp import (
+  XmppClient,
+  XmppClientError,
+  XmppConnectionError,
+  XmppPingError,
+  XmppTimeoutError,
+)
+from xmpp_api_bridge.xmpp.ping import ping_once
+from xmpp_api_bridge.xmpp.values import StreamTransition
+
+from .fake_xmpp_server import FakeXmppServer
+
+# Shortened cadences shared by the keepalive scenarios: the probe deadline must stay below the
+# interval (KeepaliveConfig's own rule), and the error-answer window must span at least two probes.
+_CADENCE = KeepaliveConfig(interval_seconds=0.1, timeout_seconds=0.05)
+_RECOVERY_CADENCE = KeepaliveConfig(interval_seconds=0.2, timeout_seconds=0.05)
+
+
+class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
+  """Shared fixture: one fake server and one wrapper per test, torn down before the quiescence check."""
+
+  async def asyncSetUp(self) -> None:
+    self._client: XmppClient | None = None
+    self._server: FakeXmppServer | None = None
+    self.transitions: list[StreamTransition] = []
+
+  async def asyncTearDown(self) -> None:
+    if self._client is not None:
+      await self._client.disconnect()
+    if self._server is not None:
+      await self._server.close()
+    await assert_quiescent(self)
+
+  async def start_server(
+    self,
+    *,
+    tls: str = "none",
+    drop_pings: bool = False,
+    ping_error: bool = False,
+    drop_first_pings: int = 0,
+    drop_transport_on_first_iq: int = 0,
+    unauthenticated_after_first: bool = False,
+  ) -> FakeXmppServer:
+    server = FakeXmppServer(
+      tls=tls,
+      drop_pings=drop_pings,
+      ping_error=ping_error,
+      drop_first_pings=drop_first_pings,
+      drop_transport_on_first_iq=drop_transport_on_first_iq,
+      unauthenticated_after_first=unauthenticated_after_first,
+    )
+    await server.start()
+    self._server = server
+    return server
+
+  def client(
+    self,
+    xmpp_config: XmppConfig,
+    *,
+    observe_transitions: bool = True,
+    on_transition: Callable[[StreamTransition], None] | None = None,
+  ) -> XmppClient:
+    if on_transition is None:
+      on_transition = self.transitions.append if observe_transitions else None
+    self._client = XmppClient(xmpp_config, inbound_budgets=InboundXmlBudgets(), on_stream_transition=on_transition)
+    return self._client
+
+  def slixmpp_client(self) -> ClientXMPP:
+    """White-box access to the live slixmpp client (AGENTS.md, "Underscore means internal"): the
+    resumed-transition probe needs the event dispatch seam of the wrapper's private client object."""
+    wrapper = self._client
+    assert wrapper is not None
+    inner = wrapper._client  # pyright: ignore[reportPrivateUsage]
+    assert inner is not None
+    return inner
+
+  def config(
+    self,
+    server: FakeXmppServer,
+    *,
+    tls_mode: TlsMode = TlsMode.DISABLED,
+    keepalive: KeepaliveConfig | None = None,
+  ) -> XmppConfig:
+    # Plaintext keeps the keepalive scenarios on the fastest scripted session; transport security
+    # is orthogonal here and covered by the connect suites.
+    return XmppConfig(
+      jid=f"probe@{server.domain}",
+      password=SecretStr("secret-pw"),
+      tls_mode=tls_mode,
+      tls_ca_file=str(server.cert_path) if tls_mode is not TlsMode.DISABLED else None,
+      host=server.host,
+      port=server.port,
+      keepalive=keepalive if keepalive is not None else KeepaliveConfig(),
+    )
+
+  async def wait_until(
+    self, predicate: Callable[[], bool], timeout_seconds: float = 5.0, message: str = "condition never held"
+  ) -> None:
+    """Poll a server/wrapper observation until it holds; a deadline miss fails the test deterministically."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while not predicate():
+      if loop.time() >= deadline:
+        self.fail(f"{message} within {timeout_seconds:g}s")
+      await asyncio.sleep(0.005)
+
+
+class PingRequestTest(KeepaliveTestCase):
+  """The typed outcome mapping and the target rules (ping.py)."""
+
+  async def test_answered_server_ping_returns_finite_rtt(self) -> None:
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertTrue(math.isfinite(rtt))
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_answered_peer_ping_returns_finite_rtt(self) -> None:
+    # An explicit full-JID target (here the bridge's own bound JID) is routed through the same
+    # blanket responder; the request carries the target instead of the server's domain.
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    session = await client.connect()
+    rtt = await client.ping(timeout_seconds=2.0, target=session.bound_jid)
+    self.assertTrue(math.isfinite(rtt))
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_peer_ping_requires_a_full_jid(self) -> None:
+    # XEP-0199 probes an entity: a bare account JID would let the server answer on the account's
+    # behalf, blurring whose responsiveness was measured, so the wrapper refuses it up front.
+    server = await self.start_server(tls="direct")
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    for target in (f"probe@{server.domain}", f"{server.domain}", "not a jid"):
+      with self.subTest(target=target):
+        with self.assertRaises(XmppClientError) as caught:
+          await client.ping(timeout_seconds=2.0, target=target)
+        self.assertIn(target, str(caught.exception))
+        if target == "not a jid":
+          self.assertIn("not a usable XMPP JID", str(caught.exception))
+        else:
+          self.assertIn("full JID", str(caught.exception))
+
+  async def test_error_answer_carries_target_and_condition(self) -> None:
+    server = await self.start_server(tls="direct", ping_error=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    with self.assertRaises(XmppPingError) as caught:
+      await client.ping(timeout_seconds=2.0)
+    self.assertEqual(caught.exception.target, server.domain)
+    self.assertEqual(caught.exception.condition, "feature-not-implemented")
+
+  async def test_unanswered_ping_times_out(self) -> None:
+    server = await self.start_server(tls="direct", drop_pings=True)
+    client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
+    await client.connect()
+    with self.assertRaises(XmppTimeoutError):
+      await client.ping(timeout_seconds=0.2)
+
+  async def test_ping_without_a_transport_is_refused_before_registering(self) -> None:
+    # White-box (ping_once, package-internal): the transport pre-check turns an already-dead stream
+    # into the immediate typed connection error and keeps the doomed request from registering
+    # slixmpp's reply handler and deadline schedule at all (ping.py module docstring).
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    with self.assertRaises(XmppConnectionError):
+      await ping_once(client, 1.0, target="peer@srv.unit.test/r")
+
+
+class KeepaliveLoopTest(KeepaliveTestCase):
+  """The wrapper-owned probe cadence and the same-client recovery paths (issue #15)."""
+
+  async def test_keepalive_probes_on_the_configured_cadence(self) -> None:
+    server = await self.start_server()
+    client = self.client(self.config(server, keepalive=_CADENCE))
+    await client.connect()
+    # Two probes answered within a few cadence slots: the interval sleep is the loop's only pacing,
+    # so a missing or hoisted sleep would surface as a wildly larger count.
+    await self.wait_until(lambda: server.ping_count >= 2)
+    await asyncio.sleep(3 * _CADENCE.interval_seconds)
+    self.assertGreaterEqual(server.ping_count, 2)
+    self.assertLessEqual(server.ping_count, 6)
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(self.transitions, [])
+
+  async def test_keepalive_timeout_recovers_the_same_client(self) -> None:
+    # The exact-count drop makes the cycle deterministic: probe 1 is consumed, its deadline miss
+    # requests the recovery, and every later probe is answered, so exactly one reconnect happens.
+    server = await self.start_server(drop_first_pings=1)
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    session = await client.connect()
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    # The wrapper re-established the stream without any owner-driven connect and stayed connected.
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    lost, back = self.transitions
+    self.assertTrue(lost.recovery_scheduled)
+    self.assertIsNotNone(lost.reason)
+    self.assertIsNotNone(back.session)
+    if back.session is not None:
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
+      self.assertEqual(back.session.resource, session.resource)
+    # The recovery re-armed the cadence: the next probe runs against the new stream and succeeds.
+    await self.wait_until(lambda: server.ping_count >= 1)
+    await asyncio.sleep(2 * _RECOVERY_CADENCE.interval_seconds)
+    self.assertEqual(server.connections, 2)
+    self.assertEqual(len(self.transitions), 2)
+
+  async def test_stale_probe_deadline_does_not_kill_a_replaced_session(self) -> None:
+    # The epoch rule: a probe whose deadline outlives the stream it probed (the transport died
+    # mid-probe and the recovery re-established before the deadline) must not trigger a second
+    # recovery against the healthy replacement.
+    server = await self.start_server(drop_transport_on_first_iq=1)
+    client = self.client(self.config(server, keepalive=KeepaliveConfig(interval_seconds=0.4, timeout_seconds=0.3)))
+    await client.connect()
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    # The first probe's deadline is still pending when the replacement session is up; wait it out.
+    await asyncio.sleep(2 * 0.4)
+    self.assertEqual(server.connections, 2)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe after recovery")
+
+  async def test_keepalive_error_answer_does_not_reconnect(self) -> None:
+    # An IQ error answer is a completed exchange: the stream proved responsive, so the keepalive
+    # logs it and keeps the cadence without any recovery.
+    server = await self.start_server(ping_error=True)
+    client = self.client(self.config(server, keepalive=_CADENCE))
+    await client.connect()
+    await self.wait_until(lambda: server.ping_count >= 2)
+    await asyncio.sleep(3 * _CADENCE.interval_seconds)
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(self.transitions, [])
+
+  async def test_keepalive_disabled_probes_nothing(self) -> None:
+    server = await self.start_server()
+    client = self.client(
+      self.config(
+        server,
+        keepalive=KeepaliveConfig(enabled=False, interval_seconds=0.05, timeout_seconds=0.02),
+      )
+    )
+    await client.connect()
+    await asyncio.sleep(0.3)
+    self.assertEqual(server.ping_count, 0)
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(self.transitions, [])
+
+  async def test_transport_loss_recovers_the_same_client(self) -> None:
+    # The transport-death class (EOF without a footer, triggered by the first probe's arrival so it
+    # always lands after connect() returned) is recovered by the disconnected handler; the cadence
+    # keeps probing and the recovered session answers every later probe.
+    server = await self.start_server(drop_transport_on_first_iq=1)
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    session = await client.connect()
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    lost, back = self.transitions
+    self.assertTrue(lost.recovery_scheduled)
+    self.assertEqual(lost.reason, "stream lost without a reason")
+    self.assertIsNotNone(back.session)
+    if back.session is not None:
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
+    await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe after recovery")
+    await asyncio.sleep(2 * _RECOVERY_CADENCE.interval_seconds)
+    self.assertEqual(server.connections, 2)
+    self.assertEqual(len(self.transitions), 2)
+
+  async def test_downgraded_reestablished_stream_is_refused_and_retried(self) -> None:
+    # A recovery that comes back without authentication is refused loudly (the wrapper aborts the
+    # downgraded stream instead of accepting it), and the refusal is itself a fresh stream end: the
+    # wrapper schedules the next recovery and keeps retrying instead of wedging on a dead client.
+    # Re-enabling authentication converges the retry cycle back to an accepted session, and the
+    # teardown then happens on a stable session: slixmpp leaves an iq reply's coroutine task pending
+    # until its reply or default deadline resolves (docs/99-TODO.md, upstream), so disconnecting
+    # mid-cycle could strand one and fail the quiescence check.
+    server = await self.start_server(drop_transport_on_first_iq=1, unauthenticated_after_first=True)
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    await client.connect()
+    await server.wait_for_connections(3)
+    # The wrapper is still in its connected lifecycle and keeps retrying (indefinitely by design;
+    # the escalation policy is deferred to the runtime-status slice).
+    self.assertTrue(client.is_connected)
+    await asyncio.sleep(2 * _RECOVERY_CADENCE.interval_seconds)
+    refused = [transition for transition in self.transitions if transition.state is ConnectionState.DISCONNECTED]
+    self.assertGreaterEqual(len(refused), 2)
+    self.assertTrue(all(transition.recovery_scheduled for transition in refused))
+    self.assertTrue(
+      all(transition.state is ConnectionState.DISCONNECTED for transition in self.transitions),
+      "no refused stream was ever accepted",
+    )
+    server.unauthenticated_after_first = False
+    await self.wait_until(
+      lambda: any(transition.state is ConnectionState.RECONNECTED_FRESH for transition in self.transitions),
+      message="the converged accepted session",
+    )
+    await client.disconnect()
+    self.assertEqual(
+      [transition.state for transition in self.transitions if transition.state is ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.RECONNECTED_FRESH],
+    )
+
+  async def test_faulty_transition_receiver_does_not_break_recovery(self) -> None:
+    # A faulty receiver must not break slixmpp's event dispatch (client.py): the failure is logged
+    # loudly, and the recovery machinery still re-establishes the session.
+    server = await self.start_server(drop_transport_on_first_iq=1)
+
+    def broken_receiver(transition: StreamTransition) -> None:
+      raise RuntimeError("receiver is broken")
+
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE), on_transition=broken_receiver)
+    await client.connect()
+    with self.assertLogs("xmpp_api_bridge.xmpp.client", level="ERROR") as logs:
+      await server.wait_for_connections(2)
+    self.assertTrue(any("stream transition receiver failed" in line for line in logs.output))
+    # The recovery machinery was unaffected by the broken receiver: the second session is up and the
+    # wrapper is connected.
+    self.assertTrue(client.is_connected)
+    await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe on the new session")
+
+  async def test_session_resumed_seam_reports_the_resumed_transition(self) -> None:
+    # The typed seam for XEP-0198 (issue #16): slixmpp's session_resumed dispatch lands on the same
+    # re-establishment path as a fresh reconnection. Until #16 lands no server fires it, so the
+    # probe fires the event on the live client's dispatch directly.
+    server = await self.start_server()
+    client = self.client(self.config(server, keepalive=KeepaliveConfig(enabled=False)))
+    session = await client.connect()
+    self.slixmpp_client().event("session_resumed", {})
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.RESUMED])
+    resumed = self.transitions[0]
+    self.assertFalse(resumed.recovery_scheduled)
+    self.assertIsNotNone(resumed.session)
+    if resumed.session is not None:
+      self.assertEqual(resumed.session.bound_jid, session.bound_jid)
+
+  async def test_wrapper_disconnect_reports_no_transition(self) -> None:
+    # The owner called disconnect() and knows: wrapper-initiated teardowns report nothing, and the
+    # keepalive task is cancelled and joined before the stream teardown starts.
+    server = await self.start_server()
+    client = self.client(self.config(server, keepalive=_CADENCE))
+    await client.connect()
+    await self.wait_until(lambda: server.ping_count >= 1)
+    await client.disconnect()
+    self.assertEqual(self.transitions, [])
+
+  async def test_transition_callback_is_optional(self) -> None:
+    server = await self.start_server(drop_first_pings=1)
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE), observe_transitions=False)
+    await client.connect()
+    await self.wait_until(lambda: server.connections >= 2, message="the recovery session")
+    # Disconnect only from the stable recovered session: a teardown racing the next session's bind
+    # strands slixmpp's pending reply coroutine past the quiescence window (downgrade-test comment).
+    await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe on the new session")
+    self.assertTrue(client.is_connected)
+
+
+if __name__ == "__main__":
+  unittest.main()

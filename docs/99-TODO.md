@@ -46,6 +46,18 @@ entries:
 
 JetStream retention or capacity controls cannot bound this in-memory XMPP correlation registry.
 
+## XMPP Recovery Exhaustion Escalation Policy
+
+The wrapper's keepalive and recovery (Phase 0.3.4) retry indefinitely and never escalate: a session that keeps
+failing to recover leaves the bridge process up with its probes unchanged — 40-Health-Probe.md treats ordinary XMPP
+loss as readiness-unchanged, and liveness never depends on XMPP. Deliberately not implemented yet: giving up after
+exhausted recovery, either as process self-termination (the orchestrator's restart policy takes over) or as a
+terminal readiness latch with a new degraded reason. Both forms contradict the current readiness table and the
+liveness rules as written, so deciding requires updating 40-Health-Probe.md and 30-NATS-RPC.md first, plus
+configuration for the exhaustion criteria. The natural home is Phase 0.4 composition (issue #17, fatal-task-failure
+handling); the wrapper's typed transition callback already provides every signal such a policy needs (for example
+the time since the last successful re-establishment).
+
 ## Phase 2: MUC NATS Payload Surface
 
 The protocol work for MUC is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 2. This entry defers only the
@@ -178,7 +190,8 @@ same change, so a suite that fails before exercising counted code fails the gate
 The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
 `nats_io` wrapper counted, Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver and raised it to 50%, and
 Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to 55%; Phase 0.3.3
-(issue #14) added the disco/caps driver and raised it to the newly measured 55.8% (`omemo_storage` and the
+(issue #14) added the disco/caps driver and raised it to the newly measured 55.8%; Phase 0.3.4 (issue #15)
+added the ping and keepalive driver and raised it to 57.5% (measured 57.58%; `omemo_storage` and the
 `probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
 to register the slixmpp-omemo plugin, and the probe listener for its own suite).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
@@ -205,6 +218,46 @@ Worth reporting upstream and revisiting on the next slixmpp upgrade: if the seri
 in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
 
+## Upstream slixmpp XEP-0199 Keepalive Scheduling Defects
+
+slixmpp 1.18's xep_0199 `enable_keepalive` (`slixmpp/plugins/xep_0199/ping.py`) has two defects, recorded because the
+wrapper deliberately keeps the plugin's keepalive pinned off (`xmpp/ping.py` owns the probe loop) and must re-verify
+these on package upgrades:
+
+- `plugin_init` registers the `session_start`/`session_resumed` hooks as lambdas wrapping `enable_keepalive`, while
+  `plugin_end` removes `self.enable_keepalive` itself; the lambdas are therefore never removed.
+- `enable_keepalive` is not idempotent: `XMLStream.schedule` raises `ValueError` for an already-scheduled name, so a
+  stream that fires `session_start` (or `session_resumed`) twice without an intervening `disconnected` event crashes
+  slixmpp's event dispatch.
+
+## Upstream slixmpp Send-Queue Swallows Write Failures
+
+slixmpp 1.18's outbound filter task (`xmlstream/xmlstream.py`, `run_filters`) catches every non-cancellation
+exception from `send_raw` and only logs it, and `Iq.send` settles its future exclusively through the reply
+handler or the deadline schedule. A transport that dies while a stanza write is due therefore never fails the
+awaiting caller: the request surfaces as a deadline miss (`IqTimeout`), and the failed write leaves no typed
+trace. The ping mapping (`xmpp/ping.py`) relies on this: its transport pre-check is the only path that reports
+a dead stream as `XmppConnectionError`, and a mid-request stream death is reported as a deadline miss. Worth
+revisiting on the next slixmpp upgrade: if write failures ever propagate to `Iq.send`'s callers, the mapping
+gains a genuine mid-request connection-error path and the deadline-miss reasoning in the module docstring must
+be revisited.
+
+## Upstream slixmpp Handler Tasks and IQ Futures Survive Stream Teardown
+
+slixmpp 1.18 runs coroutine stanza handlers and event handlers (`CoroutineCallback.run`, `event()`, e.g. the
+bind feature's `_handle_bind_resource` and the xep_0115 caps verification `_process_caps`) as untracked
+fire-and-forget tasks, and neither the stream teardown nor `session_end` resolves their pending `Iq.send`
+futures or cancels their deadline schedules. A reply that never arrives because the transport died strands the
+handler coroutine until the default 120-second iq deadline resolves it. The wrapper never abandons tasks
+itself (its teardown cancels the connection attempt, the outbound filter loop, and the keepalive task), and it
+cannot reach the library-owned coroutines, so the stranding is only observable as a transient orphan task
+owned by the discarded slixmpp client. The keepalive and recovery test suites therefore tear down from a
+stable session (a completed bind, no reply in flight), and the integration suites detach the caps
+verification handler before impairing a reply path (the local Prosody advertises its entity caps in every
+stream-feature round). Worth revisiting on the next slixmpp upgrade: if the library starts cancelling handler
+tasks or resolving pending iq futures on stream end, the orphan window disappears and the test suites can
+disconnect at any cycle point.
+
 ## slixmpp Caps Hash Generation Supports Only sha-1/md5
 
 slixmpp 1.18's XEP-0115 implementation generates capability verification strings with sha-1 or md5 only
@@ -227,10 +280,12 @@ strings becomes a flood of bridge-initiated queries. This is the library's stand
 slixmpp-based client shares the exposure — and the stanza flood itself is already bounded by the admission layer's
 XML budgets; only the per-unique-string query amplification is unbounded.
 
-The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a second, benign face: every reconnect
-discards the library's in-memory peer-caps cache (`MemoryCache`), so after a reconnect each peer's next caps
-presence re-issues its verification-string query. Whether peer caps should be cached across connections is a
-decision for the keepalive/reconnect slice, not an accident of the cache's lifetime.
+The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a second, benign face: every
+wrapper-level `connect` discards the library's in-memory peer-caps cache (`MemoryCache`), so after such a reconnect
+each peer's next caps presence re-issues its verification-string query. Keepalive-driven recovery (Phase 0.3.4)
+re-establishes the stream on the same client object, so the cache survives those recoveries and only a fresh
+`connect` clears it; retention beyond the client lifetime remains a decision for the XEP-0198 slice, whose
+resumption keeps one client alive across further transitions.
 
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.

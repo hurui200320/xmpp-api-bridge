@@ -43,6 +43,7 @@ from .xmpp_server import (
   connect_client,
   disconnect_and_wait,
   get_test_server,
+  settle_server_caps_verification,
 )
 
 _CYCLE_COUNT = 3
@@ -58,6 +59,10 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
   async def asyncTearDown(self) -> None:
     if self._client is not None:
+      # Settle the library's one-time caps verification before the teardown: a disconnect racing its
+      # disco query would strand slixmpp's untracked verification coroutine past the quiescence
+      # window (docs/99-TODO.md, upstream).
+      await settle_server_caps_verification(self._client)
       await self._client.disconnect()
     await assert_quiescent(self)
 
@@ -232,6 +237,10 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
           )
         )
         session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+        # Settle the library's per-session caps verification before the disconnect: a disconnect
+        # racing its disco query would strand slixmpp's untracked verification coroutine past the
+        # quiescence window (docs/99-TODO.md, upstream).
+        await settle_server_caps_verification(client)
         self.assertEqual(session.resource, f"cycle-{index}")
         rtt = await client.ping()
         self.assertGreaterEqual(rtt, 0.0)

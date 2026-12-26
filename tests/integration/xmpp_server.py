@@ -7,8 +7,8 @@ account provisioning.
 
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
 DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
-connect_client, disconnect_and_wait, probe_login, TestXmppServer,
-get_test_server.
+connect_client, disconnect_and_wait, settle_server_caps_verification,
+probe_login, TestXmppServer, get_test_server.
 """
 
 import asyncio
@@ -19,6 +19,8 @@ import time
 from typing import cast
 
 from slixmpp import ClientXMPP
+
+from xmpp_api_bridge.xmpp import XmppClient
 
 from .compose_stack import STACK_DIR, get_stack, wait_tcp
 
@@ -90,6 +92,36 @@ async def disconnect_and_wait(client: ClientXMPP) -> None:
     out_filters.cancel()
     with contextlib.suppress(asyncio.CancelledError):
       await out_filters
+
+
+async def settle_server_caps_verification(client: XmppClient, wait_seconds: float = 10.0) -> None:
+  """Let the wrapper client's one-time server caps verification finish, then detach the handler.
+
+  Prosody advertises its entity caps in the stream features, and slixmpp verifies them from an
+  untracked event-handler coroutine whose disco query carries the library's fixed 120s default iq
+  deadline (docs/99-TODO.md, upstream): a reply that can never arrive strands that coroutine past
+  the quiescence window, and no wrapper-side handle can reach it. Tests that disconnect shortly
+  after connecting (racing the query) or that impair the reply path therefore settle the
+  verification first and detach the handler, so no later feature round can spawn another query.
+  The wrapper's privately owned slixmpp client is the only seam exposing the handler and the
+  verification state (AGENTS.md, "Underscore means internal").
+  """
+  loop = asyncio.get_running_loop()
+  deadline = loop.time() + wait_seconds
+  wrapper_client = client._client  # pyright: ignore[reportPrivateUsage]
+  if wrapper_client is None:
+    # A failed or torn-down connect never reached the stream features, so no caps verification was
+    # started and there is nothing to settle.
+    return
+  caps = wrapper_client.plugin["xep_0115"]
+  wrapper_client.del_event_handler("entity_caps", caps._process_caps)  # pyright: ignore[reportPrivateUsage]
+  while True:
+    verstring = cast("str | None", await caps.get_verstring(DOMAIN))  # pyright: ignore[reportUnknownMemberType]
+    if verstring is not None:
+      return
+    if loop.time() >= deadline:
+      raise TimeoutError("the server's caps verification coroutine never completed")
+    await asyncio.sleep(0.01)
 
 
 async def probe_login(port: int, *, enable_starttls: bool) -> None:
