@@ -61,6 +61,7 @@ Configuration surface
 - ``[xmpp.disco]``: the optional discovery advertisement section (``DiscoConfig``): ``identity_category``,
   ``identity_type``, ``identity_name``, and ``caps_node`` with stable defaults. The capability verification string is
   derived from the advertised disco#info and is never configured (docs/00-Intro.md);
+- ``[xmpp.keepalive]``: XEP-0199 server probe settings (``KeepaliveConfig``; behavior in docs/10-XMPP-Roadmap.md);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -77,8 +78,8 @@ Configuration surface
 - ``[xml.outbound]``: ``max_request_bytes`` (default 524288), ``max_xml_bytes`` (262144), ``max_depth`` (32),
   ``max_attributes`` (128), ``max_extensions`` (128).
 
-``[xmpp.disco]``, ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted
-section uses its documented defaults, and unknown keys at any level fail validation (there are no ignored keys).
+``[xmpp.disco]``, ``[xmpp.keepalive]``, ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional
+sections: an omitted section uses its documented defaults, and unknown keys at any level fail validation.
 ``config.example.toml`` at the repository root lists every key with placeholders or recommended values.
 
 Secret handling
@@ -89,7 +90,8 @@ errors never contain input values. Server URLs may carry credentials as ``user:p
 stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
 any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
-Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``DiscoConfig``, ``XmppConfig``, ``NatsConfig``,
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``DiscoConfig``, ``KeepaliveConfig``,
+``XmppConfig``, ``NatsConfig``,
 ``StorageConfig``, ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``,
 ``XmlBudgets``, ``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token
 charset of 20-NATS-Producer.md, shared with ``nats_io.validation``).
@@ -229,8 +231,16 @@ class DiscoConfig(_FrozenModel):
     return value
 
 
+class KeepaliveConfig(_FrozenModel):
+  """XEP-0199 server probe cadence and deadline (docs/10-XMPP-Roadmap.md, Phase 0)."""
+
+  enabled: bool = True
+  interval_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+  timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+
 class XmppConfig(_FrozenModel):
-  """XMPP account authentication, transport security, and connect addressing.
+  """XMPP account authentication, transport security, and session settings.
 
   Value validity is delegated to the executing layer (module docstring, "Validation layering"): the JID and
   resourcepart grammar is slixmpp's, enforced at connect time through the typed errors of the ``xmpp``
@@ -254,6 +264,7 @@ class XmppConfig(_FrozenModel):
   sasl_mechanism: SaslMechanism | None = None
   # The discovery advertisement surface ([xmpp.disco]); the whole section is optional with stable defaults.
   disco: DiscoConfig = Field(default_factory=DiscoConfig)
+  keepalive: KeepaliveConfig = Field(default_factory=KeepaliveConfig)
 
   @field_validator("jid")
   @classmethod

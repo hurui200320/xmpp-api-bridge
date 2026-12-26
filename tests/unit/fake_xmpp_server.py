@@ -49,7 +49,7 @@ _MECHANISMS_FEATURE = (
   "<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>{mechanisms}</mechanisms></stream:features>"
 )
 _PLAIN_MECHANISM = "<mechanism>PLAIN</mechanism>"
-_BIND_FEATURE = "<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+_BIND_FEATURE = "<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/>{extra}</stream:features>"
 _PROCEED = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 _SASL_SUCCESS = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
 _SASL_FAILURE = "<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><not-authorized/></failure>"
@@ -205,6 +205,7 @@ class FakeXmppServer:
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+    extra_bind_features: str = "",
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -231,6 +232,7 @@ class FakeXmppServer:
     # A one-shot scripted phase running right after the bind answer; the scenario owns the peer until
     # it returns, then the ordinary bind/ping serving loop resumes.
     self.post_bind = post_bind
+    self._bind_features = _BIND_FEATURE.format(extra=extra_bind_features)
     self.domain = _DOMAIN
     self.host = "127.0.0.1"
     self.port = 0
@@ -320,7 +322,7 @@ class FakeXmppServer:
         await peer.writer.start_tls(self._server_ssl_context())
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
-      features = _BIND_FEATURE
+      features = self._bind_features
       if self.advertise_mechanisms:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
       await self._send_prolog(peer, header, features)
@@ -330,7 +332,7 @@ class FakeXmppServer:
         await self._run_sasl(peer)
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
-        await peer.send(header + _BIND_FEATURE)
+        await peer.send(header + self._bind_features)
       await self._serve_iqs(peer)
     except ConnectionError, TimeoutError, asyncio.IncompleteReadError, OSError:
       # The wrapper's guard or a test timeout closed the socket mid-script; expected in several scenarios.

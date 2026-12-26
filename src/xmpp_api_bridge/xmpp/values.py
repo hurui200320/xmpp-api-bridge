@@ -3,10 +3,11 @@
 The wrapper returns these named records instead of slixmpp stanza objects so callers never decode
 implementation objects a second time (AGENTS.md, "Value objects over transport payloads").
 
-Public API: ``SessionInfo``.
+Public API: ``SessionInfo``, ``SessionEndReason``.
 """
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 @dataclass(frozen=True)
@@ -22,3 +23,12 @@ class SessionInfo:
   bound_jid: str
   resource: str
   tls_version: str | None
+
+
+class SessionEndReason(StrEnum):
+  """Why an established session ended, available after its client has been torn down."""
+
+  DISCONNECTED = "disconnected"
+  KEEPALIVE_TIMEOUT = "keepalive_timeout"
+  KEEPALIVE_FAILED = "keepalive_failed"
+  SHUTDOWN = "shutdown"

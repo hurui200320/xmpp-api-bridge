@@ -80,9 +80,11 @@ def _disco_info_result(block: bytes, to: str, node: str, name: str, features: se
   """One disco#info result a scripted peer answers a bridge query with, echoing the query's IQ id."""
   feature_elements = "".join(f"<feature var='{feature}'/>" for feature in sorted(features))
   node_attribute = f" node='{node}'" if node else ""
-  iq_id = _parse(block).get("id") or ""
+  request = _parse(block)
+  iq_id = request.get("id")
+  sender = request.get("to")
   return (
-    f"<iq id='{iq_id}' type='result' to='{to}'>"
+    f"<iq id='{iq_id}' type='result' from='{sender}' to='{to}'>"
     f"<query xmlns='{_DISCO_INFO_NS}'{node_attribute}>"
     f"<identity category='client' type='bot' name='{name}'/>{feature_elements}</query></iq>"
   )
@@ -126,10 +128,10 @@ class DiscoTestCase(unittest.IsolatedAsyncioTestCase):
       await self._server.close()
     await assert_quiescent(self)
 
-  async def start_server(self) -> FakeXmppServer:
+  async def start_server(self, *, extra_bind_features: str = "") -> FakeXmppServer:
     # Direct TLS keeps the scripted flow identical to the lifecycle suite; blanket results are off
     # because every scenario here answers its own IQ exchanges (fake server docstring).
-    server = FakeXmppServer(tls="direct", blanket_iq_results=False)
+    server = FakeXmppServer(tls="direct", blanket_iq_results=False, extra_bind_features=extra_bind_features)
     await server.start()
     self._server = server
     return server
@@ -318,6 +320,26 @@ class DiscoveryPreparationTest(DiscoTestCase):
 
 class PeerCapsProcessingTest(DiscoTestCase):
   """Peer caps are processed entirely by the library (package docstring): fallback, caching, rejection."""
+
+  async def test_stream_caps_query_waits_for_accepted_binding(self) -> None:
+    features = {_DISCO_INFO_NS}
+    ver = xep0115_verstring([("client", "bot", "", "server")], features)
+    node = "https://server.example/caps"
+    server = await self.start_server(
+      extra_bind_features=f"<c xmlns='{_CAPS_NS}' hash='sha-1' node='{node}' ver='{ver}'/>"
+    )
+    exchange = _ScriptedExchange()
+
+    async def scenario(peer: _ScriptedPeer) -> None:
+      await exchange.gate.wait()
+      query = exchange.record(await peer.take_iq())
+      await peer.send(_disco_info_result(query, self.bridge_jid(server), f"{node}#{ver}", "server", features))
+      exchange.done.set()
+
+    server.post_bind = scenario  # pyright: ignore[reportAttributeAccessIssue] — configure scripted wire fixture
+    client = await self.connect_and_wait(server, exchange)
+    self.assertEqual(_parse(exchange.blocks[0]).get("to"), server.domain)
+    await wait_for_verstring(self, client, server.domain, ver)
 
   async def test_unsupported_hash_falls_back_to_a_full_disco_info_query(self) -> None:
     server = await self.start_server()

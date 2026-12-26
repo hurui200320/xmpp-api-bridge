@@ -53,8 +53,21 @@ Establishes a resilient C2S connection before handling chat traffic.
 - **XEP-0030 (Service Discovery)**: Discovers server components (MUC, HTTP Upload) and answers peer capability queries,
   for example: `disco#info`, `disco#items`
 - **XEP-0115 (Entity Capabilities)**: Publishes a hash of `disco#info` features in `<presence>` to avoid repeated IQ
-  discovery storms on connect.
+  discovery storms on connect. When the initial XMPP stream advertises entity capabilities, the bridge waits for the
+  bound session before sending a discovery IQ.
 - **XEP-0199 (XMPP Ping)**: Application-layer heartbeat to detect half-open connections dropped by NAT or firewalls.
+  The XMPP wrapper responds to inbound pings and can explicitly ping the server or a peer's full JID. A successful
+  ping returns round-trip seconds measured with a monotonic clock. IQ errors carry the remote condition; a missing
+  reply before the deadline and a stream that ends while the request is pending are distinct failures. See
+  [IQ Handling](30-NATS-RPC.md#iq-handling) for reply correlation.
+
+  After session establishment, the wrapper runs one server probe at a time, waiting the configured interval before
+  the first and each subsequent probe. A correlated IQ error still demonstrates that the stream is responsive. If a
+  keepalive reply misses its deadline, the wrapper stops probing, closes the failed transport, and reports a typed
+  session-end reason after cleanup. An unexpected probe failure is logged and ends the session with a distinct
+  reason, so the bridge cannot silently lose keepalive. The session owner decides when to reconnect. A manual ping
+  never requests recovery, and an intentional shutdown cancels the probe and pending requests. See
+  [40-Health-Probe.md](40-Health-Probe.md) for the effect of ordinary XMPP loss on the probes.
 - **XEP-0198 (Stream Management)**: Tracks inbound/outbound stanza counts with ACKs and enables Stream Resumption to
   prevent message loss across transient disconnects.
 

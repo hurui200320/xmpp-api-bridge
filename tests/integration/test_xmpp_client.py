@@ -16,6 +16,7 @@ tests need no account at all because TLS fails before authentication.
 """
 
 import asyncio
+import math
 import unittest
 
 from pydantic import SecretStr
@@ -28,10 +29,12 @@ from xmpp_api_bridge.xmpp import (
   XmppAuthenticationError,
   XmppClient,
   XmppConnectionError,
+  XmppTimeoutError,
   XmppTlsError,
 )
 
 from .compose_stack import docker_compose_available
+from .tcp_relay import TcpRelay
 from .xmpp_server import (
   CA_CERT_PATH,
   DIRECT_TLS_PORT,
@@ -53,17 +56,13 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
   """The issue #12 acceptance criteria against the real Prosody test server."""
 
   async def asyncSetUp(self) -> None:
-    self._client: XmppClient | None = None
+    self.addAsyncCleanup(assert_quiescent, self)
     await get_test_server().ensure_ready()
 
-  async def asyncTearDown(self) -> None:
-    if self._client is not None:
-      await self._client.disconnect()
-    await assert_quiescent(self)
-
   def client(self, xmpp_config: XmppConfig) -> XmppClient:
-    self._client = XmppClient(xmpp_config, inbound_budgets=InboundXmlBudgets())
-    return self._client
+    client = XmppClient(xmpp_config, inbound_budgets=InboundXmlBudgets())
+    self.addAsyncCleanup(client.disconnect)
+    return client
 
   def config(
     self,
@@ -98,6 +97,7 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # The negotiated session must be encrypted; the version names the negotiated TLS protocol.
     self.assertIsNotNone(session.tls_version)
     rtt = await client.ping()
+    self.assertTrue(math.isfinite(rtt))
     self.assertGreaterEqual(rtt, 0.0)
 
   async def test_direct_tls_connect_bind_and_ping(self) -> None:
@@ -110,6 +110,7 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(session.bound_jid, f"{user}@{DOMAIN}/it-1")
     self.assertIsNotNone(session.tls_version)
     rtt = await client.ping()
+    self.assertTrue(math.isfinite(rtt))
     self.assertGreaterEqual(rtt, 0.0)
 
   async def test_server_assigned_resource(self) -> None:
@@ -238,6 +239,44 @@ class XmppClientIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await client.disconnect()
         self.assertFalse(client.is_connected)
         await assert_quiescent(self)
+
+  async def test_startup_deadline_and_shutdown_while_waiting_for_prosody(self) -> None:
+    user, password = await get_test_server().register_ephemeral_account()
+    relay = TcpRelay(HOST, STARTTLS_PORT)
+    port = await relay.start()
+    self.addAsyncCleanup(relay.close)
+    relay.blackhole_replies(True)
+    client = self.client(self.config(user, SecretStr(password), tls_mode=TlsMode.STARTTLS, port=port))
+
+    async def reach_startup_deadline() -> None:
+      with self.assertRaises(XmppTimeoutError):
+        await client.connect(timeout_seconds=1.0)
+
+    async with asyncio.TaskGroup() as tasks:
+      connecting = tasks.create_task(reach_startup_deadline())
+      await asyncio.wait_for(relay.discarded.wait(), LOGIN_TIMEOUT_SECONDS)
+      await connecting
+    await asyncio.wait_for(relay.session_closed.wait(), LOGIN_TIMEOUT_SECONDS)
+    self.assertFalse(client.is_connected)
+
+    relay.discarded.clear()
+    relay.session_closed.clear()
+
+    async def connect_until_shutdown() -> None:
+      with self.assertRaises(XmppConnectionError):
+        await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+
+    async with asyncio.TaskGroup() as tasks:
+      connecting = tasks.create_task(connect_until_shutdown())
+      await asyncio.wait_for(relay.discarded.wait(), LOGIN_TIMEOUT_SECONDS)
+      await client.disconnect()
+      await connecting
+    await asyncio.wait_for(relay.session_closed.wait(), LOGIN_TIMEOUT_SECONDS)
+    self.assertFalse(client.is_connected)
+
+    relay.blackhole_replies(False)
+    await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    self.assertGreaterEqual(await client.ping(), 0.0)
 
 
 @unittest.skipUnless(docker_compose_available(), "docker compose is not available")

@@ -3,10 +3,10 @@
 Only this package touches slixmpp (AGENTS.md, "XMPP access through the wrapper"); other packages receive
 typed methods and plain value objects and never see slixmpp client objects, stanza implementation objects,
 or slixmpp error types. This package owns the client factory, the bounded connect/disconnect lifecycle,
-the transport-TLS enforcement, the XEP-0199 ping probe (issue #12), the secure inbound XML admission
+the transport-TLS enforcement, XEP-0199 ping and keepalive (``ping.py``), the secure inbound XML admission
 (issue #13, see the ``admission`` module for its contract and for why slixmpp's ``safer-xml-parsing``
 extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities advertisement (issue #14);
-stanza projection, keepalive policy, and RPC handling arrive with their own slices.
+stanza projection, stream resumption, and RPC handling arrive with their own slices.
 
 Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py
 and tests/unit/test_xmpp_disco.py, except the address-selection bullet, which is delegated library
@@ -49,9 +49,9 @@ behavior documented from the slixmpp sources (only the delegation itself is prob
   disco#info query without caching or assignment, and a verification string that does not match the
   recomputed hash is rejected, so caps never fabricate support the bridge does not have.
 
-Package-public names: ``XmppClient``, ``SessionInfo``, ``XmppClientError``, ``XmppTimeoutError``,
-``XmppConnectionError``, ``XmppTlsError``, and ``XmppAuthenticationError``. The ``admission``, ``client``,
-``values``, and ``errors`` modules are package-internal: cross-package callers import only from
+Package-public names: ``XmppClient``, ``SessionInfo``, ``SessionEndReason``, ``XmppClientError``,
+``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``, and
+``XmppPingError``. The other modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """
@@ -61,17 +61,20 @@ from xmpp_api_bridge.xmpp.errors import (
   XmppAuthenticationError,
   XmppClientError,
   XmppConnectionError,
+  XmppPingError,
   XmppTimeoutError,
   XmppTlsError,
 )
-from xmpp_api_bridge.xmpp.values import SessionInfo
+from xmpp_api_bridge.xmpp.values import SessionEndReason, SessionInfo
 
 __all__ = [
   "XmppClient",
+  "SessionEndReason",
   "SessionInfo",
   "XmppAuthenticationError",
   "XmppClientError",
   "XmppConnectionError",
+  "XmppPingError",
   "XmppTlsError",
   "XmppTimeoutError",
 ]

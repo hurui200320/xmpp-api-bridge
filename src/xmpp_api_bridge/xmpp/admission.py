@@ -115,8 +115,11 @@ from defusedxml.ElementTree import DefusedXMLParser
 from slixmpp import ET, ClientXMPP
 from slixmpp.jid import JID, InvalidJID
 from slixmpp.stanza import Iq, Message, Presence
+from slixmpp.xmlstream import ElementBase
+from slixmpp.xmlstream.handler.base import BaseHandler
 
 from xmpp_api_bridge.config import InboundXmlBudgets
+from xmpp_api_bridge.xmpp.iq_correlation import IqRegistry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -432,11 +435,10 @@ class _SecuredStreamParser:
 
 
 class AdmissionClientXMPP(ClientXMPP):
-  """The slixmpp client subclass the wrapper builds: secure inbound XML admission on the parser seam.
+  """The slixmpp client subclass with secure XML admission and shared IQ correlation.
 
-  The subclass changes nothing about slixmpp's connect, authentication, or dispatch machinery; it replaces
-  the inbound parser (``init_parser``) and observes ``data_received`` so the admission verdicts become the
-  documented protocol reactions (module docstring). Everything else is inherited unchanged.
+  See the module docstring for the parser seam and ``iq_correlation.py`` for the IQ factory and matcher.
+  Package-internal operations: ``end_iq_stream`` and ``release_stream_caps``.
   """
 
   def __init__(
@@ -449,6 +451,9 @@ class AdmissionClientXMPP(ClientXMPP):
     ssl_context: ssl.SSLContext | None = None,
     sasl_mech: str | None = None,
   ) -> None:
+    self._iq_registry = IqRegistry(self)
+    self._hold_stream_caps = True
+    self._early_stream_caps: Presence | None = None
     # slixmpp's constructor chain is untyped (xmpp wrapper convention: targeted ignores at the seam);
     # the Mapping types keep the feature-mechanisms relaxation of client.py assignable despite the
     # dict invariance.
@@ -463,8 +468,47 @@ class AdmissionClientXMPP(ClientXMPP):
     # data_received then drops everything (see init_parser for the per-stream reset).
     self._closing = False
 
+  def Iq(
+    self,
+    xml: ET.Element | None = None,
+    stype: str | None = None,
+    sto: str | JID | None = None,
+    sfrom: str | JID | None = None,
+    sid: str | None = None,
+    parent: ElementBase | None = None,
+    recv: bool = False,
+  ) -> Iq:
+    return self._iq_registry.make_iq(xml, stype, sto, sfrom, sid, parent, recv)
+
+  def register_handler(self, handler: BaseHandler, before: BaseHandler | None = None) -> None:
+    self._iq_registry.configure_handler(handler)
+    super().register_handler(handler, before)
+
+  def event(self, name: str, data: object = {}) -> None:  # noqa: B006 - Match slixmpp's event default; forward as-is.
+    # slixmpp 1.18's XEP-0115 stream-feature handler emits entity_caps before resource binding.
+    # Iq.send starts its timeout immediately, but XMLStream.send queues disco until session_start.
+    # Retain the latest stream advertisement and let the stock plugin query it after setup instead.
+    if name == "entity_caps" and self._hold_stream_caps and isinstance(data, Presence):
+      self._early_stream_caps = data
+      return
+    super().event(name, data)
+
+  def release_stream_caps(self) -> None:
+    """Dispatch the early stream capabilities advertisement after session setup."""
+    self._hold_stream_caps = False
+    caps, self._early_stream_caps = self._early_stream_caps, None
+    if caps is not None:
+      self.event("entity_caps", caps)
+
+  def end_iq_stream(self) -> None:
+    """Release pending IQs when the wrapper discards this stream."""
+    self._hold_stream_caps = True
+    self._early_stream_caps = None
+    self._iq_registry.close()
+
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream
+    self._early_stream_caps = None  # A STARTTLS or SASL restart supersedes the previous advertisement.
     self._admission = _SecuredStreamParser(self._budgets)
     # A fresh stream also clears the close latch: _closing is set only by a stream-error close (an
     # admission close or the stock ParseError latch), a closed stream never restarts, and a reconnect

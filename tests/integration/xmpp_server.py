@@ -7,7 +7,7 @@ account provisioning.
 
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
 DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
-connect_client, disconnect_and_wait, probe_login, TestXmppServer,
+connect_client, connect_peer, disconnect_and_wait, probe_login, TestXmppServer,
 get_test_server.
 """
 
@@ -16,6 +16,7 @@ import contextlib
 import secrets
 import ssl
 import time
+import unittest
 from typing import cast
 
 from slixmpp import ClientXMPP
@@ -61,6 +62,24 @@ def connect_client(client: ClientXMPP, port: int) -> None:
   # slixmpp 1.18 annotates connect()'s return as a bare Future, which strict
   # pyright reports; the future is not consumed here.
   client.connect(HOST, port)  # pyright: ignore[reportUnknownMemberType]
+
+
+async def connect_peer(test: unittest.IsolatedAsyncioTestCase, jid: str, password: str, *plugins: str) -> ClientXMPP:
+  """Connect an independent STARTTLS peer and register its cleanup before awaiting the session."""
+  peer = ClientXMPP(jid, password, ssl_context=build_ssl_context())
+  peer.enable_direct_tls = False
+  for plugin in plugins:
+    peer.register_plugin(plugin)  # pyright: ignore[reportUnknownMemberType] — slixmpp 1.18 plugin API
+  ready = asyncio.Event()
+
+  def on_session_start(_: object) -> None:
+    ready.set()
+
+  peer.add_event_handler("session_start", on_session_start)
+  test.addAsyncCleanup(disconnect_and_wait, peer)
+  connect_client(peer, STARTTLS_PORT)
+  await asyncio.wait_for(ready.wait(), LOGIN_TIMEOUT_SECONDS)
+  return peer
 
 
 async def disconnect_and_wait(client: ClientXMPP) -> None:

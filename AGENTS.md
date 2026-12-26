@@ -138,6 +138,10 @@ underscore-prefixed names and package-internal entry points.
   section. When a module reaches for an underscore-prefixed name, the owning package is missing a public method; add
   the method instead of reaching in. The added method performs the operation itself and must never hand out the
   underlying resource (a socket, file descriptor, client connection, cursor, or raw payload) to the caller.
+- XMPP package-internal seams: `AdmissionClientXMPP.end_iq_stream` ends the correlation lifetime;
+  `AdmissionClientXMPP.release_stream_caps` releases discovery deferred until binding.
+  `iq_correlation.IqRegistry` owns IQ creation and reply admission; `IqStreamEnded` signals a closed stream
+  to slixmpp's plugins. `ping.ping_once` and `ping.run_keepalive` implement the two uses of XEP-0199.
 - Value objects over transport payloads: the `xmpp/` and `nats_io/` wrappers return named record classes so callers
   never decode stanza implementation objects, NATS messages, JetStream API dictionaries, or JSON-compatible raw values
   a second time. Local OMEMO storage returns the library's declared storage value types rather than raw files.

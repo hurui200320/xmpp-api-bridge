@@ -20,6 +20,7 @@ from xmpp_api_bridge.config import (
   ConfigurationError,
   DiscoConfig,
   InitialPresenceMode,
+  KeepaliveConfig,
   SaslMechanism,
   StorageConfig,
   TlsMode,
@@ -121,6 +122,28 @@ class ConfigTestCase(unittest.TestCase):
     with self.assertRaises(ConfigurationError) as caught:
       load_config(environ)
     return str(caught.exception)
+
+
+class KeepaliveConfigTest(ConfigTestCase):
+  def test_omitted_section_uses_probe_defaults(self) -> None:
+    keepalive = load_config(self.write_config(_MINIMAL_TOML)).xmpp.keepalive
+    self.assertEqual(keepalive, KeepaliveConfig(enabled=True, interval_seconds=300.0, timeout_seconds=30.0))
+    with self.assertRaises(ValidationError):
+      keepalive.enabled = False  # pyright: ignore[reportAttributeAccessIssue] — verify runtime immutability
+
+  def test_times_and_opt_out_are_read_from_toml(self) -> None:
+    toml = _MINIMAL_TOML + "\n[xmpp.keepalive]\nenabled = false\ninterval_seconds = 15\ntimeout_seconds = 1.25\n"
+    keepalive = load_config(self.write_config(toml)).xmpp.keepalive
+    self.assertEqual(keepalive, KeepaliveConfig(enabled=False, interval_seconds=15.0, timeout_seconds=1.25))
+
+  def test_rejects_non_positive_or_non_finite_times_and_unknown_keys(self) -> None:
+    for key in ("interval_seconds", "timeout_seconds"):
+      for value in ("0", "-1", "nan", "inf", "-inf"):
+        with self.subTest(key=key, value=value):
+          toml = _MINIMAL_TOML + f"\n[xmpp.keepalive]\n{key} = {value}\n"
+          self.assertIn(f"xmpp.keepalive.{key}", self.load_failure(self.write_config(toml)))
+    toml = _MINIMAL_TOML + "\n[xmpp.keepalive]\nunknown = true\n"
+    self.assertIn("xmpp.keepalive.unknown", self.load_failure(self.write_config(toml)))
 
 
 class ValidConfigTest(ConfigTestCase):

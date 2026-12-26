@@ -219,11 +219,24 @@ reply rules. Address validation includes omitted `to` or `from` attributes and a
 to a bare JID. Matching only the identifier is forbidden. An unmatched, misaddressed, late, or duplicate response neither
 resolves another request nor triggers another IQ response.
 
+On a C2S stream, an omitted reply `to` denotes the bound resource; an explicit `to` must name the requesting full or
+bare JID. A reply to a full-JID target must come from that exact resource. A bare-JID target can reply from the bare JID
+or a resource of that JID. A domain target replies from that domain. For the connected server, allow an omitted `from`
+or a reply on behalf of the requesting account (its bare JID) when the request targets that server, the client's own
+bare JID, or omits `to`. Omission from a peer reply is not evidence that the peer answered. The wrapper applies the
+same registry to the library's ping, discovery and binding requests; before binding, requests addressed implicitly to
+the server use the requested account for the same address checks. The binding result itself supplies the bound JID.
+
 A temporary disconnect does not migrate correlations to another XMPP stream. Pending RPC waiters can remain pending
 while resumption is attempted, subject to their existing XMPP deadline. Successful resumption keeps the same registry
 and restores active requests through the stream-management outbound path. A fresh stream fails every pending old-stream
 request with `XMPP_DISCONNECTED`, including `id` and old `streamEpoch` in error details, before discarding that old
 correlation state. The fresh stream starts with an empty used-identifier registry.
+
+While the wrapper only supports fresh connections, closing a stream settles its pending IQs immediately. Caller
+cancellation also removes the active correlation and deadline, while keeping the identifier reserved. Keepalive loss
+detection belongs to
+[10-XMPP-Roadmap.md, Phase 0](10-XMPP-Roadmap.md#phase-0-connection-capability-discovery-and-stream-reliability).
 
 A timeout does not prove that an addressed entity did not apply an IQ `set`. Generic retry and idempotency behavior belongs
 to the invoked XEP and downstream application.

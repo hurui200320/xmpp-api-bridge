@@ -23,6 +23,7 @@ from xmpp_api_bridge.xmpp import (
   XmppClient,
   XmppClientError,
   XmppConnectionError,
+  XmppPingError,
   XmppTimeoutError,
   XmppTlsError,
 )
@@ -84,6 +85,7 @@ class XmppClientTestCase(unittest.IsolatedAsyncioTestCase):
       ping_error=ping_error,
     )
     await server.start()
+    self.addAsyncCleanup(server.close)
     self._server = server
     return server
 
@@ -242,9 +244,10 @@ class PingBehaviorTest(XmppClientTestCase):
     server = await self.start_server(tls="direct", ping_error=True)
     client = self.client(self.config(server, tls_mode=TlsMode.DIRECT_TLS))
     await client.connect()
-    with self.assertRaises(XmppClientError) as caught:
+    with self.assertRaises(XmppPingError) as caught:
       await client.ping()
-    self.assertIn("IQ error", str(caught.exception))
+    self.assertEqual(caught.exception.target, server.domain)
+    self.assertEqual(caught.exception.condition, "feature-not-implemented")
 
 
 class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):

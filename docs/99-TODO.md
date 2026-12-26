@@ -185,6 +185,9 @@ Each new driver raises the `--fail-under` value in the `Enforce integration cove
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
 
+Phase 0.3.4 adds real server and peer ping, pending IQ cleanup, and transport recovery scenarios. The current
+threshold and the independent unit and integration coverage data filenames live in `.github/workflows/tests.yml`.
+
 ## Upstream slixmpp Stream-Error Serializer Defect
 
 slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix-mapping block, so every
@@ -229,8 +232,8 @@ XML budgets; only the per-unique-string query amplification is unbounded.
 
 The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a second, benign face: every reconnect
 discards the library's in-memory peer-caps cache (`MemoryCache`), so after a reconnect each peer's next caps
-presence re-issues its verification-string query. Whether peer caps should be cached across connections is a
-decision for the keepalive/reconnect slice, not an accident of the cache's lifetime.
+presence re-issues its verification-string query. The keepalive recovery slice keeps this cache scoped to the
+current connection. Evaluate cache retention for successful resumption when implementing XEP-0198.
 
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.

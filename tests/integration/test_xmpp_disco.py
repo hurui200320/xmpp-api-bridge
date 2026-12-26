@@ -25,14 +25,17 @@ from pydantic import SecretStr
 from slixmpp import JID, ClientXMPP
 from slixmpp.exceptions import IqError
 from slixmpp.plugins.xep_0030 import DiscoInfo
+from slixmpp.stanza import Iq
+from slixmpp.xmlstream import StanzaBase
 from slixmpp.xmlstream.handler import Callback
 from slixmpp.xmlstream.matcher import StanzaPath
 
 from support.caps import xep0115_verstring
 from support.disco import ADVERTISED_FEATURES, GARBAGE_VERSTRING, wait_for_verstring
+from support.iq import assert_iq_released, registered_client
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import DiscoConfig, InboundXmlBudgets, TlsMode, XmppConfig
-from xmpp_api_bridge.xmpp import XmppClient
+from xmpp_api_bridge.xmpp import SessionEndReason, XmppClient, XmppConnectionError
 
 from .compose_stack import docker_compose_available
 from .xmpp_server import (
@@ -41,9 +44,7 @@ from .xmpp_server import (
   HOST,
   LOGIN_TIMEOUT_SECONDS,
   STARTTLS_PORT,
-  build_ssl_context,
-  connect_client,
-  disconnect_and_wait,
+  connect_peer,
   get_test_server,
 )
 
@@ -55,16 +56,8 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
   """The issue #14 acceptance criteria against the real Prosody test server."""
 
   async def asyncSetUp(self) -> None:
-    self._client: XmppClient | None = None
-    self._peers: list[ClientXMPP] = []
+    self.addAsyncCleanup(assert_quiescent, self)
     await get_test_server().ensure_ready()
-
-  async def asyncTearDown(self) -> None:
-    if self._client is not None:
-      await self._client.disconnect()
-    for peer in self._peers:
-      await disconnect_and_wait(peer)
-    await assert_quiescent(self)
 
   def connect_bridge(self, user: str, password: str, resource: str, disco: DiscoConfig) -> XmppClient:
     config = XmppConfig(
@@ -76,29 +69,18 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
       port=STARTTLS_PORT,
       disco=disco,
     )
-    self._client = XmppClient(config, inbound_budgets=InboundXmlBudgets())
-    return self._client
+    client = XmppClient(config, inbound_budgets=InboundXmlBudgets())
+    self.addAsyncCleanup(client.disconnect)
+    return client
 
   async def connect_peer(self, user: str, password: str, *, caps: bool, ping: bool = False) -> ClientXMPP:
     """An independent real slixmpp client: the verifying party, never the bridge's own stack."""
-    peer = ClientXMPP(f"{user}@{DOMAIN}", password, ssl_context=build_ssl_context())
-    peer.enable_starttls = True
-    peer.enable_direct_tls = False
-    peer.register_plugin("xep_0030")  # pyright: ignore[reportUnknownMemberType]
+    plugins = ["xep_0030"]
     if caps:
-      peer.register_plugin("xep_0115")  # pyright: ignore[reportUnknownMemberType]
+      plugins.append("xep_0115")
     if ping:
-      peer.register_plugin("xep_0199")  # pyright: ignore[reportUnknownMemberType]
-    ready = asyncio.Event()
-
-    def on_session_start(_event: object) -> None:
-      ready.set()
-
-    peer.add_event_handler("session_start", on_session_start)
-    connect_client(peer, STARTTLS_PORT)
-    await asyncio.wait_for(ready.wait(), LOGIN_TIMEOUT_SECONDS)
-    self._peers.append(peer)
-    return peer
+      plugins.append("xep_0199")
+    return await connect_peer(self, f"{user}@{DOMAIN}", password, *plugins)
 
   def record_disco_gets(self, peer: ClientXMPP) -> list[str]:
     """Count and record the nodes of every disco#info get the peer receives (the bridge's queries)."""
@@ -277,6 +259,47 @@ class XmppDiscoIntegrationTest(unittest.IsolatedAsyncioTestCase):
     await wait_for_verstring(self, bridge, peer_full, None)
     await asyncio.sleep(0.5)
     await wait_for_verstring(self, bridge, peer_full, None)
+
+  async def test_disconnect_releases_a_discovery_query_while_a_ping_is_pending(self) -> None:
+    server = get_test_server()
+    bridge_user, bridge_password = await server.register_ephemeral_account()
+    peer_user, peer_password = await server.register_ephemeral_account()
+    bridge = self.connect_bridge(bridge_user, bridge_password, "disco-it", DiscoConfig())
+    session = await bridge.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    wire = registered_client(bridge)
+    peer = await connect_peer(self, f"{peer_user}@{DOMAIN}/disco-peer", peer_password, "xep_0030", "xep_0199")
+    # Use a real independent client but hold its namespace replies to keep both requests in flight.
+    requests: asyncio.Queue[Iq] = asyncio.Queue()
+
+    def hold(stanza: StanzaBase) -> StanzaBase | None:
+      if isinstance(stanza, Iq) and stanza.xml.get("type") == "get" and stanza.get_from().full == session.bound_jid:
+        requests.put_nowait(stanza)
+        return None
+      return stanza
+
+    peer.add_filter("in", hold)
+    presence = peer.make_presence(pto=JID(session.bound_jid))
+    presence["caps"]["node"] = "https://peer.example/caps"
+    presence["caps"]["hash"] = "sha-1"
+    presence["caps"]["ver"] = GARBAGE_VERSTRING
+    presence.send()
+    disco = await asyncio.wait_for(requests.get(), _WAIT_SECONDS)
+    self.assertIsNotNone(disco.xml.find("{http://jabber.org/protocol/disco#info}query"))
+
+    async def until_disconnect() -> None:
+      with self.assertRaises(XmppConnectionError):
+        await bridge.ping(30.0, target=peer.boundjid.full)
+
+    async with asyncio.TaskGroup() as tasks:
+      pending = tasks.create_task(until_disconnect())
+      ping = await asyncio.wait_for(requests.get(), _WAIT_SECONDS)
+      self.assertIsNotNone(ping.xml.find("{urn:xmpp:ping}ping"))
+      self.assertNotEqual(ping.xml.get("id"), disco.xml.get("id"))
+      await bridge.disconnect()
+      await pending
+    self.assertIs(await bridge.wait_session_end(), SessionEndReason.SHUTDOWN)
+    for request in (disco, ping):
+      assert_iq_released(self, wire, request.xml.attrib["id"])
 
 
 if __name__ == "__main__":
