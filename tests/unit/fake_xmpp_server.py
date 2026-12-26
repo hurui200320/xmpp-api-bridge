@@ -108,14 +108,14 @@ class _ScriptedPeer:
     await self.writer.drain()
 
   async def take_iq(self) -> bytes:
-    """Wait for and pop one complete ``<iq>...</iq>`` block."""
+    """Wait for and pop one complete ``<iq>...</iq>`` block (see ``_iq_block_end`` for the boundaries)."""
     while True:
       start = self._buffer.find(b"<iq ")
       if start != -1:
-        end = self._buffer.find(b"</iq>", start)
-        if end != -1:
-          block = self._buffer[start : end + 5]
-          self._buffer = self._buffer[:start] + self._buffer[end + 5 :]
+        block_end = _iq_block_end(self._buffer, start)
+        if block_end is not None:
+          block = self._buffer[start:block_end]
+          self._buffer = self._buffer[:start] + self._buffer[block_end:]
           return block
       if b"</stream:stream>" in self._buffer:
         # The client sent its stream footer (a graceful disconnect): close immediately so the
@@ -162,6 +162,26 @@ class _ScriptedPeer:
       accumulated += chunk
 
 
+def _iq_block_end(buffer: bytes, start: int) -> int | None:
+  """Return the exclusive end of the complete ``<iq>`` block beginning at ``start``, or None.
+
+  A complete block ends at whichever boundary arrives first: a childless iq serializes self-closing
+  (``<iq ... />``, slixmpp's form for empty answers) and an iq with children ends at its ``</iq>``.
+  The earliest-boundary rule keeps a self-closing iq followed by another iq from being returned as
+  one concatenated block. The ``<`` check between the open tag and a ``/>`` candidate distinguishes
+  an attribute-only prefix from an open tag with children (XML forbids raw ``<`` in attribute
+  values, so a nested element is always visible there); attribute values themselves are produced by
+  slixmpp or scripted under this repository's control and never contain ``>``.
+  """
+  end = buffer.find(b"</iq>", start)
+  close = buffer.find(b"/>", start)
+  if close != -1 and b"<" not in buffer[start + 4 : close] and (end == -1 or close < end):
+    return close + 2
+  if end != -1:
+    return end + 5
+  return None
+
+
 def _extract_attribute(block: bytes, name: bytes) -> str:
   match = re.search(re.escape(name) + rb'="([^"]+)"', block)
   return match.group(1).decode() if match else ""
@@ -179,6 +199,7 @@ class FakeXmppServer:
     close_after_header: bool = False,
     drop_pings: bool = False,
     ping_error: bool = False,
+    blanket_iq_results: bool = True,
     assigned_resource: str = "srv-assigned",
     prolog_dtd: str | None = None,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
@@ -191,6 +212,10 @@ class FakeXmppServer:
     self.close_after_header = close_after_header
     self.drop_pings = drop_pings
     self.ping_error = ping_error
+    # The default serving loop answers every non-bind IQ with an empty result (enough for the ping
+    # probe). The discovery scenarios answer their own scripted exchanges inside ``post_bind`` and
+    # disable the blanket so a late bridge-initiated IQ can never receive a bogus empty result.
+    self.blanket_iq_results = blanket_iq_results
     self.assigned_resource = assigned_resource
     # A DTD injected into the server prolog (valid XML position, before the stream root); the
     # admission scenarios use it to attack the client's parser during the connect phase. The client's
@@ -383,5 +408,9 @@ class FakeXmppServer:
           f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
           f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
         )
+      elif not self.blanket_iq_results:
+        # The scripted scenarios answer their own IQ exchanges; late bridge-initiated IQs are
+        # consumed silently instead of receiving a bogus empty result (constructor docstring).
+        pass
       else:
         await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')

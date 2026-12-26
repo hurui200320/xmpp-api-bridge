@@ -110,14 +110,14 @@ jobs:
       # on the integration run alone. The counted scope is the XMPP-related
       # logic; config.py and main.py are non-XMPP infrastructure owned by the
       # unit gate and are omitted here.
-      # The 55 threshold is the ratcheted total: it started at 32 with only
+      # The 55.8 threshold is the ratcheted total: it started at 32 with only
       # the nats_io wrapper counted (Phase 0.2.2), the xmpp/ wrapper driver
       # (Phase 0.3.1) raised it to 50, and the admission driver (Phase 0.3.2)
-      # raised it to the newly measured 55. OMEMO storage and the probe
-      # listener still read 0% until their suites land. The ratchet rule
-      # lives in docs/99-TODO.md ("Integration Coverage Threshold Ratchet"):
-      # raise --fail-under to the newly measured total whenever a new
-      # integration-counted driver arrives.
+      # to 55; the disco/caps driver (Phase 0.3.3) measured 55.8. OMEMO
+      # storage and the probe listener still read 0% until their suites land.
+      # The ratchet rule lives in docs/99-TODO.md ("Integration Coverage
+      # Threshold Ratchet"): raise --fail-under to the newly measured total
+      # whenever a new integration-counted driver arrives.
       # -t tests keeps the relative imports of the integration package
       # resolvable.
       - name: Run integration tests with coverage
@@ -132,7 +132,7 @@ jobs:
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=55.8 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"

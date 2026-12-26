@@ -58,6 +58,9 @@ Configuration surface
   selection delegates to slixmpp's SRV discovery per the ``xmpp`` package docstring), and ``sasl_mechanism``
   (optional pinned SASL mechanism, ``SaslMechanism``; SCRAM mechanisms are rejected together with
   ``tls_mode = "DISABLED"``);
+- ``[xmpp.disco]``: the optional discovery advertisement section (``DiscoConfig``): ``identity_category``,
+  ``identity_type``, ``identity_name``, and ``caps_node`` with stable defaults. The capability verification string is
+  derived from the advertised disco#info and is never configured (docs/00-Intro.md);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -74,8 +77,8 @@ Configuration surface
 - ``[xml.outbound]``: ``max_request_bytes`` (default 524288), ``max_xml_bytes`` (262144), ``max_depth`` (32),
   ``max_attributes`` (128), ``max_extensions`` (128).
 
-``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted section uses its
-documented defaults, and unknown keys at any level fail validation (there are no ignored keys).
+``[xmpp.disco]``, ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted
+section uses its documented defaults, and unknown keys at any level fail validation (there are no ignored keys).
 ``config.example.toml`` at the repository root lists every key with placeholders or recommended values.
 
 Secret handling
@@ -86,10 +89,10 @@ errors never contain input values. Server URLs may carry credentials as ``user:p
 stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
 any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
-Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``XmppConfig``, ``NatsConfig``, ``StorageConfig``,
-``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``, ``XmlBudgets``,
-``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token charset
-of 20-NATS-Producer.md, shared with ``nats_io.validation``).
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``DiscoConfig``, ``XmppConfig``, ``NatsConfig``,
+``StorageConfig``, ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``,
+``XmlBudgets``, ``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token
+charset of 20-NATS-Producer.md, shared with ``nats_io.validation``).
 """
 
 import ipaddress
@@ -103,7 +106,16 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+  BaseModel,
+  ConfigDict,
+  Field,
+  SecretStr,
+  ValidationError,
+  ValidationInfo,
+  field_validator,
+  model_validator,
+)
 
 _ENV_FILE_VARIABLE = "XAB_CONFIG"
 
@@ -182,6 +194,41 @@ class _FrozenModel(BaseModel):
   model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class DiscoConfig(_FrozenModel):
+  """The operator-configurable discovery surface: one identity and the XEP-0115 caps node (docs/00-Intro.md).
+
+  The capability verification string is never configured: the ``xmpp`` wrapper derives it from the actually
+  advertised disco#info with the slixmpp library's hash (docs/99-TODO.md records the algorithm limitation), and
+  the advertised feature set is not configurable either: it is the library's session-bind feature set (the
+  ``xmpp`` package docstring lists it), not an operator choice. ``caps_node`` must not contain ``#`` because the
+  wire node is composed as ``caps_node#ver``; every other value choice is the operator's.
+  """
+
+  identity_category: str = Field(default="client", min_length=1)
+  identity_type: str = Field(default="bot", min_length=1)
+  identity_name: str = Field(default="xmpp-api-bridge", min_length=1)
+  caps_node: str = Field(default="https://github.com/hurui200320/xmpp-api-bridge", min_length=1)
+
+  @field_validator("identity_category", "identity_type", "identity_name", "caps_node")
+  @classmethod
+  def _reject_nul(cls, value: str, info: ValidationInfo) -> str:
+    if "\0" in value:
+      # One validator enforces the section's uniform NUL rule; the message names the offending field
+      # like every other validator's message in this module does.
+      raise ValueError(f"{info.field_name} must not contain NUL bytes")
+    return value
+
+  @field_validator("caps_node")
+  @classmethod
+  def _reject_fragment_separator(cls, value: str) -> str:
+    # The caps node travels as `node#ver` on the wire (XEP-0115): a '#' inside the configured node would make
+    # the composed node ambiguous for peers, so it is rejected at load instead of surfacing as wrong disco
+    # answers at runtime.
+    if "#" in value:
+      raise ValueError("caps_node must not contain '#'; the verification string is appended as node#ver")
+    return value
+
+
 class XmppConfig(_FrozenModel):
   """XMPP account authentication, transport security, and connect addressing.
 
@@ -205,6 +252,8 @@ class XmppConfig(_FrozenModel):
   host: str | None = Field(default=None, min_length=1)
   port: int | None = Field(default=None, ge=1, le=65535)
   sasl_mechanism: SaslMechanism | None = None
+  # The discovery advertisement surface ([xmpp.disco]); the whole section is optional with stable defaults.
+  disco: DiscoConfig = Field(default_factory=DiscoConfig)
 
   @field_validator("jid")
   @classmethod

@@ -18,6 +18,7 @@ from pydantic import SecretStr, ValidationError
 from xmpp_api_bridge.config import (
   BridgeConfig,
   ConfigurationError,
+  DiscoConfig,
   InitialPresenceMode,
   SaslMechanism,
   StorageConfig,
@@ -795,6 +796,58 @@ class XmppConnectSettingsTest(ConfigTestCase):
       with self.subTest(mechanism=mechanism):
         toml = self._with_xmpp_line(f'sasl_mechanism = "{mechanism}"\ntls_mode = "DISABLED"')
         self.assertIn("require transport TLS", self.load_failure(self.write_config(toml)))
+
+
+class DiscoSettingsTest(ConfigTestCase):
+  """The [xmpp.disco] discovery advertisement section (issue #14)."""
+
+  def test_section_defaults_when_omitted(self) -> None:
+    config = load_config(self.write_config(_MINIMAL_TOML))
+    self.assertEqual(config.xmpp.disco, DiscoConfig())
+
+  def test_section_is_accepted(self) -> None:
+    toml = _MINIMAL_TOML + (
+      "\n[xmpp.disco]\n"
+      'identity_category = "client"\n'
+      'identity_type = "bot"\n'
+      'identity_name = "deployment-bridge"\n'
+      'caps_node = "https://xmpp.example.com/bridge"\n'
+    )
+    config = load_config(self.write_config(toml))
+    self.assertEqual(
+      config.xmpp.disco,
+      DiscoConfig(
+        identity_category="client",
+        identity_type="bot",
+        identity_name="deployment-bridge",
+        caps_node="https://xmpp.example.com/bridge",
+      ),
+    )
+
+  def test_unknown_keys_fail_validation(self) -> None:
+    toml = _MINIMAL_TOML + '\n[xmpp.disco]\nfeature = "urn:example:not-a-thing"\n'
+    self.assertIn("feature", self.load_failure(self.write_config(toml)))
+
+  def test_empty_values_are_rejected(self) -> None:
+    for field in ("identity_category", "identity_type", "identity_name", "caps_node"):
+      with self.subTest(field=field):
+        with self.assertRaises(ValidationError):
+          DiscoConfig(**{field: ""})
+
+  def test_nul_bytes_are_rejected(self) -> None:
+    for field in ("identity_category", "identity_type", "identity_name", "caps_node"):
+      with self.subTest(field=field):
+        with self.assertRaises(ValidationError) as caught:
+          DiscoConfig(**{field: "a\0b"})
+        # The message names the offending field, like every other config validator's message.
+        self.assertIn(f"{field} must not contain NUL bytes", str(caught.exception))
+
+  def test_caps_node_rejects_the_ver_separator(self) -> None:
+    # The wire node is composed as node#ver (XEP-0115); a '#' in the configured node would make the
+    # composed node ambiguous for peers, so the contradiction is rejected at load.
+    with self.assertRaises(ValidationError) as caught:
+      DiscoConfig(caps_node="https://example.com/caps#extra")
+    self.assertIn("must not contain '#'", str(caught.exception))
 
 
 if __name__ == "__main__":

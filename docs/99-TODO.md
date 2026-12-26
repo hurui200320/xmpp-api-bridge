@@ -177,9 +177,10 @@ same change, so a suite that fails before exercising counted code fails the gate
 
 The threshold ratchets up as integration-counted layers gain their drivers: it started at 32% with only the
 `nats_io` wrapper counted, Phase 0.3.1 (issue #12) added the `xmpp/` wrapper driver and raised it to 50%, and
-Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to the newly measured
-55% (`omemo_storage` and the `probe` listener still read 0% until their stack-level suites exist: OMEMO storage
-waits for the `xmpp/` wrapper to register the slixmpp-omemo plugin, and the probe listener for its own suite).
+Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to 55%; Phase 0.3.3
+(issue #14) added the disco/caps driver and raised it to the newly measured 55.8% (`omemo_storage` and the
+`probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
+to register the slixmpp-omemo plugin, and the probe listener for its own suite).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
@@ -203,6 +204,36 @@ an upstream issue and only tracked here.
 Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
 in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
+
+## slixmpp Caps Hash Generation Supports Only sha-1/md5
+
+slixmpp 1.18's XEP-0115 implementation generates capability verification strings with sha-1 or md5 only
+(`slixmpp/plugins/xep_0115/caps.py`, the `XEP_0115.hashes` map) and defaults to sha-1; the current XEP-0115 revision
+prefers sha-256. The bridge publishes the library's sha-1 verification string as-is (docs/00-Intro.md), which stays
+interoperable with the mainstream client ecosystem that still publishes sha-1 caps. When a peer advertises caps with
+an unsupported hash, the library falls back to a full disco#info query and never caches or assigns a verification
+string — the behavior verified by the Phase 0.3.3 tests.
+
+Worth revisiting on the next slixmpp upgrade: if the library learns sha-256 generation, switch the advertised hash
+deliberately as a compatibility decision (it changes every published verification string), not silently.
+
+## Peer Caps Presences Trigger One Disco Query per Unique Verification String
+
+Any peer that can reach the bridge with directed presence can carry a `<c/>` caps element whose verification string
+is unique per presence; slixmpp's XEP-0115 processing (`slixmpp/plugins/xep_0115/caps.py`,
+`_process_caps_wrapped`) issues one disco#info query for every verification string it has not yet seen, with no rate
+limit. The per-verstring lock deduplicates only concurrent processing of the same string, so a flood of unique
+strings becomes a flood of bridge-initiated queries. This is the library's standard client behavior — every
+slixmpp-based client shares the exposure — and the stanza flood itself is already bounded by the admission layer's
+XML budgets; only the per-unique-string query amplification is unbounded.
+
+The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a second, benign face: every reconnect
+discards the library's in-memory peer-caps cache (`MemoryCache`), so after a reconnect each peer's next caps
+presence re-issues its verification-string query. Whether peer caps should be cached across connections is a
+decision for the keepalive/reconnect slice, not an accident of the cache's lifetime.
+
+Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
+a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
 
 ## Rejection Reply and Log Volume Under Violation Floods
 

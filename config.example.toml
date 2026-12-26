@@ -42,6 +42,15 @@ password = "${XAB_XMPP_PASSWORD}"
 # or PLAIN (SCRAM mechanisms require transport TLS). Unset lets slixmpp choose from what the server offers.
 # sasl_mechanism = "SCRAM-SHA-256"
 
+# [xmpp.disco]
+# Service discovery (XEP-0030) and entity capabilities (XEP-0115) advertisement (docs/00-Intro.md). The
+# defaults below are stable; override them only for a deployment-specific identity. The capability
+# verification string is never configured: it is computed from the actually advertised disco#info.
+# identity_category = "client"
+# identity_type = "bot"
+# identity_name = "xmpp-api-bridge"
+# caps_node = "https://github.com/hurui200320/xmpp-api-bridge"
+
 [nats]
 # One or more NATS server URLs using nats:// or tls://.
 servers = ["nats://127.0.0.1:4222"]
