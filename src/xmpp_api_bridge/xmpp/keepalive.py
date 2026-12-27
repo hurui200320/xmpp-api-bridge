@@ -154,7 +154,7 @@ class StreamSupervisor:
     cancellable connection-attempt slot (``_request_recovery``).
     """
     self._recovery_armed = True
-    self._report_transition(client, ConnectionState.DISCONNECTED, reason=reason_text(reason))
+    self._report_transition(ConnectionState.DISCONNECTED, reason=reason_text(reason))
     try:
       self._start_connect(client)
     except Exception:
@@ -188,7 +188,7 @@ class StreamSupervisor:
     self._session_epoch += 1
     session = session_info(client)
     if resumed:
-      self._report_transition(client, ConnectionState.RESUMED, session=session)
+      self._report_transition(ConnectionState.RESUMED, session=session)
       return
     epoch = self._session_epoch
     task = asyncio.create_task(
@@ -240,7 +240,7 @@ class StreamSupervisor:
       # report here would describe a session the owner can no longer bootstrap on.
       _LOGGER.debug("dropped the fresh-stream report for a replaced session of %s", self._owner_jid)
       return
-    self._report_transition(client, ConnectionState.RECONNECTED_FRESH, session=session)
+    self._report_transition(ConnectionState.RECONNECTED_FRESH, session=session)
 
   def on_refused_stream(self, client: ClientXMPP, error: Exception) -> None:
     """A re-established stream failed the TLS/authentication guard: abort it loudly.
@@ -341,7 +341,6 @@ class StreamSupervisor:
 
   def _report_transition(
     self,
-    client: ClientXMPP,
     state: ConnectionState,
     *,
     reason: str | None = None,

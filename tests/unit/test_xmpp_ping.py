@@ -16,6 +16,7 @@ import math
 import unittest
 from collections.abc import Awaitable, Callable
 from typing import cast
+from unittest import mock
 
 from pydantic import SecretStr
 from slixmpp import ClientXMPP
@@ -516,11 +517,12 @@ class KeepaliveLoopTest(KeepaliveTestCase):
 
 
 class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
-  """White-box tests of the supervisor's stale-preparation rules (AGENTS.md, "Underscore means
-  internal"): the fresh-stream report and its failure path are bounded by the session they were
-  prepared for, and the exact timing (a preparation pending across a stream end or a replacement)
-  needs the scripted collaborator below, which the full-stack fixture cannot provide because the
-  preparation is all-local awaits and completes before any scripted stream death could race it."""
+  """White-box tests of the supervisor's stale-preparation rules and bug-escape guards (AGENTS.md,
+  "Underscore means internal"). The fresh-stream report and its failure paths are bounded by the
+  session they were prepared for, and the guard branches cannot fire from a real stack: the
+  preparation is all-local awaits that completes before any scripted stream death could race it,
+  and every real probe outcome maps onto a typed error (ping.py), so the scripted collaborators
+  below stand in for the failure classes the guards exist for."""
 
   async def asyncSetUp(self) -> None:
     await super().asyncSetUp()
@@ -583,6 +585,31 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     self.assertEqual(len(self.connect_calls), 1)
     await supervisor.stop()
 
+  async def test_live_preparation_failure_requests_recovery(self) -> None:
+    # The same failure on the live session is the opposite rule from the stale one: a stream whose
+    # discovery advertisement cannot be prepared is unusable rather than degradable, so the failure
+    # requests a recovery like any other lost stream (keepalive.py, _reprepare_and_report) instead
+    # of leaving the wrapper on a stream it cannot advertise for.
+    gate = _ReprepareGate()
+    gate.fail = True
+    supervisor = self.supervisor([gate])
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+
+    def forward_disconnected(event: object) -> None:
+      supervisor.on_stream_lost(client, event)
+
+    client.add_event_handler("disconnected", forward_disconnected)
+    supervisor.on_stream_reestablished(client, resumed=False)  # the preparation task is pending
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="WARNING") as logs:
+      gate.release()
+      await self.wait_until(lambda: len(self.connect_calls) >= 1, message="the recovery request")
+    self.assertTrue(any("re-preparation failed for" in line for line in logs.output))
+    # The recovery arrived through the stream end it caused: one DISCONNECTED transition and one
+    # fresh connection start on the same client.
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.DISCONNECTED])
+    self.assertEqual(self.connect_calls, [client])
+    await supervisor.stop()
+
   async def test_stop_propagates_the_callers_cancellation_after_joining(self) -> None:
     # stop()'s join loop must not swallow the caller's own cancellation (a cancelled disconnect,
     # client.py's teardown contract): the cancellation propagates only after every task is joined,
@@ -604,6 +631,27 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     stopped.cancel()
     with self.assertRaises(asyncio.CancelledError):
       await stopped
+
+  async def test_stop_joins_and_logs_a_failed_supervision_task(self) -> None:
+    # stop()'s join guard (keepalive.py): a supervision task that dies with a non-cancellation
+    # exception must be retrieved and logged loudly instead of surfacing as an unretrieved task
+    # exception or aborting the wrapper's teardown. Both real task bodies catch Exception by
+    # contract, so the subclass below scripts the bug escape the guard exists for.
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = _ExplodingProbeSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=self.connect_calls.append,
+      reprepare_discovery=no_reprepare,
+    )
+    supervisor.start_session(ClientXMPP("probe@srv.unit.test", "pw"))
+    await asyncio.sleep(0)  # let the scripted probe task run to its immediate failure
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+      await supervisor.stop()
+    self.assertTrue(any("supervision task failed while stopping" in line for line in logs.output))
 
   async def test_recovery_start_failure_retries(self) -> None:
     # The guarded connect start (keepalive.py, on_stream_lost): a synchronous failure is a bug
@@ -666,6 +714,101 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     self.assertTrue(any("ending the half-open stream failed" in line for line in logs.output))
     await supervisor.stop()
 
+  async def test_unexpected_probe_failure_requests_recovery(self) -> None:
+    # The guard against a silent keepalive death (keepalive.py, _watch_keepalive): an unexpected
+    # exception from a probe is logged loudly and requested as a recovery, observed here end to end
+    # through the forwarding seam and the recorded connect start. The real ping_once maps every
+    # real outcome onto a typed error, so the unexpected class cannot be produced hermetically by
+    # a real stack; the supervisor's declared probe seam is scripted instead (the mock-hygiene
+    # justification for this patch site).
+    started: list[ClientXMPP] = []
+
+    def recording_start(client: ClientXMPP) -> None:
+      started.append(client)
+
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=recording_start,
+      reprepare_discovery=no_reprepare,
+    )
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+
+    def forward_disconnected(event: object) -> None:
+      supervisor.on_stream_lost(client, event)
+
+    client.add_event_handler("disconnected", forward_disconnected)
+
+    async def explode(_client: ClientXMPP, _timeout_seconds: float, _target: str | None = None) -> float:
+      raise RuntimeError("probe failed as scripted")
+
+    with mock.patch("xmpp_api_bridge.xmpp.keepalive.ping_once", autospec=True, side_effect=explode):
+      supervisor.start_session(client)
+      with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+        await self.wait_until(lambda: len(started) >= 1, message="the recovery request")
+      await supervisor.stop()
+    self.assertTrue(any("failed unexpectedly" in line for line in logs.output))
+    # The recovery arrived through the stream end its request caused: one DISCONNECTED transition
+    # and one fresh connection start on the same client; later failures re-request nothing (the
+    # armed flag holds until a session comes back).
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.DISCONNECTED])
+    self.assertEqual(started, [client])
+
+  async def test_unexpected_probe_failure_on_a_replaced_session_is_ignored(self) -> None:
+    # The epoch rule covers the unexpected-failure class too: a failure that surfaces after the
+    # session was replaced belongs to the dead session and must not request a recovery against the
+    # healthy replacement (keepalive.py, the mismatch continue; the same rule as the deadline
+    # miss). The first scripted probe parks until the test has observed it in flight and replaced
+    # the session, so the failure deterministically surfaces on the wrong epoch; later probes park
+    # forever so the live-session branch cannot fire before the supervisor stops.
+    started: list[ClientXMPP] = []
+
+    def recording_start(client: ClientXMPP) -> None:
+      started.append(client)
+
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=recording_start,
+      reprepare_discovery=no_reprepare,
+    )
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    release = asyncio.Event()
+    park = asyncio.Event()
+    probe_calls: list[int] = []
+
+    async def fail_on_the_first_probe_only(
+      _client: ClientXMPP, _timeout_seconds: float, _target: str | None = None
+    ) -> float:
+      probe_calls.append(1)
+      await (release if len(probe_calls) == 1 else park).wait()
+      raise RuntimeError("probe failed as scripted")
+
+    with mock.patch(
+      "xmpp_api_bridge.xmpp.keepalive.ping_once", autospec=True, side_effect=fail_on_the_first_probe_only
+    ):
+      supervisor.start_session(client)
+      # The first probe captured its epoch before parking: replacing the session now makes the
+      # parked failure surface on the wrong epoch.
+      await self.wait_until(lambda: len(probe_calls) == 1, message="the first probe in flight")
+      supervisor.on_stream_reestablished(client, resumed=False)
+      release.set()
+      with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="DEBUG") as logs:
+        await self.wait_until(lambda: any("failed on a replaced session" in line for line in logs.output))
+      await supervisor.stop()
+    # The stale failure requested nothing: no connection start, and the only transition is the
+    # replacement session's fresh-stream report.
+    self.assertEqual(started, [])
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.RECONNECTED_FRESH])
+
 
 class _SlowToCancelReprepare:
   """A scripted re-preparation that finishes its cancellation only after a short delay: stop()
@@ -686,6 +829,15 @@ class _DisconnectFailsClient(ClientXMPP):
 
   def disconnect(self, *args: object, **kwargs: object) -> asyncio.Future[None]:
     raise RuntimeError("disconnect failed as scripted")
+
+
+class _ExplodingProbeSupervisor(StreamSupervisor):
+  """A scripted supervisor whose probe task dies with a non-cancellation exception on its first
+  step: the bug escape the stop() join guard exists for (both real task bodies catch Exception by
+  contract, keepalive.py), which no real stack produces."""
+
+  async def _watch_keepalive(self, client: ClientXMPP) -> None:
+    raise RuntimeError("probe task failed as scripted")
 
 
 class _ReprepareGate:
