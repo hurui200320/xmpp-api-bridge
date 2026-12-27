@@ -248,6 +248,86 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
+  async def test_faulty_transition_receiver_does_not_break_recovery(self) -> None:
+    # The typed receiver is the composition's fresh-stream bootstrap trigger; a faulty one must
+    # not break slixmpp's event dispatch nor the recovery machinery (keepalive.py): every report
+    # failure is logged, and the re-established session still comes up and answers pings.
+    server = get_test_server()
+    relay = TcpRelay(HOST, STARTTLS_PORT)
+    port = await relay.start()
+    self._relays.append(relay)
+    bridge_user, bridge_password = await server.register_ephemeral_account()
+
+    def broken_receiver(transition: StreamTransition) -> None:
+      self.transitions.append(transition)
+      if transition.state is ConnectionState.DISCONNECTED:
+        relay.blackhole_replies(False)
+      raise RuntimeError("receiver is broken")
+
+    client = self.connect_bridge(
+      bridge_user, bridge_password, port=port, keepalive=_RECOVERY_CADENCE, on_transition=broken_receiver
+    )
+    await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    await settle_server_caps_verification(client)
+    relay.blackhole_replies(True)
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+      await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertTrue(any("stream transition receiver failed" in line for line in logs.output))
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    rtt = await client.ping()
+    self.assertTrue(math.isfinite(rtt))
+
+  async def test_probes_during_a_backoff_recovery_find_no_stream(self) -> None:
+    # A recovery whose TCP path is gone (the relay refuses new connections) leaves slixmpp's
+    # attempt loop in its rescheduled backoff with no transport at all: the probe loop keeps its
+    # cadence, every probe finds no stream, and no recovery request is stacked onto the one the
+    # disconnected handler already started. Reopening the listener lets the pending backoff land
+    # the re-established session, which answers probes again.
+    server = get_test_server()
+    relay = TcpRelay(HOST, STARTTLS_PORT)
+    port = await relay.start()
+    self._relays.append(relay)
+    bridge_user, bridge_password = await server.register_ephemeral_account()
+    client = self.connect_bridge(
+      bridge_user,
+      bridge_password,
+      port=port,
+      keepalive=KeepaliveConfig(interval_seconds=0.1, timeout_seconds=0.05),
+      on_transition=self.transitions.append,
+    )
+    session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    await settle_server_caps_verification(client)
+    # Pause the listener before killing the live stream, so the recovery attempt cannot sneak an
+    # accept in: the port refuses from the first attempt on.
+    relay.pause_accepting()
+    relay.abort_sessions()
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="DEBUG") as logs:
+      await self.wait_until(
+        lambda: any(transition.state is ConnectionState.DISCONNECTED for transition in self.transitions),
+        message="the loss transition",
+      )
+      await asyncio.sleep(1.0)
+    self.assertTrue(any("found no stream" in line for line in logs.output))
+    await relay.resume_accepting()
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertGreaterEqual(relay.accepted, 2)
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    lost, back = self.transitions
+    self.assertTrue(lost.recovery_scheduled)
+    self.assertIsNotNone(back.session)
+    if back.session is not None:
+      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+    rtt = await client.ping()
+    self.assertTrue(math.isfinite(rtt))
+
   async def test_disconnect_during_a_pending_ping_ends_it_with_a_typed_error(self) -> None:
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)

@@ -1,7 +1,7 @@
 """Unit tests for the typed XEP-0199 ping mapping and the wrapper's keepalive loop (issue #15).
 
-The ping module maps slixmpp's raw request outcomes onto the wrapper's typed errors; the keepalive
-loop in ``client.py`` probes the server on the configured cadence and recovers a lost or half-open
+The ping module maps slixmpp's raw request outcomes onto the wrapper's typed errors; the supervisor
+(``keepalive.py``) probes the server on the configured cadence and recovers a lost or half-open
 stream by re-establishing it on the same slixmpp client (docs/10-XMPP-Roadmap.md, Phase 0). These
 tests drive the real slixmpp stack against the scripted fake server: transport, IQ correlation, and
 the event dispatch are all real; only the server side is scripted.
@@ -246,11 +246,26 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     # bound JID. The wrapper re-runs the discovery preparation (all-local awaits), so the
     # recovered session keeps its caps stamp on outgoing presence and its disco identity.
     server = await self.start_server(drop_first_pings=1, resource_per_session=["first-r", "second-r"])
-    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    prepared_at_report: list[bool] = []
+
+    def observe(transition: StreamTransition) -> None:
+      self.transitions.append(transition)
+      if transition.state is ConnectionState.RECONNECTED_FRESH:
+        # The fresh-stream transition is reported only after the re-preparation completed
+        # (keepalive.py): the static disco store already answers for the new bound JID when the
+        # receiver runs, so the owner's bootstrap can stamp its first presence immediately.
+        inner = self.slixmpp_client()
+        disco = inner.plugin["xep_0030"]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        prepared_at_report.append(
+          (inner.boundjid.full, "", "") in disco.static.nodes  # pyright: ignore[reportUnknownMemberType]
+        )
+
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE), on_transition=observe)
     session = await client.connect()
     self.assertEqual(session.resource, "first-r")
     await server.wait_for_connections(2)
     await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertEqual(prepared_at_report, [True])
     inner = self.slixmpp_client()
     # The re-established session binds the rotated resource: the bound JID the first
     # preparation keyed on is gone.
@@ -367,6 +382,40 @@ class KeepaliveLoopTest(KeepaliveTestCase):
       lambda: any(transition.state is ConnectionState.RECONNECTED_FRESH for transition in self.transitions),
       message="the converged accepted session",
     )
+    await client.disconnect()
+    self.assertEqual(
+      [transition.state for transition in self.transitions if transition.state is ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.RECONNECTED_FRESH],
+    )
+
+  async def test_rejected_sasl_recovery_is_retried(self) -> None:
+    # A recovery attempt that dies before its session_start (the server rejects the SASL round)
+    # is a stream end of its own: the supervisor must re-request the recovery instead of letting
+    # the event go unreported (which would wedge the wrapper on a dead client — the session_start
+    # refusal guard only sees post-bind downgrades, and slixmpp retries socket-level failures but
+    # not a negotiation death).
+    server = await self.start_server(drop_first_pings=1)
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    await client.connect()
+    # The recovery triggered by the dropped ping is rejected by the server's SASL round; every
+    # later session is rejected too until the test re-enables authentication.
+    server.reject_auth = True
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: server.connections >= 3, message="the retry after a rejected recovery")
+    # Every stream end outside the owner's teardown reports DISCONNECTED with recovery scheduled,
+    # including the deaths of the rejected recovery attempts.
+    self.assertTrue(self.transitions)
+    self.assertTrue(all(transition.state is ConnectionState.DISCONNECTED for transition in self.transitions))
+    self.assertTrue(all(transition.recovery_scheduled for transition in self.transitions))
+    # Re-enabling authentication converges the retry cycle to an accepted session; the teardown
+    # happens on that stable session (slixmpp strands a pending reply coroutine otherwise,
+    # docs/99-TODO.md, upstream).
+    server.reject_auth = False
+    await self.wait_until(
+      lambda: any(transition.state is ConnectionState.RECONNECTED_FRESH for transition in self.transitions),
+      message="the converged accepted session",
+    )
+    await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe on the new session")
     await client.disconnect()
     self.assertEqual(
       [transition.state for transition in self.transitions if transition.state is ConnectionState.RECONNECTED_FRESH],

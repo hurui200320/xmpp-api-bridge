@@ -9,7 +9,10 @@ keeps ownership of the connect lifecycle itself; the supervisor never reaches in
 client's state. The recovery re-establishes the stream on the same slixmpp client object so
 plugin state and — from issue #16 — XEP-0198 resumption state survive, and it deliberately
 avoids slixmpp's ``XMLStream.reconnect`` (its disposable event handler is neither owned nor
-cancellable, so a teardown racing the recovery could start an unowned attempt).
+cancellable, so a teardown racing the recovery could start an unowned attempt). A recovery
+attempt that dies before its session was established is a stream end of its own: its
+``disconnected`` event re-enters the same path, so the retry continues instead of wedging the
+wrapper on a dead client.
 
 Package-internal module: other packages import the public names from
 ``xmpp_api_bridge.xmpp``.
@@ -39,17 +42,20 @@ class StreamSupervisor:
   The supervisor is created once per ``XmppClient`` and persists across the wrapper's
   connect/disconnect cycles: ``start_session`` resets the per-session bookkeeping and arms
   the probe loop, ``stop`` cancels the loop (and joins it, so the wrapper's teardown never
-  abandons tasks), and the event handlers of ``_register_handlers`` forward observed stream
-  events after their ownership guards pass. Recovery bookkeeping latches
-  (``_recovery_armed``, ``_stream_reported``) make the racing triggers — the keepalive
-  timeout, the half-open teardown it requests, and a transport loss — produce exactly one
-  recovery and one reported transition.
+  abandons tasks), and the event handlers of the wrapper forward observed stream events after
+  their ownership guard passes. Every forwarded stream end — a transport loss, the half-open
+  teardown a keepalive deadline miss requests, or the death of a recovery attempt before its
+  session was established — reports one ``DISCONNECTED`` transition and starts the same-client
+  recovery; ``_recovery_armed`` makes that recovery request idempotent for the racing triggers
+  (the keepalive timeout, the teardown it requests, and a concurrent transport loss produce
+  exactly one request).
 
   Reported states: ``DISCONNECTED`` (with ``recovery_scheduled=True``) when an established
-  stream ends outside a wrapper-initiated teardown, ``RECONNECTED_FRESH`` when the same
-  client re-establishes it, and ``RESUMED`` once XEP-0198 resumption (issue #16) is active.
-  The first establishment of a connect is reported by ``connect``'s return value, never by
-  the supervisor; wrapper-initiated teardowns report nothing.
+  stream ends outside a wrapper-initiated teardown or when a recovery attempt dies before its
+  session was established, ``RECONNECTED_FRESH`` when the same client re-establishes it, and
+  ``RESUMED`` once XEP-0198 resumption (issue #16) is active. The first establishment of a
+  connect is reported by ``connect``'s return value, never by the supervisor; wrapper-initiated
+  teardowns report nothing.
   """
 
   def __init__(
@@ -86,18 +92,15 @@ class StreamSupervisor:
     self._session_epoch = 0
     # True from the moment a same-client re-establishment is requested until the session comes
     # back; guards the recovery path against double requests (the keepalive timeout, the
-    # resulting stream end, and a transport loss can race, and the recovery's own stream end
-    # re-fires ``disconnected``).
+    # resulting stream end, and a transport loss can race, and a probe deadline miss must not
+    # stack a second request onto the recovery the disconnected handler already started).
     self._recovery_armed = False
-    # True from the first post-establishment ``disconnected`` report until the session
-    # re-establishes; collapses the re-fired event of the recovery's own disconnect step into
-    # the one real transition.
-    self._stream_reported = False
 
   def start_session(self, client: ClientXMPP) -> None:
     """Begin supervising a newly established session: reset the bookkeeping and arm the probe
     loop (the caller has just set its lifecycle state to connected)."""
-    self._stream_reported = False
+    # The supervisor persists across the wrapper's connect cycles, so a recovery armed by the
+    # previous session (its teardown raced the recovery) must not survive into this one.
     self._recovery_armed = False
     self._session_epoch = 0
     if self._keepalive.enabled:
@@ -124,58 +127,60 @@ class StreamSupervisor:
 
     Runs inside slixmpp's ``disconnected`` dispatch, after the caller's ownership guard.
     Wrapper-initiated teardowns never reach this point (the owner called ``disconnect`` and
-    knows), and the recovery's own disconnect step re-fires this event synchronously when the
-    transport is already gone, which ``_stream_reported`` collapses into the one real report.
-    The fresh connection is started here, on the same client object, through the wrapper's
-    connect seam: every attempt stays registered in slixmpp's cancellable connection-attempt
-    slot (``_request_recovery``).
+    knows). Every forwarded event is a real stream end — slixmpp delivers ``disconnected``
+    exactly once per transport (``connection_lost``, or the no-transport ``disconnect``
+    branch) — so each one reports its own transition, and a recovery attempt that dies before
+    its ``session_start`` re-enters here to re-request the recovery instead of wedging the
+    wrapper on a dead client. The fresh connection is started here, on the same client object,
+    through the wrapper's connect seam: every attempt stays registered in slixmpp's
+    cancellable connection-attempt slot (``_request_recovery``).
     """
-    if self._stream_reported:
-      return
-    self._stream_reported = True
     self._recovery_armed = True
-    reason_text_value = reason_text(reason)
-    self._report_transition(client, ConnectionState.DISCONNECTED, reason=reason_text_value)
+    self._report_transition(client, ConnectionState.DISCONNECTED, reason=reason_text(reason))
     self._start_connect(client)
 
   def on_stream_reestablished(self, client: ClientXMPP, *, resumed: bool) -> None:
-    """Post-establishment re-establishment: refresh the session facts and report the transition.
+    """Post-establishment re-establishment: refresh the session facts and schedule the report.
 
     Runs inside slixmpp's ``session_start`` (fresh stream after recovery) or
     ``session_resumed`` (XEP-0198, issue #16) dispatch, after the caller's ownership guard.
-    The recovery bookkeeping clears before the report so a subsequent stream end reports
-    ``recovery_scheduled`` accurately.
+    The recovery bookkeeping clears first so a subsequent stream end reports
+    ``recovery_scheduled`` accurately, and the session epoch advances immediately: a probe
+    deadline that outlives the stream it probed must not count against this one (see
+    ``_watch_keepalive``). A resumed stream keeps its bound JID, so its facts are reported
+    directly; a fresh stream is reported only after the discovery re-preparation completes
+    (``_reprepare_and_report``), so the owner's fresh-stream bootstrap sees a fully prepared
+    session.
     """
-    self._stream_reported = False
     self._recovery_armed = False
     # The session the probes were issued on is gone: stale deadline misses from the previous
     # stream must not trigger a recovery against this one (see _watch_keepalive).
     self._session_epoch += 1
-    if not resumed:
-      self._schedule_discovery_repreparation(client)
-    state = ConnectionState.RESUMED if resumed else ConnectionState.RECONNECTED_FRESH
-    self._report_transition(client, state, session=session_info(client))
+    session = session_info(client)
+    if resumed:
+      self._report_transition(client, ConnectionState.RESUMED, session=session)
+      return
+    task = asyncio.create_task(
+      self._reprepare_and_report(client, session), name=f"xmpp-discovery-reprepare-{self._owner_jid}"
+    )
+    self._reprepare_tasks.add(task)
+    task.add_done_callback(self._reprepare_tasks.discard)
 
-  def _schedule_discovery_repreparation(self, client: ClientXMPP) -> None:
-    """Re-run the wrapper's discovery preparation for a freshly re-established stream.
+  async def _reprepare_and_report(self, client: ClientXMPP, session: SessionInfo) -> None:
+    """Re-run the wrapper's discovery preparation for a freshly re-established stream, then
+    report the fresh-stream transition.
 
     A fresh stream usually carries a server-assigned resource, and the first connect keyed the
     static disco store entries and the caps verification string on the previous bound JID:
     without a re-run, the caps out-filter finds no verification string for the new JID and
     presences lose their caps stamp, and disco#info queries against the new bound JID answer
     without the configured identity. The preparation awaits only local state (client.py's
-    ``_prepare_discovery``), so scheduling it here closes before the owner's fresh-stream
-    bootstrap can react to the transition report this method emits afterwards. A failure makes
-    the stream unusable rather than degradable (client.py, fail-loud gate), so it requests a
-    recovery like any other dead stream.
+    ``_prepare_discovery``), so reporting after it lets the owner's fresh-stream bootstrap send
+    the initial presence immediately (30-NATS-RPC.md) without missing the capabilities stamp.
+    A failure makes the stream unusable rather than degradable (client.py, fail-loud gate), so
+    it requests a recovery like any other dead stream and reports nothing: the recovery's own
+    stream end delivers the next ``DISCONNECTED``.
     """
-    task = asyncio.create_task(
-      self._reprepare_after_recovery(client), name=f"xmpp-discovery-reprepare-{self._owner_jid}"
-    )
-    self._reprepare_tasks.add(task)
-    task.add_done_callback(self._reprepare_tasks.discard)
-
-  async def _reprepare_after_recovery(self, client: ClientXMPP) -> None:
     try:
       await self._reprepare_discovery(client)
     except Exception:
@@ -183,18 +188,19 @@ class StreamSupervisor:
       # fresh recovery instead of wedging on a stream the wrapper cannot advertise for.
       _LOGGER.exception("discovery re-preparation failed for %s after recovery", self._owner_jid)
       self._request_recovery(client, "discovery re-preparation failed")
+      return
+    self._report_transition(client, ConnectionState.RECONNECTED_FRESH, session=session)
 
   def on_refused_stream(self, client: ClientXMPP, error: Exception) -> None:
     """A re-established stream failed the TLS/authentication guard: abort it loudly.
 
-    The refusal is a fresh stream end of a re-established session: the latches clear so the
-    abort's ``disconnected`` reports its own transition and schedules a new recovery instead
-    of being collapsed into the previous stream's bookkeeping (which would wedge the wrapper
-    on a dead client, because the previous recovery's reconnect machinery is already
-    consumed).
+    The refusal ends the recovery's bookkeeping before the abort: the abort's stream end is a
+    forwarded event of its own and re-enters ``on_stream_lost``, and an armed flag cleared here
+    lets a later deadline miss re-request the recovery even if the abort delivered no event.
+    Without a fresh request the wrapper would wedge on a dead client, because the previous
+    recovery's connect attempt is already consumed.
     """
     _LOGGER.error("refusing re-established XMPP session for %s: %s", self._owner_jid, error)
-    self._stream_reported = False
     self._recovery_armed = False
     client.abort()
 

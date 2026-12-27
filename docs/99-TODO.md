@@ -259,6 +259,20 @@ stream-feature round). Worth revisiting on the next slixmpp upgrade: if the libr
 tasks or resolving pending iq futures on stream end, the orphan window disappears and the test suites can
 disconnect at any cycle point.
 
+## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
+
+slixmpp 1.18's `IqError.__init__` (`slixmpp/exceptions.py`) forwards the reply's error condition into
+`XMPPError.__init__`, which raises `ValueError` for any condition outside the known names — including the empty
+string a condition-less or unknown-condition error stanza yields. The raise happens inside the reply dispatch
+(`stanza/iq.py`, `callback_success` calls `future.set_exception(IqError(result))`), so the awaiting `Iq.send` caller
+never observes the `IqError`: the future stays pending until the deadline fires, and a server whose error reply
+lacks a usable condition stanza is reported as a timeout (`XmppTimeoutError` in the ping mapping). A non-compliant
+responder therefore cannot crash the wrapper — the typed timeout outcome is correct — but the remote's actual
+answer is silently converted into a deadline miss. The wrapper's `except IqError` branch consequently never sees an
+empty or unknown condition (documented at `xmpp/ping.py`). Worth revisiting on the next slixmpp upgrade: if
+`IqError` learns to carry arbitrary conditions through, the mapping gains the remote's real condition for such
+replies and the deadline-miss reasoning must be revisited.
+
 ## slixmpp Caps Hash Generation Supports Only sha-1/md5
 
 slixmpp 1.18's XEP-0115 implementation generates capability verification strings with sha-1 or md5 only
@@ -290,6 +304,21 @@ resumption keeps one client alive across further transitions.
 
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
+
+## Disco Store Entries Accumulate per Bound JID Across Recoveries
+
+The wrapper re-runs its discovery preparation after every same-client recovery (Phase 0.3.4) because slixmpp's static
+disco store and caps verification-string store key their entries on the bound JID, and a recovery usually lands on a
+server-assigned resource. The entries keyed on the previous bound JID are never removed, so an indefinitely retrying
+recovery loop (for example a stream that keeps failing its re-establishment) accumulates one small disco node and one
+verification-string entry per attempt for the lifetime of the client object. Each entry is tiny and the loop is an
+abnormal condition, so this is recorded rather than fixed: cleanup would mean purging store entries for JIDs other
+than the current bound JID, which is library-internal state the wrapper deliberately does not reach into.
+
+Worth revisiting in the XEP-0198 slice, which keeps one client alive across further transitions and must decide the
+store's retention story anyway: if slixmpp grows per-JID store eviction or the resumption design settles the store's
+lifetime, adopt that; otherwise measure whether the accumulation matters for a long-lived bridge before adding a
+wrapper-side purge.
 
 ## Rejection Reply and Log Volume Under Violation Floods
 

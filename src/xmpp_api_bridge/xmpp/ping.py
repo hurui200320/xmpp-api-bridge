@@ -71,6 +71,9 @@ async def ping_once(client: ClientXMPP, timeout_seconds: float, target: str | No
     raise XmppTimeoutError(f"no ping answer from {jid} within {timeout_seconds:g}s") from exc
   except IqError as exc:
     # IqError.iq is untyped in slixmpp 1.18; the condition names the remote answer (client.py precedent).
+    # The condition is always a valid non-empty name here: IqError's own constructor rejects an empty
+    # or unknown one, so a non-compliant reply without a usable condition never reaches this branch
+    # (it surfaces as a deadline miss; docs/99-TODO.md records the upstream behavior).
     condition = str(exc.iq["error"]["condition"])  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
     raise XmppPingError(target if target is not None else str(jid), condition) from exc
   return time.monotonic() - started

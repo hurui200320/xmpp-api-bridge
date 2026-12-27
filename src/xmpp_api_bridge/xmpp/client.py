@@ -290,12 +290,16 @@ class XmppClient:
     client = self._client
     if client is None:
       return
-    # Stop the stream supervision before anything else: a cancelled loop cannot race this
-    # teardown with a recovery request (the probe loop is the only other recovery requester, and
-    # the disconnected handler skips wrapper-initiated teardowns). Joining the cancelled tasks
-    # keeps the wrapper's teardown free of abandoned tasks when it returns.
-    await self._supervisor.stop()
+    # The disconnecting flag goes up before the supervision stops: a recovery request whose
+    # `disconnected` event lands inside the stop's join window must be skipped by the ownership
+    # guard in the event handlers — a wrapper-initiated teardown reports nothing and starts no
+    # recovery of its own.
     self._disconnecting = True
+    # Stop the stream supervision before anything else: a cancelled loop cannot race this
+    # teardown with a recovery request (the probe loop is the only other recovery requester).
+    # Joining the cancelled tasks keeps the wrapper's teardown free of abandoned tasks when it
+    # returns.
+    await self._supervisor.stop()
     # Abort an in-flight connect deterministically: settle its outcome (single-shot, so an already
     # settled session or failure is untouched) so the pending connect fails with XmppConnectionError
     # even when slixmpp's teardown emits no failure event, and cancel the attempt so it stops

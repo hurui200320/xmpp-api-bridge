@@ -50,11 +50,17 @@ probed):
   (``disconnect(0.0)``), and the ``disconnected`` handler starts the fresh connection on the same
   client object through the wrapper's own ``connect`` seam. slixmpp's ``XMLStream.reconnect`` is
   deliberately not used (its disposable event handler is neither owned nor cancellable, so a teardown
-  racing the recovery could start an unowned attempt).
+  racing the recovery could start an unowned attempt). slixmpp delivers ``disconnected`` exactly once
+  per transport (``connection_lost``, or the no-transport ``disconnect`` branch), so every event the
+  wrapper's ownership guard forwards reports a transition and requests the recovery — including the
+  death of a recovery attempt before its ``session_start``, whose own stream end re-enters the same
+  path instead of wedging the wrapper on a dead client.
   The same-client object keeps the library's plugin state (disco store, caps node, and — from issue
   #16 — the XEP-0198 resumption state) alive across recovery; the discovery preparation is re-run after
   every fresh re-establishment because the store keys its entries on the bound JID (a server-assigned
-  resource changes it). The plugin's higher-level ``ping`` is
+  resource changes it), and the fresh-stream transition is reported only once that preparation has
+  completed, so the owner's bootstrap can send its initial presence with the capabilities stamp in
+  place. The plugin's higher-level ``ping`` is
   not used: it swallows an own-host IQ error answer and times on the wall clock. A keepalive task
   cancelled mid-probe leaves slixmpp's deadline housekeeping to clean the registered handler up; the
   library's timeout callback guards already-done futures, so no late exception escapes a cancelled
