@@ -696,6 +696,11 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     supervisor = self.supervisor([gate])
     client = ClientXMPP("probe@srv.unit.test", "pw")
     supervisor.on_stream_reestablished(client, resumed=False)  # the preparation task is pending
+    # Deliver one real cancellation and consume it: the count is positive from here on, which is
+    # the precondition an absolute count check would misread as stop()'s own cancellation.
+    task = asyncio.current_task()
+    assert task is not None
+    asyncio.get_running_loop().call_soon(task.cancel)
     try:
       await asyncio.sleep(0.05)
     except asyncio.CancelledError:
