@@ -1,17 +1,21 @@
 """The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement,
-XEP-0199 ping requests, discovery and entity-capabilities advertisement.
+XEP-0199 ping requests, discovery and entity-capabilities advertisement, and the XEP-0198 stream
+management activation with its publication-aware handled gate.
 
 The behavioral contract lives in the package docstring (verified library behavior) and in
 docs/00-Intro.md and docs/10-XMPP-Roadmap.md (Phase 0); this module implements it. One ``XmppClient``
 drives one account through successive fresh slixmpp clients: every ``connect`` builds a new
-``ClientXMPP``, and a finished, failed, or cancelled attempt tears it down completely before the state
-returns to disconnected, so no retry loop, transport, or filter task survives a connect/disconnect cycle.
-Stream liveness after establishment is the supervisor's business (``keepalive.py``): the wrapper hands
-it the connect seam at construction, drives it from the lifecycle hooks (``start_session`` on success,
-``stop`` on teardown), and forwards guarded stream events from ``_register_handlers``. The registered
-xep_0030/xep_0115/xep_0199 plugins answer protocol IQ inside the stream (30-NATS-RPC.md, IQ Handling);
-the wrapper only writes the configured disco identity and derives the caps verification string at session
-establishment (issue #14).
+``StreamManagementClientXMPP``, and a finished, failed, or cancelled attempt tears it down completely
+before the state returns to disconnected, so no retry loop, transport, or filter task survives a
+connect/disconnect cycle. Stream liveness after establishment is the supervisor's business
+(``keepalive.py``): the wrapper hands it the connect seam at construction, drives it from the
+lifecycle hooks (``start_session`` on success, ``stop`` on teardown), and forwards guarded stream
+events from ``_register_handlers``. The registered xep_0030/xep_0115/xep_0199 plugins answer protocol
+IQ inside the stream (30-NATS-RPC.md, IQ Handling); the wrapper only writes the configured disco
+identity and derives the caps verification string at session establishment (issue #14). XEP-0198
+(issue #16) is negotiated by the library on every stream with resumption requested; the wrapper owns
+the handled gate (``stream_management.py``) and exposes its typed commit operation, and the logical
+stream's epoch is allocated per fresh establishment and retained across resumption.
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 slixmpp invokes its event handlers on that same loop, synchronously for plain-function handlers, which
@@ -47,7 +51,11 @@ from xmpp_api_bridge.xmpp.errors import (
 from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
 from xmpp_api_bridge.xmpp.ping import ping_once
 from xmpp_api_bridge.xmpp.stream_facts import session_info, stream_is_encrypted
-from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
+from xmpp_api_bridge.xmpp.stream_management import (
+  StreamManagementClientXMPP,
+  stream_management_gate,
+)
+from xmpp_api_bridge.xmpp.values import InboundStanzaToken, SessionInfo, StreamTransition
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +65,12 @@ _LOGGER = logging.getLogger(__name__)
 _CONNECT_TIMEOUT_SECONDS = 30.0
 _DISCONNECT_TIMEOUT_SECONDS = 5.0
 _PING_TIMEOUT_SECONDS = 10.0
+
+# XEP-0198 plugin settings, pinned as design constants rather than operator configuration
+# (docs/10-XMPP-Roadmap.md, Phase 0): the outbound acknowledgement-request window keeps the library's
+# stock default, and resumption is required — the RESUMED transition and the streamEpoch retention
+# contract (docs/20-NATS-Producer.md, Event Envelope and Identity) depend on it.
+_SM_WINDOW = 5
 
 
 class _ClientState(StrEnum):
@@ -191,6 +205,10 @@ class XmppClient:
       raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
     if timeout_seconds <= 0:
       raise ValueError("timeout_seconds must be positive")
+    # A fresh slixmpp client is a new logical stream, so the attempt's streamEpoch is allocated
+    # before anything is built (keepalive.py); the returned SessionInfo and every establishment
+    # transition of this attempt carry it (docs/20-NATS-Producer.md, Event Envelope and Identity).
+    stream_epoch = self._supervisor.begin_attempt()
     try:
       client = self._build_client()
     except OSError as exc:
@@ -205,7 +223,7 @@ class XmppClient:
       raise XmppClientError(f"the configured JID is not usable: {exc}") from exc
     self._client = client
     self._state = _ClientState.CONNECTING
-    outcome = self._register_handlers(client)
+    outcome = self._register_handlers(client, stream_epoch)
     # Published before the attempt starts so a concurrent disconnect() can settle it from the moment
     # the attempt owns the wrapper (disconnect).
     self._outcome = outcome
@@ -345,6 +363,23 @@ class XmppClient:
       raise XmppClientError("ping() requires a connected client")
     return await ping_once(client, timeout_seconds, target)
 
+  def mark_stanza_handled(self, token: InboundStanzaToken) -> bool:
+    """Mark one inbound stanza's handled-gate entry completed (issue #16; docs/20 step 5).
+
+    The event-production path calls this after a stanza-backed event's JetStream ``PubAck``
+    (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order); handling that completed
+    inside the XMPP layer never needs this call (the gate auto-completes it, ``stream_management.py``).
+    The gate advances the cumulative XEP-0198 counter to the longest completed prefix and emits the
+    cumulative acknowledgement when it moved. ``False`` means the entry no longer exists — its stream
+    ended and the establishment that followed dropped it — and the call never advances a replacement
+    stream's counter (docs/10-XMPP-Roadmap.md, Phase 0).
+    """
+    client = self._client
+    if client is None:
+      # No client, no gate: the wrapper is disconnected, so the token's stream is gone either way.
+      return False
+    return stream_management_gate(client).commit(token)
+
   def _require_connect_owner(self, client: ClientXMPP, outcome: _ConnectOutcome) -> None:
     """Raise unless this attempt still owns the wrapper and its stream has not died mid-setup.
 
@@ -382,11 +417,12 @@ class XmppClient:
     await _caps_update(caps)
     _require_verstring(await _caps_verstring(caps))
 
-  def _build_client(self) -> AdmissionClientXMPP:
+  def _build_client(self) -> StreamManagementClientXMPP:
     """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper).
 
-    The client is an ``AdmissionClientXMPP``: slixmpp's inbound parser is replaced by the secure
-    admission layer (see ``admission.py`` for its contract), with the budgets this wrapper received.
+    The client is a ``StreamManagementClientXMPP``: slixmpp's inbound parser is replaced by the
+    secure admission layer (see ``admission.py`` for its contract), with the budgets this wrapper
+    received, and the XEP-0198 handled gate rides on the same client (stream_management.py).
     """
     config = self._config
     jid = f"{config.jid}/{config.resource}" if config.resource is not None else config.jid
@@ -398,7 +434,7 @@ class XmppClient:
     # authenticate at all (docs/00-Intro.md). Permit PLAIN there — the only mechanism allowed off
     # TLS, per the SaslMechanism allowlist; SCRAM stays TLS-only in every mode.
     plugin_config = {"feature_mechanisms": {"unencrypted_plain": True}} if config.tls_mode is TlsMode.DISABLED else None
-    client = AdmissionClientXMPP(
+    client = StreamManagementClientXMPP(
       jid,
       config.password.get_secret_value(),
       self._inbound_budgets,
@@ -421,6 +457,10 @@ class XmppClient:
     # pinned off because the wrapper owns the probe loop and the recovery (module docstring), and the
     # library's keepalive would reconnect outside the wrapper's lifecycle and bookkeeping.
     _register_plugin(client, "xep_0199", {"keepalive": False})
+    # XEP-0198 stream management (issue #16): negotiated on every stream with resumption requested;
+    # the handled gate (stream_management.py) owns the cumulative inbound counter. The registry
+    # override (stream_management.py) instantiates the wrapper's plugin subclass.
+    _register_plugin(client, "xep_0198", {"window": _SM_WINDOW, "allow_resume": True})
     return client
 
   def _start_connect(self, client: ClientXMPP) -> None:
@@ -431,7 +471,7 @@ class XmppClient:
     else:
       client.connect()  # pyright: ignore[reportUnknownMemberType]
 
-  def _register_handlers(self, client: AdmissionClientXMPP) -> _ConnectOutcome:
+  def _register_handlers(self, client: AdmissionClientXMPP, stream_epoch: str) -> _ConnectOutcome:
     """Register the connect-window and session-lifetime event handlers; return the settlement channel.
 
     Connect-window handlers only record outcomes: cleanup runs in ``connect``/``_abandon`` after the
@@ -447,7 +487,11 @@ class XmppClient:
       # the outcome is already settled and the same violation aborts the transport instead (fail
       # loud: the re-established stream is refused, and the disconnected handler schedules recovery
       # for it). A teardown owns the client instead: a refusal landing inside one reaches neither
-      # the stopping supervisor nor a redundant abort (the ownership guard below).
+      # the stopping supervisor nor a redundant abort (the ownership guard below). A refused
+      # establishment is a condemned stream (docs/20, Inbound XML Admission): the XEP-0198
+      # resumption state is discarded so the refused establishment cannot be re-resumed into the
+      # same refusal in a loop (issue #16); the recovery that follows lands on a fresh stream.
+      stream_management_gate(client).discard_resumption_state()
       if outcome.fail(error):
         return
       if supervisor_owned(client):
@@ -477,12 +521,21 @@ class XmppClient:
         if supervisor_owned(client):
           self._supervisor.on_stream_reestablished(client, resumed=False)
         return
-      outcome.succeed(session_info(client))
+      outcome.succeed(session_info(client, stream_epoch))
 
     def on_session_resumed(event: object) -> None:
-      # XEP-0198 resumption keeps the logical stream alive across the reconnect (30-NATS-RPC.md); the
-      # wrapper only refreshes its facts and reports. session_start does not fire for a resumed stream,
-      # so this is the sole re-establishment signal for that case (verified when issue #16 lands).
+      # XEP-0198 resumption keeps the logical stream alive across the reconnect (30-NATS-RPC.md);
+      # the wrapper only refreshes its facts and reports. session_start does not fire for a resumed
+      # stream, so this is the sole re-establishment signal for that case (verified by the issue #16
+      # tests). The transport-TLS enforcement applies to the resumed stream like any other
+      # establishment (package docstring): the resumed session runs on a NEW transport, and a
+      # server that resumes it without the configured TLS is refused like a fresh session.
+      # Authentication is not re-checked: resumption skips SASL by design — the server authorizes
+      # resumption against its own stream state — so there is no per-stream authentication fact to
+      # verify (docs/10-XMPP-Roadmap.md, Phase 0).
+      if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
+        refuse_session_setup(XmppTlsError("server resumed the stream without transport TLS"))
+        return
       if supervisor_owned(client):
         self._supervisor.on_stream_reestablished(client, resumed=True)
 
@@ -616,7 +669,7 @@ def _require_verstring(verstring: str | None) -> None:
     raise XmppClientError("entity capabilities derivation produced no verification string")
 
 
-def _register_plugin(client: ClientXMPP, name: str, pconfig: dict[str, str | bool] | None = None) -> None:
+def _register_plugin(client: ClientXMPP, name: str, pconfig: dict[str, str | bool | int] | None = None) -> None:
   """Enable one slixmpp protocol plugin on the client (the wrapper's only plugin seam).
 
   slixmpp 1.18 declares ``register_plugin`` partially untyped, so the call is confined here like the

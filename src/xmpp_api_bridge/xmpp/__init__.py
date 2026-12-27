@@ -6,9 +6,10 @@ or slixmpp error types. This package owns the client factory, the bounded connec
 the transport-TLS enforcement, XEP-0199 ping requests, the keepalive probe loop with same-client recovery
 and the typed stream-transition reporting (issue #15, see ``ping.py`` for the request mapping), the
 secure inbound XML admission (issue #13, see the ``admission`` module for its contract and for why
-slixmpp's ``safer-xml-parsing`` extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities
-advertisement (issue #14); stanza projection, stream resumption, and RPC handling arrive with their own
-slices.
+slixmpp's ``safer-xml-parsing`` extra is not used), the XEP-0030/XEP-0115 discovery and capabilities
+advertisement (issue #14), and the XEP-0198 stream management with its publication-aware handled gate
+and stream-epoch allocation (issue #16, see the ``stream_management`` module); stanza projection and
+RPC handling arrive with their own slices.
 
 Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
 tests/unit/test_xmpp_disco.py, and tests/unit/test_xmpp_ping.py, except the address-selection bullet,
@@ -65,6 +66,15 @@ probed):
   cancelled mid-probe leaves slixmpp's deadline housekeeping to clean the registered handler up; the
   library's timeout callback guards already-done futures, so no late exception escapes a cancelled
   probe.
+- Stream management and resumption (issue #16): the library negotiates XEP-0198 on every stream with
+  resumption requested, and once enabled it keeps ``sm_id`` and the counters across a transport loss
+  (``end_session_on_disconnect`` is False, so ``session_end`` does not fire), which is what lets the
+  wrapper's same-client recovery resume instead of re-binding. The wrapper's plugin subclass
+  (``stream_management.py``) suppresses the library's immediate inbound ``handled`` advancement and
+  drives the counter through the publication-aware gate; a resumed stream re-establishes through
+  ``session_resumed`` (``session_start`` does not fire), the logical stream's epoch is allocated per
+  fresh establishment and retained across resumption, and a refused establishment discards the
+  resumption state so it cannot be re-resumed into the same refusal.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.
@@ -75,9 +85,9 @@ probed):
   disco#info query without caching or assignment, and a verification string that does not match the
   recomputed hash is rejected, so caps never fabricate support the bridge does not have.
 
-Package-public names: ``XmppClient``, ``SessionInfo``, ``StreamTransition``, ``XmppClientError``,
-``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``, and
-``XmppPingError``. The other modules are package-internal: cross-package callers import only from
+Package-public names: ``XmppClient``, ``SessionInfo``, ``StreamTransition``, ``InboundStanzaToken``,
+``XmppClientError``, ``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``,
+and ``XmppPingError``. The other modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """
@@ -91,12 +101,13 @@ from xmpp_api_bridge.xmpp.errors import (
   XmppTimeoutError,
   XmppTlsError,
 )
-from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
+from xmpp_api_bridge.xmpp.values import InboundStanzaToken, SessionInfo, StreamTransition
 
 __all__ = [
   "XmppClient",
   "SessionInfo",
   "StreamTransition",
+  "InboundStanzaToken",
   "XmppAuthenticationError",
   "XmppClientError",
   "XmppConnectionError",

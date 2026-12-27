@@ -177,6 +177,10 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # transition callback re-enables forwarding the moment the loss is reported — synchronously
     # before slixmpp's reconnect handler establishes the new session — so the recovered stream's
     # handshake flows normally and Prosody's answers arrive again.
+    # Unlike the abrupt-loss scenarios, this recovery ends RECONNECTED_FRESH, not RESUMED: the
+    # deadline miss ends the half-open stream with a graceful zero-wait close (keepalive.py), and
+    # a graceful close revokes the server's resumption token (mod_smacks pre-session-close), so
+    # the recovery's resume request finds nothing and a fresh stream is re-established.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -222,6 +226,8 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # An abrupt relay-side close with no stream footer is the connection-loss class; the recovery
     # must re-establish through the same relay (the listener never closes) and report both
     # transitions. The default keepalive cadence keeps probing and never fires during this test.
+    # Stream management (issue #16): the abrupt EOF hibernates the SM session server-side and the
+    # recovery resumes it, so the reported state is RESUMED, not a fresh re-establishment.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -236,22 +242,24 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random one.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
   async def test_relayed_transport_loss_recovers_with_keepalive_disabled(self) -> None:
     # docs/00-Intro.md: disabling keepalive leaves transport-loss recovery in place. The relay's
     # abrupt close is the connection-loss class; the disconnected handler re-establishes on the same
-    # client with no probe loop involved, and the recovered session answers pings again.
+    # client with no probe loop involved, and the recovered session answers pings again. With
+    # stream management (issue #16) the abrupt EOF hibernates the SM session server-side, so the
+    # recovery resumes it instead of re-establishing a fresh stream.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -272,15 +280,15 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random one.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
@@ -322,7 +330,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # attempt loop in its rescheduled backoff with no transport at all: the probe loop keeps its
     # cadence, every probe finds no stream, and no recovery request is stacked onto the one the
     # disconnected handler already started. Reopening the listener lets the pending backoff land
-    # the re-established session, which answers probes again.
+    # the resumed session, which answers probes again. The paused window stays well inside the
+    # stack's smacks_hibernation_time (tests/xmpp_server/prosody.cfg.lua), so the server-side SM
+    # session is still alive when the backoff lands and the resumption succeeds (issue #16).
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -354,13 +364,15 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
+    # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random one.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 

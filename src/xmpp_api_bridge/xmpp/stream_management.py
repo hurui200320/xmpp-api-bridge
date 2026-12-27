@@ -1,0 +1,328 @@
+"""Publication-aware XEP-0198 stream management for the wrapper (issue #16,
+docs/10-XMPP-Roadmap.md, Phase 0; docs/20-NATS-Producer.md, Unified Ingestion and Publication Order).
+
+slixmpp 1.18's stock inbound filter (``XEP_0198._handle_incoming``) increments the cumulative
+``handled`` counter the moment a stanza parses — before the admission verdicts settle, before any
+protocol answer, and long before an event built from the stanza could reach its JetStream ``PubAck``.
+That would let the XEP-0198 sequence claim a stanza the bridge cannot yet vouch for, so this module
+suppresses the stock advancement and owns the counter through a publication-aware gate: the bridge
+marks an inbound stanza handled only after its required outcome is durable (docs/20 step 5).
+
+Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
+
+- Every counted stanza enqueues one entry in arrival order. The counter only ever advances to the
+  longest completed prefix, so blocked work is never overtaken: an inbound ``<r/>`` is answered with
+  the current durable prefix (the stock ``send_ack`` reads the gate-advanced counter), and a
+  completion that unblocks the prefix later emits exactly one cumulative acknowledgement.
+- Completion is classified at enqueue time. Handling that completes inside the XMPP layer — protocol
+  IQ answers (30-NATS-RPC.md, IQ Handling: internal exchanges never produce NATS events) and rejected
+  stanzas (docs/20, Inbound XML Admission: counted as handled only after the rejection reply is
+  issued or dropped) — is completed by the drain seam of ``StreamManagementClientXMPP`` at the end of
+  the ``data_received`` drain that carried it. Message and presence stanzas are publication-backed:
+  only the future event-production path completes them, through ``XmppClient.mark_stanza_handled``
+  after the event's ``PubAck``. Until then they stay pending and unacknowledged, which is exactly
+  the durability posture of docs/20.
+- Inconsistent input closes instead of corrupting: a server acknowledgement claiming more outstanding
+  stanzas than the client has in flight (or moving the cumulative sequence backward, which the
+  modular arithmetic surfaces as the same impossibility) ends the stream with a ``policy-violation``
+  stream error. The library's stock implementation clamps and continues, which would silently
+  replace the bridge's bookkeeping with the peer's.
+- Stream transitions reset the gate with the library's own state changes: a fresh ``<enabled>``
+  starts both sides at zero and drops every entry of the dead stream; a successful ``<resumed>``
+  drops the pre-loss pending entries (the server redelivers everything after the ``h`` the client
+  reported in ``<resume>``, and the redelivered stanzas enqueue fresh entries) while the cumulative
+  counter continues; the ``session_end`` a failed resumption fires resets everything. Old pending
+  work is never migrated into a replacement stream, and a late ``commit`` for a dropped entry is a
+  typed ``False`` that never advances the replacement's counter.
+
+Resumption and the logical stream: the library keeps ``sm_id`` and the counters across a transport
+loss (``end_session_on_disconnect`` is False once SM is enabled, so ``session_end`` does not fire),
+which is what makes the wrapper's same-client recovery (keepalive.py) able to resume. Two wrapper
+decisions bound that state: an admission-owned or inconsistent-acknowledgement stream error discards
+the resumption state (docs/20, Inbound XML Admission: a condemned stream does not attempt
+resumption), and a refused re-establishment discards it as well so a rejected stream cannot be
+re-resumed into the same refusal in a loop. slixmpp's stock framing close has no wrapper seam and
+keeps the state; the server answers a stale ``<resume>`` with ``<failed>`` (docs/99-TODO.md).
+
+Verified slixmpp 1.18 behavior this module relies on (probed by tests/unit/test_xmpp_stream_management.py
+and the integration suite):
+
+- ``slixmpp.plugins.base.register_plugin`` is the library's documented registry seam: registering the
+  subclass under ``xep_0198`` at import time makes every later ``register_plugin("xep_0198")``
+  instantiate it. The mutation is process-global and runs once at import; this package is the only
+  slixmpp user in the process (AGENTS.md, "XMPP access through the wrapper").
+- The stock ``send_ack`` serializes ``<a/>`` cleanly: the serializer defect recorded in
+  docs/99-TODO.md doubles only stream-namespace prefixes (``namespace_map`` hits), and the SM
+  namespace is not mapped.
+- The SM feature is registered at two orders (resume 9000, before bind; enable 10100, after bind);
+  the handler branches on the negotiated state, so a fresh stream enables after binding and a stream
+  carrying an ``sm_id`` resumes before binding. ``session_start`` does not fire for a resumed
+  stream; ``session_resumed`` is the sole re-establishment signal, and slixmpp marks the resumed
+  stream's session started through the same housekeeping.
+- The resume wait has no timeout: a server that never answers ``<resume>`` wedges feature
+  negotiation until the connect window fails the attempt, and the wrapper's recovery machinery
+  re-requests it (keepalive.py). Recorded here as accepted library behavior.
+
+Package-internal module: other packages import the public names from ``xmpp_api_bridge.xmpp``.
+
+Package-internal API: ``PublicationAwareStreamManagement``, ``StreamManagementClientXMPP``,
+``stream_management_gate``.
+"""
+
+import logging
+from collections import deque
+from dataclasses import dataclass
+from typing import cast
+
+from slixmpp import ClientXMPP
+from slixmpp.plugins import base as plugin_base
+from slixmpp.plugins.xep_0198 import stanza as sm_stanza
+from slixmpp.plugins.xep_0198.stream_management import MAX_SEQ, XEP_0198
+from slixmpp.stanza import Iq, Message, Presence
+from slixmpp.xmlstream import StanzaBase
+
+from xmpp_api_bridge.xmpp.admission import (
+  REJECTED_ELEMENT_TAG,
+  AdmissionClientXMPP,
+)
+from xmpp_api_bridge.xmpp.values import InboundStanzaToken
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class _GateEntry:
+  """One counted inbound stanza in the gate's arrival order (module docstring)."""
+
+  sequence: int
+  # True exactly for stanzas whose completion belongs to the future event-production path (message
+  # and presence): they wait for ``commit`` and are never auto-completed. False entries complete
+  # with the drain that carried them (module docstring, completion classification).
+  publication_backed: bool
+  completed: bool = False
+
+
+class PublicationAwareStreamManagement(XEP_0198):
+  """The library's XEP-0198 plugin with the stock handled advancement replaced by the gate.
+
+  Registered under the stock name (module docstring), so the wrapper's clients instantiate this
+  class and every other behavior — the outbound unacknowledged queue, the window-based ``<r/>``
+  requests, the enable/resume negotiation — stays the library's. The gate drives the library's
+  ``handled`` counter, which keeps the stock ``<r/>`` answer path (``send_ack``) reporting exactly
+  the durable prefix without override.
+  """
+
+  name = "xep_0198"
+  description = "XEP-0198: Stream Management (wrapper-adapted: publication-aware handled gate)"
+
+  def plugin_init(self) -> None:
+    super().plugin_init()
+    # The ordered pending entries of the enabled inbound direction. ``handled`` itself stays the
+    # library's attribute: the gate advances it, the stock send_ack reads it, and the library's own
+    # resets (a fresh <enabled>, session_end) keep it in step with the server.
+    self._gate_queue: deque[_GateEntry] = deque()
+    self._gate_next_sequence = 0
+
+  def _handle_incoming(self, stanza: StanzaBase) -> StanzaBase:
+    """Replace the stock filter: no automatic advancement, only gate enqueue (module docstring).
+
+    The stock implementation increments ``handled`` here for every parsed stanza; this override
+    deliberately does not call it. Counted stanzas enqueue one entry each; the counter moves only
+    when a completed prefix unblocks (``_advance_prefix``).
+    """
+    if not self.enabled_in:
+      return stanza
+    if isinstance(stanza, (Message, Presence, Iq)):
+      # IQ handling completes inside the XMPP layer (module docstring), so only message and
+      # presence are publication-backed.
+      self._gate_enqueue(publication_backed=not isinstance(stanza, Iq))
+    elif stanza.xml.tag == REJECTED_ELEMENT_TAG:
+      # A condemned stanza the admission layer swapped out (admission.py): its rejection reply is
+      # issued or dropped before the drain ends, so the drain seam is its completion point
+      # (docs/20, Inbound XML Admission).
+      self._gate_enqueue(publication_backed=False)
+    return stanza
+
+  def _gate_enqueue(self, *, publication_backed: bool) -> None:
+    self._gate_queue.append(_GateEntry(sequence=self._gate_next_sequence, publication_backed=publication_backed))
+    self._gate_next_sequence += 1
+
+  def complete_internally_settled(self) -> None:
+    """Complete every non-publication-backed entry still pending (the drain seam; module docstring).
+
+    ``StreamManagementClientXMPP.data_received`` calls this at the end of each drain, after the
+    admission replies are issued and the drain's stanzas dispatched: protocol IQ handling is
+    complete inside the XMPP layer by then, and a rejected stanza's reply has been issued or
+    explicitly dropped. The prefix advance emits the cumulative acknowledgement when it moved.
+    """
+    for entry in self._gate_queue:
+      if not entry.publication_backed:
+        entry.completed = True
+    self._advance_prefix()
+
+  def commit(self, token: InboundStanzaToken) -> bool:
+    """Mark one entry completed through its token; the typed mark-handled operation (issue #16).
+
+    ``True`` when the token's entry is still in the queue (completed by this call or already marked
+    by an earlier one); ``False`` when the entry is gone — the prefix advance already claimed it, or
+    its stream ended and the establishment that followed dropped it. A ``False`` result never
+    touches the live counter, so a late completion callback cannot acknowledge into a replacement
+    stream (docs/10-XMPP-Roadmap.md, Phase 0).
+    """
+    for entry in self._gate_queue:
+      if entry.sequence == token.sequence:
+        already_completed = entry.completed
+        entry.completed = True
+        if not already_completed:
+          self._advance_prefix()
+        return True
+    return False
+
+  def pending_tokens(self) -> tuple[InboundStanzaToken, ...]:
+    """Tokens of every still-uncompleted publication-backed entry (the observation seam).
+
+    The Phase 1 event-production path will receive its tokens through its own delivery seam; this
+    inspection surface exists for the tests and diagnostics of the gate itself.
+    """
+    return tuple(
+      InboundStanzaToken(sequence=entry.sequence)
+      for entry in self._gate_queue
+      if entry.publication_backed and not entry.completed
+    )
+
+  def discard_resumption_state(self) -> None:
+    """Forget the SM session identity so no later connection attempts a resumption (module docstring).
+
+    The pending entries and the counters are left to the library's own transition handling: the
+    stream is being condemned, its ``disconnected`` event disables the counted directions, and the
+    establishment that follows resets whatever the dead stream left.
+    """
+    self.sm_id = None
+
+  def _advance_prefix(self) -> None:
+    """Advance the counter to the longest completed prefix and report the move (module docstring)."""
+    advanced = False
+    while self._gate_queue and self._gate_queue[0].completed:
+      self._gate_queue.popleft()
+      self.handled = (self.handled + 1) % MAX_SEQ
+      advanced = True
+    if advanced:
+      # The durable prefix moved: report it proactively so the server stops resending the covered
+      # stanzas (docs/10-XMPP-Roadmap.md, Phase 0). The stock send_ack reads the gate-advanced
+      # counter and skips itself when no transport is left; the next stream learns the value
+      # through the h of a <resume> or starts at zero with a fresh <enabled>.
+      self.send_ack()
+
+  def _handle_enabled(self, stanza: sm_stanza.Enabled) -> None:
+    # The gate resets before the library announces the transition, so every observer of
+    # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring).
+    self._gate_queue.clear()
+    super()._handle_enabled(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+  def _handle_resumed(self, stanza: sm_stanza.Resumed) -> None:
+    # Same rule as _handle_enabled (module docstring): the pre-loss pending entries belong to
+    # stanza objects the resumed transport no longer carries; the server redelivers everything
+    # after the h of the <resume> and the redelivered stanzas enqueue fresh entries. The counter
+    # continues — the library's _handle_resumed does not reset it.
+    self._gate_queue.clear()
+    super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+  def session_end(self, event: object) -> None:
+    # The library's plugin methods are untyped (slixmpp 1.18); targeted ignores at the seam.
+    super().session_end(event)  # pyright: ignore[reportUnknownMemberType]
+    # The library reset the counters (a failed resumption fires session_end itself); the queue
+    # follows. No reset-before-super rule here: no bridge observer hangs on this event
+    # (module docstring).
+    self._gate_queue.clear()
+
+  def _handle_ack(self, ack: sm_stanza.Ack) -> None:
+    """Validate the server's acknowledgement before the stock bookkeeping runs (module docstring).
+
+    ``h`` counts our outbound stanzas the server received. A value that would release more entries
+    than the client has outstanding — or, through the same modular arithmetic, one that moves
+    backward — means the peer's SM state and ours have diverged beyond repair, and the stream ends
+    instead of the stock clamp-and-continue (docs/10-XMPP-Roadmap.md, Phase 0).
+    """
+    # slixmpp's ElementBase interface access and the plugin's counter attributes are untyped
+    # (slixmpp 1.18); the values are pinned with int() and the queue with an explicit cast.
+    reported = ack["h"]  # pyright: ignore[reportUnknownVariableType]
+    unacked_queue = cast(
+      "deque[tuple[int, StanzaBase]]",
+      self.unacked_queue,  # pyright: ignore[reportUnknownMemberType]
+    )
+    last_ack = cast(
+      "int",
+      self.last_ack,  # pyright: ignore[reportUnknownMemberType]
+    )
+    num_acked = (int(reported or 0) - last_ack) % MAX_SEQ
+    if num_acked > len(unacked_queue):
+      # The plugin is registered only on the wrapper's client class (module docstring); the cast
+      # pins that contract the registry override already guarantees.
+      client = cast("StreamManagementClientXMPP", self.xmpp)
+      client.close_stream_on_inconsistent_ack(
+        f"the server acknowledged {num_acked} outstanding stanzas, {len(unacked_queue)} tracked"
+      )
+      return
+    super()._handle_ack(ack)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+
+class StreamManagementClientXMPP(AdmissionClientXMPP):
+  """The admission client extended with the gate's drain seam and the condemned-stream rule.
+
+  ``_build_client`` (client.py) always constructs this class: the gate is inert until the server
+  negotiates stream management, so the extension changes nothing for a server that never offers the
+  feature. The drain seam completes the internally settled entries of each ``data_received`` drain
+  (module docstring), and the stream-error close of a condemned stream discards the resumption
+  state (docs/20, Inbound XML Admission: a condemned stream does not attempt resumption).
+  """
+
+  def data_received(self, data: bytes | str) -> None:
+    super().data_received(data)
+    if not self.stream_close_latched:
+      # The drain's internally settled handling is complete: protocol replies are queued and the
+      # admission replies (if any) are issued or dropped. After a stream-error close nothing may
+      # follow it on the wire, so the drain's entries stay unresolved and the establishment that
+      # follows resets the gate (module docstring).
+      stream_management_gate(self).complete_internally_settled()
+
+  def close_stream_with_error(self, condition: str, detail: str) -> None:
+    # Discard before the close so the condemned stream's resumption identity is gone regardless of
+    # the close's own outcome (module docstring).
+    stream_management_gate(self).discard_resumption_state()
+    super().close_stream_with_error(condition, detail)
+
+  def close_stream_on_inconsistent_ack(self, detail: str) -> None:
+    """End the stream after an inconsistent server acknowledgement (module docstring).
+
+    The condition names a local-policy violation: the peer's acknowledgement bookkeeping contradicts
+    what this client actually has outstanding.
+    """
+    self.close_stream_with_error("policy-violation", detail)
+
+
+def stream_management_gate(client: ClientXMPP) -> PublicationAwareStreamManagement:
+  """Return the client's gate plugin (the wrapper's only plugin seam for xep_0198).
+
+  The registry override (module docstring) makes the plugin manager instantiate the wrapper's
+  subclass; slixmpp's plugin registry is a string-keyed mapping whose declared value type is the
+  stock plugin class (slixmpp 1.18), so the downcast is confined here like the other
+  library-boundary accessors of this package.
+  """
+  plugin = cast(
+    "PublicationAwareStreamManagement",
+    client.plugin["xep_0198"],  # pyright: ignore[reportUnknownArgumentType]
+  )
+  return plugin
+
+
+def _install_registry_override() -> None:
+  """Point slixmpp's plugin registry for ``xep_0198`` at the wrapper's subclass (module docstring).
+
+  Re-registration with the same class is an idempotent overwrite, so an earlier import (or a test
+  double-installation) cannot stack the override. slixmpp's ``register_plugin`` is partially untyped
+  (slixmpp 1.18); the call is confined here with the package's targeted-ignore convention.
+  """
+  plugin_base.register_plugin(PublicationAwareStreamManagement)  # pyright: ignore[reportUnknownMemberType]
+
+
+_install_registry_override()

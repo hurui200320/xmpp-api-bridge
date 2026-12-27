@@ -79,7 +79,22 @@ Establishes a resilient C2S connection before handling chat traffic.
   until the library's deadline housekeeping settles it). Liveness and readiness never change because of ordinary
   XMPP loss or recovery (40-Health-Probe.md).
 - **XEP-0198 (Stream Management)**: Tracks inbound/outbound stanza counts with ACKs and enables Stream Resumption to
-  prevent message loss across transient disconnects.
+  prevent message loss across transient disconnects. The wrapper registers the library's stream-management plugin with
+  resumption requested and adapts it inside the `xmpp/` package (issue #16): the library's stock inbound filter counts
+  every stanza as handled the moment it parses, which would claim a stanza before the publication contract of
+  20-NATS-Producer.md completes, so the wrapper suppresses that automatic advancement and owns the cumulative handled
+  counter through a publication-aware gate. The gate records every admitted stanza in arrival order and advances the
+  counter only to the longest completed prefix: a stanza-backed event is marked handled only after its JetStream
+  `PubAck`, while handling that completes inside the XMPP layer (protocol IQ answers, rejected stanzas once their
+  error reply has been issued or dropped) completes at its own point in the same order. An inbound `<r/>` is answered
+  with the current durable prefix — never past work still blocked on publication — and a completion that unblocks the
+  prefix later emits exactly one cumulative acknowledgement. A server acknowledgement inconsistent with the bridge's
+  outbound state closes the stream instead of clamping counters. Successful resumption retains the logical stream's
+  `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated
+  into its replacement — a late completion for dropped work is a typed no-op that never advances the replacement
+  stream's counter. A resumed stream must still satisfy the configured transport-TLS mode and is refused like any
+  other establishment otherwise; SASL is not re-run on resumption by design, because resumption restores the
+  authenticated session the server already holds.
 
 **Excluded**: RFC 7395 (XMPP over WebSocket) is out of scope because the bridge use TCP+TLS directly.
 

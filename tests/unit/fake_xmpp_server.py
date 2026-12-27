@@ -2,19 +2,22 @@
 
 Drives the real slixmpp client stack over real localhost sockets (no docker, no mocking): a scripted
 C2S session offering exactly what one scenario needs — Direct TLS, a STARTTLS upgrade, plaintext SASL
-PLAIN, resource binding, XEP-0199 ping answers, and optional scripted phases for the secure XML
-admission scenarios (a prolog DTD attack before the stream root with an optional post-prolog phase, a
-pre-bind phase between the first feature round and the SASL/bind round, and a post-bind payload script,
-each with raw read/write access to the peer). The certificates are self-signed, generated per
-server with cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server,
-while the system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind
-without any SASL round, so a session can complete without authentication — the scripted shape that
-exercises the wrapper's session guards (transport-TLS enforcement for the TLS modes, authentication
-enforcement in every mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own
-unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
+PLAIN, resource binding, XEP-0199 ping answers, XEP-0198 stream management (issue #16: the ``sm``
+feature advertisement with the enable/resume round and the acknowledgement element serving, recorded
+for the scenario's assertions), and optional scripted phases for the secure XML admission scenarios (a
+prolog DTD attack before the stream root with an optional post-prolog phase, a pre-bind phase between
+the first feature round and the SASL/bind round, and a post-bind payload script, each with raw
+read/write access to the peer). The certificates are self-signed, generated per server with
+cryptography; a client configured with ``cert_path`` as its CA bundle verifies the server, while the
+system trust store rejects it. A server with ``advertise_mechanisms=False`` offers bind without any
+SASL round, so a session can complete without authentication — the scripted shape that exercises the
+wrapper's session guards (transport-TLS enforcement for the TLS modes, authentication enforcement in
+every mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own unless the wrapper
+relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
 
 Public API: ``FakeXmppServer`` (``start``, ``close``, ``wait_for_connections``, ``host``, ``port``,
-``domain``, ``cert_path``, and the ``connections``/``ping_count`` observation counters).
+``domain``, ``cert_path``, and the ``connections``/``ping_count`` observation counters plus the
+stream-management records).
 """
 
 import asyncio
@@ -51,6 +54,12 @@ _MECHANISMS_FEATURE = (
 )
 _PLAIN_MECHANISM = "<mechanism>PLAIN</mechanism>"
 _BIND_FEATURE = "<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+_SM_NAMESPACE = "urn:xmpp:sm:3"
+_BIND_SM_FEATURE = (
+  f"<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/><sm xmlns='{_SM_NAMESPACE}'/></stream:features>"
+)
+_SM_ENABLE = f"<enable xmlns='{_SM_NAMESPACE}' resume='true' />"
+_SM_REQUEST = f"<r xmlns='{_SM_NAMESPACE}' />"
 _PROCEED = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 _SASL_SUCCESS = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
 _SASL_FAILURE = "<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><not-authorized/></failure>"
@@ -88,6 +97,9 @@ class _ScriptedPeer:
     self.reader = reader
     self.writer = writer
     self._buffer = b""
+    # Every raw chunk read from the client, kept for wire-level assertions (the element readers
+    # consume structured blocks; the raw log answers "what bytes did the client send at all").
+    self.raw_received = bytearray()
 
   async def take_until(self, pattern: bytes) -> bytes:
     """Consume and return everything up to (not including) the first occurrence of the pattern."""
@@ -126,6 +138,32 @@ class _ScriptedPeer:
       chunk = await asyncio.wait_for(self.reader.read(4096), timeout=_READ_TIMEOUT_SECONDS)
       if not chunk:
         raise ConnectionError("fake XMPP client closed while waiting for an IQ")
+      self.raw_received += chunk
+      self._buffer += chunk
+
+  async def take_element(self, names: tuple[bytes, ...]) -> tuple[bytes, bytes]:
+    """Wait for the next complete top-level element whose name is in ``names``; return name and block.
+
+    The stream-management serving loop reads the client's interleaved IQ and SM elements with this
+    reader; the boundary rules are the iq reader's (``_element_block_end``), generalized to the
+    requested names. A stream footer or a closed transport raises ConnectionError like ``take_iq``.
+    """
+    pattern = re.compile(rb"<(" + b"|".join(re.escape(name) for name in names) + rb")(?=[\s/>])")
+    while True:
+      matches = list(pattern.finditer(self._buffer))
+      for match in matches:
+        name = match.group(1)
+        block_end = _element_block_end(self._buffer, match.start(), name)
+        if block_end is not None:
+          block = self._buffer[match.start() : block_end]
+          self._buffer = self._buffer[: match.start()] + self._buffer[block_end:]
+          return name, block
+      if b"</stream:stream>" in self._buffer:
+        raise ConnectionError("fake XMPP client closed the stream with a footer")
+      chunk = await asyncio.wait_for(self.reader.read(4096), timeout=_READ_TIMEOUT_SECONDS)
+      if not chunk:
+        raise ConnectionError("fake XMPP client closed while waiting for a stream element")
+      self.raw_received += chunk
       self._buffer += chunk
 
   async def read_until_close(self, wait_seconds: float = _READ_TIMEOUT_SECONDS) -> bytes:
@@ -174,12 +212,17 @@ def _iq_block_end(buffer: bytes, start: int) -> int | None:
   values, so a nested element is always visible there); attribute values themselves are produced by
   slixmpp or scripted under this repository's control and never contain ``>``.
   """
-  end = buffer.find(b"</iq>", start)
+  return _element_block_end(buffer, start, b"iq")
+
+
+def _element_block_end(buffer: bytes, start: int, name: bytes) -> int | None:
+  """``_iq_block_end`` generalized to any element name (that reader documents the boundary rules)."""
+  end = buffer.find(b"</" + name + b">", start)
   close = buffer.find(b"/>", start)
-  if close != -1 and b"<" not in buffer[start + 4 : close] and (end == -1 or close < end):
+  if close != -1 and b"<" not in buffer[start + 1 + len(name) : close] and (end == -1 or close < end):
     return close + 2
   if end != -1:
-    return end + 5
+    return end + len(name) + 3
   return None
 
 
@@ -207,6 +250,10 @@ class FakeXmppServer:
     drop_transport_on_first_iq: int = 0,
     unauthenticated_after_first: bool = False,
     prolog_dtd: str | None = None,
+    downgrade_second_session: bool = False,
+    stream_management: bool = False,
+    stream_management_resume: bool = True,
+    resume_failed_after_first: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
@@ -247,6 +294,35 @@ class FakeXmppServer:
     self.connections = 0
     self.ping_count = 0
     self._dropped_pings = 0
+    # Stream-management scenario state (constructor docstring): whether the sm feature is advertised
+    # and served, whether <enabled> grants resumption, and whether a <resume> of a later session is
+    # answered with <failed/> instead of <resumed/>. The records are the scenario's assertions: the
+    # h values the client reported in <a/>, the client's own <r/> requests, the raw <resume>
+    # elements, and how many <enable> rounds ran.
+    # The downgrade-recovery scenarios' TLS face: the second session offers its features in
+    # plaintext without any SASL round, so a re-established stream that the wrapper requires to be
+    # encrypted hits the resumed-stream TLS guard; every other session runs the configured TLS and
+    # SASL normally, so the recovery converges on a valid stream after the refusal.
+    self.downgrade_second_session = downgrade_second_session
+    self.stream_management = stream_management
+    self.stream_management_resume = stream_management_resume
+    self.resume_failed_after_first = resume_failed_after_first
+    self.sm_client_acks: list[int] = []
+    self.sm_client_requests = 0
+    self.sm_resume_requests: list[str] = []
+    self.sm_enable_count = 0
+    # The server's inbound stanza count for the served SM session: it answers the client's <r/>
+    # requests and the <resumed/> handshake with this h. A fresh <enabled> resets it (both sides
+    # start at zero on a new stream), a <resumed/> keeps it (the logical stream continues), and a
+    # <failed/> resets it (the failure ends the old SM session before the fresh enable).
+    self.sm_server_inbound = 0
+    self._sm_session_id = 0
+    # Set after each <enabled/> wire answer: the scripted phases wait on this event instead of
+    # polling the counters, because a phase runs inside the serving loop and the loop can only
+    # produce those counters while the phase is not blocking it.
+    self.sm_enabled: asyncio.Event = asyncio.Event()
+    # Diagnostic counter for the enable elements the serving loop read (debug sessions only).
+    self.enable_elements_seen = 0
     # A DTD injected into the server prolog (valid XML position, before the stream root); the
     # admission scenarios use it to attack the client's parser during the connect phase. The client's
     # reaction (stream error bytes before the close) is recorded in ``prolog_response``.
@@ -351,7 +427,8 @@ class FakeXmppServer:
         except TimeoutError:
           self.prolog_response = b"<stream stayed open>"
         raise ConnectionError("the prolog attack ends the scripted session")
-      if self.tls == "starttls":
+      downgraded = self.downgrade_second_session and self.connections == 2
+      if self.tls == "starttls" and not downgraded:
         await self._send_prolog(peer, header, _STARTTLS_FEATURE)
         await peer.take_until(b"<starttls")
         await peer.take_until(b">")
@@ -361,8 +438,13 @@ class FakeXmppServer:
         await peer.writer.start_tls(self._server_ssl_context())
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
-      features = _BIND_FEATURE
-      advertise = self.advertise_mechanisms and not (self.unauthenticated_after_first and self.connections > 1)
+      # The stream-management scenarios advertise <sm/> in every feature round that offers bind,
+      # including the unauthenticated downgrade sessions (the resume attempt runs in that round,
+      # before bind; slixmpp's resume branch requires 'bind' not in the negotiated features).
+      features = _BIND_SM_FEATURE if self.stream_management else _BIND_FEATURE
+      advertise = self.advertise_mechanisms and not (
+        downgraded or (self.unauthenticated_after_first and self.connections > 1)
+      )
       if advertise:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
       await self._send_prolog(peer, header, features)
@@ -372,8 +454,14 @@ class FakeXmppServer:
         await self._run_sasl(peer)
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
-        await peer.send(header + _BIND_FEATURE)
-      await self._serve_iqs(peer)
+        # The stream-management scenarios advertise <sm/> next to bind: slixmpp enables after
+        # binding (or resumes before it on a later session) inside this same feature round.
+        features = _BIND_SM_FEATURE if self.stream_management else _BIND_FEATURE
+        await peer.send(header + features)
+      if self.stream_management:
+        await self._serve_managed_session(peer)
+      else:
+        await self._serve_iqs(peer)
     except ConnectionError, TimeoutError, asyncio.IncompleteReadError, OSError:
       # The wrapper's guard or a test timeout closed the socket mid-script; expected in several scenarios.
       pass
@@ -437,42 +525,114 @@ class FakeXmppServer:
     """
     while True:
       block = await peer.take_iq()
-      iq_id = _extract_attribute(block, b"id")
-      if b"<bind" in block:
-        match = re.search(rb"<resource>(.*?)</resource>", block)
-        resource = match.group(1).decode() if match else self._session_resource()
-        bound_jid = escape(f"{self._bound_localpart}@{self.domain}/{resource}")
-        await peer.send(
-          f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
-          f"<jid>{bound_jid}</jid></bind></iq>"
-        )
-        if self.post_bind is not None:
-          # The scripted phase owns the peer until it returns (the admission scenarios synchronize
-          # with the test through their own events), then the serving loop resumes.
-          await self.post_bind(peer)
-      elif self.drop_transport_on_first_iq and self.connections <= self.drop_transport_on_first_iq:
-        # EOF without a footer on the first post-bind IQ (constructor docstring): the serving loop
-        # never resumes, and the client observes the transport-loss class of stream end.
-        peer.writer.close()
-        raise ConnectionError("fake server dropped the transport on the first post-bind IQ as scripted")
-      elif self.drop_pings:
-        pass
-      elif b"<ping" in block and self._dropped_pings < self.drop_first_pings:
-        # An exact-count drop (constructor docstring): consumed silently like drop_pings, but only
-        # for the first N ping gets across all connections.
-        self._dropped_pings += 1
-      elif self.ping_error:
-        if b"<ping" in block:
-          self.ping_count += 1
-        await peer.send(
-          f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
-          f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
-        )
-      elif not self.blanket_iq_results:
-        # The scripted scenarios answer their own IQ exchanges; late bridge-initiated IQs are
-        # consumed silently instead of receiving a bogus empty result (constructor docstring).
-        pass
+      await self._answer_iq(peer, block)
+
+  async def _answer_iq(self, peer: _ScriptedPeer, block: bytes, *, run_post_bind: bool = True) -> None:
+    """Answer one received IQ with the scenario's scripted behavior (the serving loops' shared body).
+
+    ``run_post_bind=False`` hands the phase decision to the caller: the managed loop spawns the
+    phase as its own task (its docstring), the plain iq loop keeps the inline semantics.
+    """
+    iq_id = _extract_attribute(block, b"id")
+    iq_type = _extract_attribute(block, b"type")
+    if b"<bind" in block:
+      match = re.search(rb"<resource>(.*?)</resource>", block)
+      resource = match.group(1).decode() if match else self._session_resource()
+      bound_jid = escape(f"{self._bound_localpart}@{self.domain}/{resource}")
+      await peer.send(
+        f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
+        f"<jid>{bound_jid}</jid></bind></iq>"
+      )
+      if self.post_bind is not None and run_post_bind:
+        # The scripted phase owns the peer until it returns (the admission scenarios synchronize
+        # with the test through their own events), then the serving loop resumes.
+        await self.post_bind(peer)
+    elif self.drop_transport_on_first_iq and self.connections <= self.drop_transport_on_first_iq:
+      # EOF without a footer on the first post-bind IQ (constructor docstring): the serving loop
+      # never resumes, and the client observes the transport-loss class of stream end.
+      peer.writer.close()
+      raise ConnectionError("fake server dropped the transport on the first post-bind IQ as scripted")
+    elif self.drop_pings:
+      pass
+    elif b"<ping" in block and self._dropped_pings < self.drop_first_pings:
+      # An exact-count drop (constructor docstring): consumed silently like drop_pings, but only
+      # for the first N ping gets across all connections.
+      self._dropped_pings += 1
+    elif self.ping_error:
+      if b"<ping" in block:
+        self.ping_count += 1
+      await peer.send(
+        f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
+        f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
+      )
+    elif not self.blanket_iq_results:
+      # The scripted scenarios answer their own IQ exchanges; late bridge-initiated IQs are
+      # consumed silently instead of receiving a bogus empty result (constructor docstring).
+      pass
+    elif iq_type not in ("get", "set"):
+      # RFC 6120 section 8.2.3: only a get or set may be answered. A result or error completes its
+      # exchange; echoing it back would inject a phantom inbound stanza (which the stream-management
+      # scenarios would count).
+      pass
+    else:
+      if b"<ping" in block:
+        self.ping_count += 1
+      await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')
+
+  async def _serve_managed_session(self, peer: _ScriptedPeer) -> None:
+    """Serve a stream-management scenario: the IQ traffic plus the SM element round (issue #16).
+
+    The client interleaves bind/ping IQs with ``<enable>``, ``<a/>``, ``<r/>``, and (on a later
+    session) ``<resume>`` elements; this loop answers each per the scenario flags and records the
+    client's acknowledgement traffic for the test's assertions (constructor docstring). The server's
+    own inbound count answers ``<r/>`` and ``<resumed/>``: every received IQ is one handled stanza,
+    and the SM protocol elements are not stanzas (XEP-0198). The scripted phase runs as its own task
+    (unlike the inline admission phases): it waits on the enable event this loop sets, and a phase
+    that blocked this loop could never let the loop produce the event it waits for.
+    """
+    names = (b"iq", b"enable", b"resume", b"a", b"r")
+    while True:
+      name, block = await peer.take_element(names)
+      if name == b"iq":
+        self.sm_server_inbound += 1
+        if self.post_bind is not None and b"<bind" in block:
+          await self._answer_iq(peer, block, run_post_bind=False)
+          # The declared phase type is an awaitable callable; the task keeps the test-server
+          # lifecycle's no-abandoned-task rule (close() cancels and joins it).
+          phase: asyncio.Task[None] = asyncio.create_task(self.post_bind(peer), name="fake-sm-post-bind")  # type: ignore[arg-type]
+          self._tasks.add(phase)
+          phase.add_done_callback(self._tasks.discard)
+        else:
+          await self._answer_iq(peer, block)
+      elif name == b"enable":
+        self.enable_elements_seen += 1
+        # A fresh <enabled> starts both sides at zero (the counters of a new SM session). The wire
+        # answer goes out and the phase event is set before the counters flip, so a scripted phase
+        # waiting on the event cannot overtake the <enabled> on the wire with traffic the client
+        # must count post-enable.
+        self.sm_server_inbound = 0
+        if self.stream_management_resume:
+          self._sm_session_id += 1
+          await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}' id='fake-sm-{self._sm_session_id}' resume='true'/>")
+        else:
+          await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}'/>")
+        self.sm_enabled.set()
+        self.sm_enable_count += 1
+      elif name == b"a":
+        h_value = _extract_attribute(block, b"h")
+        self.sm_client_acks.append(int(h_value) if h_value else 0)
+      elif name == b"r":
+        self.sm_client_requests += 1
+        await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
+      elif name == b"resume":
+        self.sm_resume_requests.append(block.decode())
+        if self.resume_failed_after_first:
+          # The scripted failure ends the old SM session; the fresh enable after the client's bind
+          # starts a new SM session with zeroed counters (the <enable> branch resets them).
+          await peer.send(f"<failed xmlns='{_SM_NAMESPACE}'/>")
+          self.sm_server_inbound = 0
+        else:
+          # Resumption continues the logical stream: the counters carry over (XEP-0198).
+          await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
       else:
-        if b"<ping" in block:
-          self.ping_count += 1
-        await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')
+        raise AssertionError(f"fake server read an unexpected element {name!r}")

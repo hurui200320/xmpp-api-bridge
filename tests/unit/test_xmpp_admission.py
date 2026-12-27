@@ -22,7 +22,7 @@ from xmpp_api_bridge.xmpp import XmppClient, XmppConnectionError
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
 from xmpp_api_bridge.xmpp.admission import (
-  _VETOED_TAG,  # pyright: ignore[reportPrivateUsage]
+  REJECTED_ELEMENT_TAG,
   StanzaViolationReason,
   _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
 )
@@ -121,7 +121,7 @@ class SecuredStreamParserTest(unittest.TestCase):
         ("start", "{jabber:client}message"),
         ("start", "{jabber:client}body"),
         ("end", "{jabber:client}body"),
-        ("end", _VETOED_TAG),
+        ("end", REJECTED_ELEMENT_TAG),
       ],
     )
     rejection = parser.take_rejection()
@@ -311,7 +311,7 @@ class SecuredStreamParserTest(unittest.TestCase):
     parser.feed(clean + big)  # one coalesced transport chunk
     events = _drain(parser)
     self.assertEqual(events[3], ("end", "{jabber:client}message"))
-    self.assertEqual(events[-1], ("end", _VETOED_TAG))
+    self.assertEqual(events[-1], ("end", REJECTED_ELEMENT_TAG))
     self.assertFalse(parser.take_stream_fatal())
     rejection = parser.take_rejection()
     assert rejection is not None
@@ -331,7 +331,7 @@ class SecuredStreamParserTest(unittest.TestCase):
     )
     parser.feed(payload)
     events = _drain(parser)
-    self.assertEqual(events.count(("end", _VETOED_TAG)), 2)
+    self.assertEqual(events.count(("end", REJECTED_ELEMENT_TAG)), 2)
     self.assertFalse(parser.take_stream_fatal())
     first, second = parser.take_rejection(), parser.take_rejection()
     assert first is not None and second is not None

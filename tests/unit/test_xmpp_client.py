@@ -259,7 +259,12 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
   under the async runner without touching the network.
   """
 
-  _session = SessionInfo(bound_jid="probe@srv.unit.test/r", resource="r", tls_version=None)
+  _session = SessionInfo(
+    bound_jid="probe@srv.unit.test/r",
+    resource="r",
+    tls_version=None,
+    stream_epoch="00000000-0000-0000-0000-000000000001",
+  )
 
   async def test_stream_ended_refuses_the_settled_session(self) -> None:
     # The ownership guard turns a stream that died between session_start and connect() resuming into
@@ -655,7 +660,14 @@ class ConnectFailureTest(XmppClientTestCase):
       self.fail("connect never reached the settlement wait")
     self.assertFalse(outcome.future.done())
     real_client = client._client  # pyright: ignore[reportPrivateUsage]
-    outcome.succeed(SessionInfo(bound_jid=f"probe@{server.domain}/assigned", resource="assigned", tls_version=None))
+    outcome.succeed(
+      SessionInfo(
+        bound_jid=f"probe@{server.domain}/assigned",
+        resource="assigned",
+        tls_version=None,
+        stream_epoch="00000000-0000-0000-0000-000000000002",
+      )
+    )
     # The concurrent disconnect completes: lifecycle state, client, and outcome are all reset.
     client._state = _ClientState.DISCONNECTED  # pyright: ignore[reportPrivateUsage]
     client._client = None  # pyright: ignore[reportPrivateUsage]

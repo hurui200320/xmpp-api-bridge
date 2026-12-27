@@ -1,0 +1,449 @@
+"""Unit tests for the publication-aware XEP-0198 handled gate and stream resumption (issue #16).
+
+The gate semantics (docs/10-XMPP-Roadmap.md, Phase 0; docs/20-NATS-Producer.md, Unified Ingestion and
+Publication Order) are exercised against the real slixmpp stack with the scripted fake server: the
+enable round, the ``<r/>``/``<a/>`` exchange, the durable-prefix rule for publication-backed stanzas,
+the internal-completion ordering, the inconsistent-acknowledgement close, rejection counting, and the
+resumption flows with the stream-epoch mapping. The fake server records the client's acknowledgement
+traffic, so the assertions see the exact cumulative acknowledgements the gate emitted.
+
+The white-box seam reaches the wrapper's private slixmpp client for the gate plugin (AGENTS.md,
+"Underscore means internal"); every counter assertion otherwise reads the wrapper's typed surface.
+"""
+
+import asyncio
+import unittest
+from collections import deque
+from collections.abc import Awaitable, Callable
+from typing import cast
+
+from pydantic import SecretStr
+from slixmpp.xmlstream import StanzaBase
+
+from support.quiescence import assert_quiescent
+from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
+from xmpp_api_bridge.events import ConnectionState
+from xmpp_api_bridge.xmpp import InboundStanzaToken, XmppClient
+from xmpp_api_bridge.xmpp.stream_management import (
+  PublicationAwareStreamManagement,
+  stream_management_gate,
+)
+from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
+
+from .fake_xmpp_server import _SM_NAMESPACE, FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
+
+# The gate's counter ceiling (XEP-0198 sequences are mod 2^32); mirrored here for the wraparound poke.
+_MAX_SEQ = 2**32
+
+
+class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
+  """Shared fixture: one fake server and one wrapper per test, torn down before the quiescence check."""
+
+  async def asyncSetUp(self) -> None:
+    self._client: XmppClient | None = None
+    self._server: FakeXmppServer | None = None
+    self.transitions: list[StreamTransition] = []
+
+  async def asyncTearDown(self) -> None:
+    if self._client is not None:
+      await self._client.disconnect()
+    if self._server is not None:
+      await self._server.close()
+    await assert_quiescent(self)
+
+  async def start_server(
+    self,
+    *,
+    tls: str = "none",
+    stream_management_resume: bool = True,
+    resume_failed_after_first: bool = False,
+    downgrade_second_session: bool = False,
+    unauthenticated_after_first: bool = False,
+    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+  ) -> FakeXmppServer:
+    server = FakeXmppServer(
+      tls=tls,
+      downgrade_second_session=downgrade_second_session,
+      stream_management=True,
+      stream_management_resume=stream_management_resume,
+      resume_failed_after_first=resume_failed_after_first,
+      unauthenticated_after_first=unauthenticated_after_first,
+      post_bind=post_bind,
+    )
+    await server.start()
+    self._server = server
+    return server
+
+  def client(
+    self,
+    server: FakeXmppServer,
+    *,
+    budgets: InboundXmlBudgets | None = None,
+    tls_mode: TlsMode = TlsMode.DISABLED,
+  ) -> XmppClient:
+    self._client = XmppClient(
+      XmppConfig(
+        jid=f"probe@{server.domain}",
+        password=SecretStr("secret-pw"),
+        tls_mode=tls_mode,
+        tls_ca_file=str(server.cert_path) if tls_mode is not TlsMode.DISABLED else None,
+        host=server.host,
+        port=server.port,
+      ),
+      inbound_budgets=budgets if budgets is not None else InboundXmlBudgets(),
+      on_stream_transition=self.transitions.append,
+    )
+    return self._client
+
+  def gate(self) -> PublicationAwareStreamManagement:
+    """White-box access to the live gate plugin (AGENTS.md, "Underscore means internal")."""
+    wrapper = self._client
+    assert wrapper is not None
+    inner = wrapper._client  # pyright: ignore[reportPrivateUsage]
+    assert inner is not None
+    return stream_management_gate(inner)
+
+  def scripted_server(self) -> FakeXmppServer:
+    """The server a scripted phase runs against: the phase fires only after ``start_server`` set it."""
+    server = self._server
+    assert server is not None
+    return server
+
+  async def wait_until(
+    self, predicate: Callable[[], bool], timeout_seconds: float = 5.0, message: str = "condition never held"
+  ) -> None:
+    """Poll an observation until it holds; a deadline miss fails the test deterministically."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while not predicate():
+      if loop.time() >= deadline:
+        self.fail(f"{message} within {timeout_seconds:g}s")
+      await asyncio.sleep(0.005)
+
+  async def wait_enabled(self) -> None:
+    """Scripted-phase wait for the enable round: the phase runs inside the serving loop, so it waits
+    on the event the loop sets after the ``<enabled/>`` wire answer (a counter poll would deadlock —
+    the suspended loop is the counter's producer)."""
+    server = self.scripted_server()
+    await asyncio.wait_for(server.sm_enabled.wait(), 5.0)
+
+  async def wait_for_acks(self, expected: list[int]) -> None:
+    await self.wait_until(
+      lambda: self.scripted_server().sm_client_acks == expected, message=f"the client acks never reached {expected}"
+    )
+
+
+class EnableAndAckTest(StreamManagementTestCase):
+  """The enable round, both acknowledgement directions, and the drain's internal completion."""
+
+  async def test_enable_negotiates_and_internal_completions_advance_the_prefix(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The server requests an acknowledgement before anything counted has arrived: the durable
+      # prefix is zero and the answer must say so.
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+      # A server-sent ping get: the bridge's xep_0199 answers inside the stream, and the inbound IQ
+      # is internally completed at the drain's end (30-NATS-RPC.md, IQ Handling).
+      await peer.send("<iq id='srv-ping-1' type='get'><ping xmlns='urn:xmpp:ping'/></iq>")
+      # The client's answer is the first stanza the server counts post-enable (the bind arrived
+      # before the enable and a fresh stream starts both counters at zero); acknowledging it
+      # exercises the stock outbound bookkeeping (the unacknowledged queue).
+      server = self.scripted_server()
+      await self.wait_until(lambda: server.sm_server_inbound >= 1, message="the client never answered the server ping")
+      await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='1' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    session = await client.connect()
+    await self.wait_for_acks([0, 1])
+    # The client's ack of the server's ping answer drained the outbound queue; the library's queue
+    # attribute is untyped (slixmpp 1.18), so the emptiness check goes through a pinned cast.
+    gate = self.gate()
+    unacked_queue = cast(
+      "deque[tuple[int, StanzaBase]]",
+      gate.unacked_queue,  # pyright: ignore[reportUnknownMemberType]
+    )
+    await self.wait_until(lambda: not unacked_queue, message="the outbound queue never drained")
+    self.assertTrue(gate.enabled_in)
+    self.assertTrue(gate.enabled_out)
+    self.assertIsNotNone(gate.sm_id)
+    self.assertEqual(gate.handled, 1)
+    self.assertEqual(gate.pending_tokens(), ())
+    # The connect's returned session carries the attempt's logical-stream epoch (issue #16).
+    self.assertTrue(session.stream_epoch)
+
+
+class PublicationGateTest(StreamManagementTestCase):
+  """The durable-prefix rule for publication-backed stanzas (issue #16 acceptance criterion 2)."""
+
+  async def test_message_stays_unhandled_until_commit_then_emits_the_cumulative_ack(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+      # The server asks for an acknowledgement while the message is still unpublished: the answer
+      # must not claim it. The phase returns; the loop records the client's answer.
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_for_acks([0])
+    tokens = self.gate().pending_tokens()
+    self.assertEqual(len(tokens), 1)
+    # No source stanza is reported handled before completion: the counter never moved.
+    self.assertEqual(self.gate().handled, 0)
+    self.assertTrue(client.mark_stanza_handled(tokens[0]))
+    # Completion emits exactly the correct cumulative acknowledgement.
+    await self.wait_for_acks([0, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
+
+  async def test_out_of_order_completion_never_overtakes_the_blocked_prefix(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+      # An internally completed IQ behind the blocked message: it may complete, but the cumulative
+      # sequence cannot claim past the blocked head.
+      await peer.send("<iq id='srv-ping-2' type='get'><ping xmlns='urn:xmpp:ping'/></iq>")
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>two</body></message>")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_for_acks([0])
+    tokens = self.gate().pending_tokens()
+    self.assertEqual(len(tokens), 2)
+    # The later message's completion cannot advance the prefix past the blocked head.
+    self.assertTrue(client.mark_stanza_handled(tokens[1]))
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [0])
+    self.assertEqual(self.gate().handled, 0)
+    # Completing the blocked head releases the whole prefix in one cumulative acknowledgement.
+    self.assertTrue(client.mark_stanza_handled(tokens[0]))
+    await self.wait_for_acks([0, 3])
+    self.assertEqual(self.gate().handled, 3)
+    self.assertEqual(self.gate().pending_tokens(), ())
+
+  async def test_presence_stays_pending_and_a_consumed_token_replies_false(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<presence from='peer@srv.unit.test/x' to='probe@srv.unit.test'/>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the presence entry never enqueued")
+    token = self.gate().pending_tokens()[0]
+    self.assertTrue(client.mark_stanza_handled(token))
+    self.assertEqual(self.gate().handled, 1)
+    await self.wait_for_acks([1])
+    # The prefix advance claimed the entry: the consumed token replies False and emits nothing.
+    self.assertFalse(client.mark_stanza_handled(token))
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [1])
+
+  async def test_counter_wraps_mod_2_pow_32(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    gate = self.gate()
+    gate.handled = _MAX_SEQ - 1
+    token = gate.pending_tokens()[0]
+    self.assertTrue(client.mark_stanza_handled(token))
+    self.assertEqual(gate.handled, 0)
+    await self.wait_for_acks([0])
+
+
+class InconsistentAckTest(StreamManagementTestCase):
+  """Inconsistent server input closes the stream instead of corrupting the counters (issue #16)."""
+
+  async def test_server_ack_beyond_the_outbound_state_closes_with_policy_violation(self) -> None:
+    first_session_peer: list[_ScriptedPeer] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      first_session_peer.append(peer)
+      await self.wait_enabled()
+      # The server acknowledges seven stanzas the client never sent (nothing is tracked yet).
+      await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='7' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The condemned stream closed with the raw stream error, and the recovery re-established a
+    # fresh stream (the resumption state was discarded with the close).
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the inconsistent acknowledgement never produced the close-and-recover pair",
+    )
+    self.assertIn(b"<policy-violation", bytes(first_session_peer[0].raw_received))
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the fresh stream never re-enabled SM")
+    self.assertEqual(server.sm_enable_count, 2)
+    # The gate of the replacement stream is clean: no entry migrated, the counter restarted.
+    self.assertEqual(self.gate().handled, 0)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class RejectionCountingTest(StreamManagementTestCase):
+  """A rejected stanza counts as handled once its reply settled (docs/20, Inbound XML Admission)."""
+
+  async def test_rejected_message_counts_after_the_reply(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # Far beyond the test's 200-byte budget: the admission layer replies resource-constraint and
+      # the vetoed element must still count as handled at the drain's end. The poll keeps the
+      # acknowledgement request in its own drain, so the recorded acks are deterministic.
+      await peer.send(f"<message to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>")
+      await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_for_acks([1, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
+
+
+class ResumptionTest(StreamManagementTestCase):
+  """Resumption keeps the epoch and drops old pending work; a failed resume allocates a fresh one."""
+
+  async def _connect_and_lose_stream(
+    self, *, resume_failed_after_first: bool = False
+  ) -> tuple[FakeXmppServer, XmppClient, SessionInfo, InboundStanzaToken]:
+    """Connect, receive one blocked message, and lose the transport; return the scenario's facts.
+
+    The first establishment's facts come from ``connect``'s return value (the wrapper reports the
+    first establishment through the return, never through the transition callback); the blocked
+    message's token is the pending work the stream loses.
+    """
+    pending_token: list[InboundStanzaToken] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+      await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+      pending_token.append(self.gate().pending_tokens()[0])
+      # Abrupt transport loss with the message still unpublished (the blocked-work class).
+      peer.writer.close()
+
+    server = await self.start_server(resume_failed_after_first=resume_failed_after_first, post_bind=scripted)
+    client = self.client(server)
+    session = await client.connect()
+    await self.wait_until(lambda: len(pending_token) == 1, message="the scenario never captured the pending token")
+    return server, client, session, pending_token[0]
+
+  async def test_resume_retains_epoch_and_reports_the_true_durable_prefix(self) -> None:
+    server, client, session, token = await self._connect_and_lose_stream()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions] == [ConnectionState.DISCONNECTED, ConnectionState.RESUMED]
+      ),
+      message="the recovery never resumed the stream",
+    )
+    resumed = self.transitions[1]
+    assert resumed.session is not None
+    # Successful resumption retains the logical stream's epoch and its bound identity.
+    self.assertEqual(resumed.session.stream_epoch, session.stream_epoch)
+    self.assertEqual(resumed.session.bound_jid, session.bound_jid)
+    # The resume request reported the true durable prefix: the blocked message stays unacknowledged.
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertIn('h="0"', server.sm_resume_requests[0])
+    # The pre-loss pending work was not migrated into the resumed stream's queue.
+    self.assertEqual(self.gate().pending_tokens(), ())
+    self.assertEqual(self.gate().handled, 0)
+    # The same token no longer resolves: its stream ended at the transport loss.
+    self.assertFalse(client.mark_stanza_handled(token))
+    self.assertEqual(server.sm_client_acks, [])
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_failed_resume_allocates_a_fresh_epoch_with_clean_old_stream_state(self) -> None:
+    server, client, session, token = await self._connect_and_lose_stream(resume_failed_after_first=True)
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the failed resumption never re-established a fresh stream",
+    )
+    fresh = self.transitions[1]
+    assert fresh.session is not None
+    self.assertNotEqual(fresh.session.stream_epoch, session.stream_epoch)
+    # The failed resume consumed the old SM session: a new enable answered with a new identity.
+    # The transition can win the race against the server's counter (its increment follows the
+    # wire answer the client just processed), so the count is polled, not asserted.
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    self.assertNotIn(self.gate().sm_id, server.sm_resume_requests[0])
+    self.assertEqual(self.gate().handled, 0)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    # The old stream's token is a typed no-op that never advances the replacement.
+    self.assertFalse(client.mark_stanza_handled(token))
+    await asyncio.sleep(0.05)
+    self.assertEqual(server.sm_client_acks, [])
+    self.assertEqual(self.gate().handled, 0)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_resumed_stream_without_transport_tls_is_refused(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      await self.wait_enabled()
+      peer.writer.close()
+
+    server = await self.start_server(
+      tls="starttls",
+      downgrade_second_session=True,
+      post_bind=scripted,
+    )
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    await client.connect()
+    # The recovery lands on the plaintext, unauthenticated second session; slixmpp resumes it, and
+    # the wrapper's transport-TLS guard refuses the establishment: the refused stream is never
+    # reported as a session (no RESUMED transition), and the retry converges on the next, valid
+    # session, which re-enables stream management and is reported as a fresh stream.
+    await self.wait_until(lambda: len(server.sm_resume_requests) > 0, message="the recovery never attempted the resume")
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the refused resumption never converged on a fresh stream",
+    )
+    # The refused establishment was never reported as a session, and the converged stream re-enabled
+    # stream management with a fresh identity.
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the converged stream never re-enabled SM")
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class DisconnectedCommitTest(StreamManagementTestCase):
+  """A commit after the wrapper tore down resolves without a client (issue #16)."""
+
+  async def test_commit_after_disconnect_is_a_typed_no_op(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    token = self.gate().pending_tokens()[0]
+    await client.disconnect()
+    self.assertFalse(client.mark_stanza_handled(token))

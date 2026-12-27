@@ -201,7 +201,11 @@ white-box tests instead — so the measured total settled at 58.45% and the thre
 ratchet never moves down; `omemo_storage` and the
 `probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
 to register the slixmpp-omemo plugin, and the probe listener for its own suite). The same phase's review
-fixes for the stop() join and the refusal-abort guard measured 58.48%.
+fixes for the stop() join and the refusal-abort guard measured 58.48%. Phase 0.3.5 (issue #16) added the
+stream-management driver — negotiation with a resumption grant, both acknowledgement directions, the
+publication-aware handled gate, resumption after an abrupt transport loss with retained epoch and bound
+resource, and failed resumption after the server-side SM state expired — raising the measured total to
+60.82% (the new `xmpp/stream_management.py` module measures 91.60% on its own) and the threshold to 60.8%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
@@ -280,6 +284,19 @@ for an unmatched result), and the dead request itself was already settled by its
 re-verifying on the next slixmpp upgrade: if the library starts clearing the queue on stream teardown, the
 stale-flush window disappears and this record can be dropped.
 
+## Upstream slixmpp Stock Parse-Error Close Keeps Stream-Management Resumption State
+
+slixmpp 1.18's stock framing-violation close (`xmlstream.py` `data_received`, the ParseError branch) sends a
+`not-well-formed` stream error and disconnects without touching the xep_0198 plugin state, and the plugin keeps its
+resumption state across the loss because `end_session_on_disconnect` is False once stream management is enabled. The
+wrapper's own stream-error closes (admission closes and the inconsistent-acknowledgement close) deliberately discard
+the resumption state, because docs/20 requires that a condemned stream does not attempt resumption; the stock close
+has no wrapper seam, so after it the wrapper's recovery reconnect sends a `<resume>` for a session the server
+destroyed together with the stream error and receives `<failed>` before enabling a fresh stream. The cost is one
+bounded round trip through the documented failed-resumption flow, and the server refuses a resumption whose session
+no longer exists, so nothing is corrupted. Worth revisiting on the next slixmpp upgrade: if the library grows a
+post-close hook that wrappers can use, discard the state there as well and drop this record.
+
 ## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
 
 slixmpp 1.18's `IqError.__init__` (`slixmpp/exceptions.py`) forwards the reply's error condition into
@@ -333,8 +350,9 @@ The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a s
 wrapper-level `connect` discards the library's in-memory peer-caps cache (`MemoryCache`), so after such a reconnect
 each peer's next caps presence re-issues its verification-string query. Keepalive-driven recovery (Phase 0.3.4)
 re-establishes the stream on the same client object, so the cache survives those recoveries and only a fresh
-`connect` clears it; retention beyond the client lifetime remains a decision for the XEP-0198 slice, whose
-resumption keeps one client alive across further transitions.
+`connect` clears it. The XEP-0198 slice (issue #16) settled the retention question: resumption keeps the same
+client object and therefore the same cache, and a fresh `connect` still discards both, so the cache lifetime
+remains the client object's lifetime with no additional retention.
 
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
@@ -349,10 +367,12 @@ verification-string entry per attempt for the lifetime of the client object. Eac
 abnormal condition, so this is recorded rather than fixed: cleanup would mean purging store entries for JIDs other
 than the current bound JID, which is library-internal state the wrapper deliberately does not reach into.
 
-Worth revisiting in the XEP-0198 slice, which keeps one client alive across further transitions and must decide the
-store's retention story anyway: if slixmpp grows per-JID store eviction or the resumption design settles the store's
-lifetime, adopt that; otherwise measure whether the accumulation matters for a long-lived bridge before adding a
-wrapper-side purge.
+The XEP-0198 slice (issue #16) settled the store's retention story: resumption retains the bound JID and adds no
+entries, and only a fresh re-establishment inside one client's recovery loop adds one small disco node and one
+verification-string entry — an abnormal retry condition bounded by the client object's lifetime, since every
+wrapper-level `connect` discards the client together with its stores. The wrapper keeps the library's stores
+untouched; no purge was added, and a future revisit only makes sense if slixmpp grows per-JID store eviction or
+long-run measurement shows the accumulation matters.
 
 ## Rejection Reply and Log Volume Under Violation Floods
 

@@ -33,7 +33,7 @@ tests/unit/test_xmpp_admission.py):
 - slixmpp 1.18's serializer doubles the stream-namespace prefix on top-level stream elements (a duplicated
   prefix-mapping block in ``xmlstream/tostring.py``), so even its own stock stream errors reach the wire as
   a malformed ``<stream:stream:error>``. The admission close therefore writes the RFC 6120 element directly
-  instead of going through the stanza serializer (``_close_stream_with_error``).
+  instead of going through the stanza serializer (``close_stream_with_error``).
 
 Why slixmpp's ``safer-xml-parsing`` extra is not used, recorded for future maintainers: the extra only
 declares a defusedxml dependency; the actual switch is the environment variable
@@ -92,14 +92,15 @@ Enforcement shape (decisions recorded here once):
   wire. The reply and log volume this produces under a flood of violating stanzas is recorded in
   docs/99-TODO.md ("Rejection Reply and Log Volume Under Violation Floods").
 
-Stream-management seam for later slices: every admission verdict is settled synchronously inside
-``data_received`` — an admitted stanza dispatches, a rejected stanza's reply (if any) is issued or
-explicitly dropped before ``data_received`` returns, and a fatal framing violation closes the stream.
-The XEP-0198 acknowledgement
-slice must only ever mark stanzas handled after the publication contract of docs/20 completes and only for
-stanzas the admission layer did not reject; no rejected stanza can reach it earlier.
+Stream-management seam: every admission verdict is settled synchronously inside ``data_received`` — an
+admitted stanza dispatches, a rejected stanza's reply (if any) is issued or explicitly dropped before
+``data_received`` returns, and a fatal framing violation closes the stream. The XEP-0198 acknowledgement
+gate (``stream_management.py``) must only ever mark stanzas handled after the publication contract of
+docs/20 completes and only for stanzas the admission layer did not reject; no rejected stanza can reach it
+earlier.
 
-Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``.
+Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
+``REJECTED_ELEMENT_TAG``, ``close_stream_with_error``, and ``AdmissionClientXMPP.stream_close_latched``.
 """
 
 import logging
@@ -127,8 +128,10 @@ _LOGGER = logging.getLogger(__name__)
 _PARSE_ALLOWANCE = 2
 
 # The inert dispatch substitute for condemned stanzas (module docstring): a tag in a namespace slixmpp has
-# no stanza for, so the generic StanzaBase it produces matches no handler and dispatches to nothing.
-_VETOED_TAG = "{urn:xmpp-api-bridge:internal:admission}vetoed"
+# no stanza for, so the generic StanzaBase it produces matches no handler and dispatches to nothing. The
+# stream-management gate (stream_management.py) reads this tag from the dispatched element to count a
+# rejected stanza as handled after its rejection reply settled (docs/20, Inbound XML Admission).
+REJECTED_ELEMENT_TAG = "{urn:xmpp-api-bridge:internal:admission}vetoed"
 
 
 class StanzaViolationReason(StrEnum):
@@ -428,7 +431,7 @@ class _SecuredStreamParser:
         from_addr=self._addressing.from_addr,
       )
     )
-    return ET.Element(_VETOED_TAG)
+    return ET.Element(REJECTED_ELEMENT_TAG)
 
 
 class AdmissionClientXMPP(ClientXMPP):
@@ -463,6 +466,16 @@ class AdmissionClientXMPP(ClientXMPP):
     # data_received then drops everything (see init_parser for the per-stream reset).
     self._closing = False
 
+  @property
+  def stream_close_latched(self) -> bool:
+    """Whether a stream-error close already ran for the current stream (module docstring).
+
+    Package-internal read seam for the stream-management client subclass: after the latch, nothing
+    may follow the stream error on the wire, so the gate's drain completion (which can emit a
+    cumulative acknowledgement) must not run for that drain.
+    """
+    return self._closing
+
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream
     self._admission = _SecuredStreamParser(self._budgets)
@@ -487,7 +500,7 @@ class AdmissionClientXMPP(ClientXMPP):
       # slixmpp's stock ParseError branch never runs and the exception would escape into the asyncio
       # transport (module docstring). The bridge closes the stream itself with the condition the RFC
       # names for policy-forbidden XML.
-      self._close_stream_with_error("restricted-xml", f"inbound XML carries a forbidden declaration: {exc}")
+      self.close_stream_with_error("restricted-xml", f"inbound XML carries a forbidden declaration: {exc}")
       return
     if admission is None:  # pragma: no cover
       # Defensive parity with slixmpp's own parser-None branch in data_received: unreachable through
@@ -518,13 +531,16 @@ class AdmissionClientXMPP(ClientXMPP):
       # then the stream error ends the stream.
       for rejection in rejections:
         self._reply_rejection(rejection)
-      self._close_stream_with_error("resource-constraint", "an inbound stanza exceeded the parse allowance")
+      self.close_stream_with_error("resource-constraint", "an inbound stanza exceeded the parse allowance")
       return
     for rejection in rejections:
       self._reply_rejection(rejection)
 
-  def _close_stream_with_error(self, condition: str, detail: str) -> None:
+  def close_stream_with_error(self, condition: str, detail: str) -> None:
     """Close the stream with a stream error, without resumption (docs/20, Inbound XML Admission).
+
+    Package-internal public seam: the stream-management client subclass (``stream_management.py``)
+    overrides this to discard the resumption state of a condemned stream, per the module docstring.
 
     The element is written raw because slixmpp 1.18's serializer is broken for top-level stream
     elements: a duplicated prefix-mapping block in ``tostring`` (xmlstream/tostring.py) emits every
