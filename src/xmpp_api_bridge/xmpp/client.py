@@ -443,10 +443,14 @@ class XmppClient:
     outcome = _ConnectOutcome()
 
     def refuse_session_setup(error: XmppClientError) -> None:
-      # During the connect window the typed error settles the pending connect; after establishment the
-      # outcome is already settled and the same violation aborts the transport instead (fail loud: the
-      # re-established stream is refused, and the disconnected handler schedules recovery for it).
-      if not outcome.fail(error):
+      # During the connect window the typed error settles the pending connect; after establishment
+      # the outcome is already settled and the same violation aborts the transport instead (fail
+      # loud: the re-established stream is refused, and the disconnected handler schedules recovery
+      # for it). A teardown owns the client instead: a refusal landing inside one reaches neither
+      # the stopping supervisor nor a redundant abort (the ownership guard below).
+      if outcome.fail(error):
+        return
+      if supervisor_owned(client):
         self._supervisor.on_refused_stream(client, error)
 
     # The ownership guard shared by the session-lifetime forwardings below: only a session this

@@ -113,7 +113,10 @@ class StreamSupervisor:
     wrapper teardown returns without abandoned tasks. Idempotent. A cancellation of the caller
     itself (a cancelled ``disconnect``, client.py's teardown contract) propagates only after every
     task has completed: a cancellation landing inside a join interrupts that await, and the join is
-    retried, so the no-abandoned-tasks guarantee survives the propagation."""
+    retried, so the no-abandoned-tasks guarantee survives the propagation. The caller's own
+    cancellation is identified by growth of the current task's ``cancelling()`` count against the
+    baseline captured at entry (see the comment below), which neither misfires on a cancellation
+    the caller had already captured nor misses one that coincides with a child's own cancellation."""
     tasks = list(self._reprepare_tasks)
     if self._probe_task is not None:
       tasks.append(self._probe_task)
@@ -121,26 +124,31 @@ class StreamSupervisor:
     self._reprepare_tasks.clear()
     for task in tasks:
       task.cancel()
-    caller_cancelled = False
+    # The caller's own cancellation is detected by growth of this task's cancelling() count
+    # against the entry baseline, not by attributing a join's CancelledError: a caller
+    # cancellation delivered in the same iteration in which a joined child completes its own
+    # cancellation raises one CancelledError at the join whose source no exception attribute
+    # distinguishes (the child's cancelled() flag is already true in that race), while the count
+    # grows for every caller cancel() no matter which await it lands on. The baseline also keeps
+    # a cancellation the caller had already captured before calling stop() from raising one that
+    # never happened.
+    caller = asyncio.current_task()
+    caller_baseline = caller.cancelling() if caller is not None else 0
     for task in tasks:
       try:
         while not task.done():
           try:
             await asyncio.shield(task)
           except asyncio.CancelledError:
-            # The joined child's own cancellation completes with task.cancelled() == True; an
-            # exception that finds the child still running is the caller's own cancellation
-            # (the caller's cancelling() count is unusable here: it stays positive forever after
-            # a captured cancellation). Either way the join is retried, so every task completes
-            # before stop() returns or propagates the caller's cancellation.
-            if not task.cancelled():
-              caller_cancelled = True
+            # The joined child's own cancellation or the caller's own: the join is retried either
+            # way, so every task completes before stop() returns or propagates the caller's
+            # cancellation (identified against the entry baseline after the loop).
+            pass
         # Retrieve the completed task's outcome: a task that finished before its join started (a
         # cancelled probe dying instantly) would otherwise keep its exception unretrieved.
         task.result()
       except asyncio.CancelledError:
-        # The child's own cancellation (the loop above already identified the caller's own);
-        # the expected outcome of every task this call cancelled.
+        # The child's own cancellation; the expected outcome of every task this call cancelled.
         pass
       except Exception:
         # Both task bodies catch Exception by contract, so this is a bug escape, not an operational
@@ -148,7 +156,7 @@ class StreamSupervisor:
         # slixmpp-side close and wedge the wrapper on a live stream), so it is logged loudly and
         # the join continues.
         _LOGGER.exception("supervision task failed while stopping for %s", self._owner_jid)
-    if caller_cancelled:
+    if caller is not None and caller.cancelling() > caller_baseline:
       raise asyncio.CancelledError
 
   def on_stream_lost(self, client: ClientXMPP, reason: object) -> None:
@@ -240,8 +248,10 @@ class StreamSupervisor:
         # replacement (the stale-deadline rule, _watch_keepalive).
         _LOGGER.warning("discovery re-preparation failed for a replaced session of %s", self._owner_jid)
         return
-      # Recovery bookkeeping is already clear (on_stream_reestablished ran), so this requests a
-      # fresh recovery instead of wedging on a stream the wrapper cannot advertise for.
+      # The recovery bookkeeping is usually clear (on_stream_reestablished ran); if the stream
+      # ended again before this failure surfaced, the armed request below is an idempotent no-op
+      # and its own path delivers the next transition. Either way this requests a fresh recovery
+      # instead of wedging on a stream the wrapper cannot advertise for.
       _LOGGER.exception("discovery re-preparation failed for %s after recovery", self._owner_jid)
       self._request_recovery(client, "discovery re-preparation failed")
       return
@@ -261,7 +271,7 @@ class StreamSupervisor:
     lets a later deadline miss re-request the recovery even if the abort delivered no event.
     Without a fresh request the wrapper would wedge on a dead client, because the previous
     recovery's connect attempt is already consumed. A synchronous abort failure is guarded like
-    the other recovery-machinery machinery (the guard below), since the call runs inside
+    the other recovery machinery (the guard below), since the call runs inside
     slixmpp's event dispatch.
     """
     _LOGGER.error("refusing re-established XMPP session for %s: %s", self._owner_jid, error)

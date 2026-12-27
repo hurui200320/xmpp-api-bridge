@@ -496,6 +496,26 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     if resumed.session is not None:
       self.assertEqual(resumed.session.bound_jid, session.bound_jid)
 
+  async def test_refused_session_during_a_teardown_reaches_no_supervisor(self) -> None:
+    # The ownership guard on refuse_session_setup (client.py): a refused re-established stream
+    # whose session_start lands while the wrapper is being torn down is owned by the teardown —
+    # the refusal reaches neither the stopping supervisor nor a redundant abort of the stream the
+    # teardown is already closing. The recovery-armed flag is the white-box sentinel: the refusal
+    # path would clear it (and fire the loud refusal log) if the guard were missing.
+    server = await self.start_server()
+    client = self.client(self.config(server, keepalive=KeepaliveConfig(enabled=False)))
+    await client.connect()
+    supervisor = client._supervisor  # pyright: ignore[reportPrivateUsage]
+    supervisor._recovery_armed = True  # pyright: ignore[reportPrivateUsage]
+    client._disconnecting = True  # pyright: ignore[reportPrivateUsage]
+    inner = self.slixmpp_client()
+    inner.authenticated = False
+    inner.event("session_start", {})
+    self.assertTrue(supervisor._recovery_armed)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(self.transitions, [])
+    self.assertTrue(client.is_connected)
+    await client.disconnect()
+
   async def test_wrapper_disconnect_reports_no_transition(self) -> None:
     # The owner called disconnect() and knows: wrapper-initiated teardowns report nothing, and the
     # keepalive task is cancelled and joined before the stream teardown starts.
@@ -638,11 +658,40 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     # propagation, so nothing but the finished test task remains on the loop.
     self.assertFalse([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
 
+  async def test_stop_propagates_a_cancellation_landing_with_a_child_completion(self) -> None:
+    # The coincidence case of the entry-baseline rule: the caller's cancellation is delivered in
+    # the same iteration in which a joined child completes its own cancellation, so the join
+    # raises one CancelledError whose source no exception attribute distinguishes — a
+    # child-completion check would misattribute it (the child's cancelled() flag is already true)
+    # and swallow the caller's cancellation. The cancelling() count grew regardless, so the
+    # cancellation still propagates after every task completed (keepalive.py, stop). The scripted
+    # preparation below schedules the caller's cancel from inside its own cancellation, which
+    # deterministically orders the cancel delivery before the join's wake-up while the child is
+    # already finished.
+    scripted = _CancelHookReprepare()
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(enabled=False),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=self.connect_calls.append,
+      reprepare_discovery=scripted,
+    )
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    supervisor.on_stream_reestablished(client, resumed=False)  # the preparation task is pending
+    stopped = asyncio.create_task(supervisor.stop())
+    scripted.on_cancelled = stopped.cancel
+    with self.assertRaises(asyncio.CancelledError):
+      await stopped
+    # The join was completed despite the interruption: nothing but the finished test task remains
+    # on the loop.
+    self.assertFalse([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+
   async def test_stop_does_not_misread_a_captured_cancellation(self) -> None:
     # A captured cancellation leaves the caller's cancelling() count positive for the rest of the
-    # task, so that count cannot tell the caller's own cancellation from a joined child's: without
-    # the task.cancelled() check, stop() would raise a cancellation that never happened after
-    # every child had completed its own cancellation normally.
+    # task, so an absolute count check cannot tell the caller's own cancellation from one the
+    # caller had already handled: stop()'s growth check is therefore relative to the baseline
+    # captured at entry, and a count the caller already had raises no cancellation that never
+    # happened after every child completed its own cancellation normally.
     gate = _ReprepareGate()
     supervisor = self.supervisor([gate])
     client = ClientXMPP("probe@srv.unit.test", "pw")
@@ -856,6 +905,27 @@ class _SlowToCancelReprepare:
       await asyncio.Event().wait()
     except asyncio.CancelledError:
       await asyncio.sleep(0.2)
+      raise
+
+
+class _CancelHookReprepare:
+  """A scripted re-preparation whose cancellation schedules one loop callback before the child
+  completes as cancelled: wired to the stop task's own cancel by the test, the callback fires
+  after the child is already finished but before the joined join observes the completion, so the
+  caller's cancellation and the child's own cancellation are inseparable at the join — the
+  coincidence the entry-baseline rule exists for (the cancellation-coincidence test)."""
+
+  def __init__(self) -> None:
+    # Callable[[], object]: the wired callback (Task.cancel) returns bool, which is assignable to
+    # the object return type but not to None.
+    self.on_cancelled: Callable[[], object] | None = None
+
+  async def __call__(self, _client: ClientXMPP) -> None:
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      if self.on_cancelled is not None:
+        asyncio.get_running_loop().call_soon(self.on_cancelled)
       raise
 
 
