@@ -337,8 +337,8 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     )
 
   async def test_faulty_transition_receiver_does_not_break_recovery(self) -> None:
-    # A faulty receiver must not break slixmpp's event dispatch (client.py): the failure is logged
-    # loudly, and the recovery machinery still re-establishes the session.
+    # A faulty receiver must not break slixmpp's event dispatch (keepalive.py): the failure is
+    # logged loudly, and the recovery machinery still re-establishes the session.
     server = await self.start_server(drop_transport_on_first_iq=1)
 
     def broken_receiver(transition: StreamTransition) -> None:
@@ -346,7 +346,7 @@ class KeepaliveLoopTest(KeepaliveTestCase):
 
     client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE), on_transition=broken_receiver)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.client", level="ERROR") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
       await server.wait_for_connections(2)
     self.assertTrue(any("stream transition receiver failed" in line for line in logs.output))
     # The recovery machinery was unaffected by the broken receiver: the second session is up and the

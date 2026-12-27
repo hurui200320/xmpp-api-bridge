@@ -1,0 +1,244 @@
+"""Keepalive probing and same-client stream recovery for the wrapper (issue #15,
+docs/10-XMPP-Roadmap.md, Phase 0).
+
+``StreamSupervisor`` owns the wrapper's stream-liveness state machine: the periodic XEP-0199
+probe loop, the same-client recovery of a lost or half-open stream, and the typed
+``StreamTransition`` reports to the session owner. It is constructed and driven by
+``XmppClient`` (``client.py``), which supplies every collaborator at construction time and
+keeps ownership of the connect lifecycle itself; the supervisor never reaches into the
+client's state. The recovery re-establishes the stream on the same slixmpp client object so
+plugin state and — from issue #16 — XEP-0198 resumption state survive, and it deliberately
+avoids slixmpp's ``XMLStream.reconnect`` (its disposable event handler is neither owned nor
+cancellable, so a teardown racing the recovery could start an unowned attempt).
+
+Package-internal module: other packages import the public names from
+``xmpp_api_bridge.xmpp``.
+
+Package-internal API: ``StreamSupervisor``.
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable
+
+from slixmpp import ClientXMPP
+
+from xmpp_api_bridge.config import KeepaliveConfig
+from xmpp_api_bridge.events import ConnectionState
+from xmpp_api_bridge.xmpp.errors import XmppConnectionError, XmppPingError, XmppTimeoutError
+from xmpp_api_bridge.xmpp.ping import ping_once
+from xmpp_api_bridge.xmpp.stream_facts import reason_text, session_info
+from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class StreamSupervisor:
+  """Keeps one established XMPP session alive and reports its transitions.
+
+  The supervisor is created once per ``XmppClient`` and persists across the wrapper's
+  connect/disconnect cycles: ``start_session`` resets the per-session bookkeeping and arms
+  the probe loop, ``stop`` cancels the loop (and joins it, so the wrapper's teardown never
+  abandons tasks), and the event handlers of ``_register_handlers`` forward observed stream
+  events after their ownership guards pass. Recovery bookkeeping latches
+  (``_recovery_armed``, ``_stream_reported``) make the racing triggers — the keepalive
+  timeout, the half-open teardown it requests, and a transport loss — produce exactly one
+  recovery and one reported transition.
+
+  Reported states: ``DISCONNECTED`` (with ``recovery_scheduled=True``) when an established
+  stream ends outside a wrapper-initiated teardown, ``RECONNECTED_FRESH`` when the same
+  client re-establishes it, and ``RESUMED`` once XEP-0198 resumption (issue #16) is active.
+  The first establishment of a connect is reported by ``connect``'s return value, never by
+  the supervisor; wrapper-initiated teardowns report nothing.
+  """
+
+  def __init__(
+    self,
+    *,
+    keepalive: KeepaliveConfig,
+    owner_jid: str,
+    on_transition: Callable[[StreamTransition], None] | None,
+    start_connect: Callable[[ClientXMPP], None],
+  ) -> None:
+    self._keepalive = keepalive
+    # Log identity of the account; the supervisor logs in its own voice and never touches the
+    # owner's config beyond what construction passed in.
+    self._owner_jid = owner_jid
+    self._on_transition = on_transition
+    # The connect seam of the wrapper: the recovery starts the fresh connection through the
+    # same entry point the wrapper's own lifecycle uses, so every attempt stays registered in
+    # slixmpp's cancellable connection-attempt slot (``_request_recovery``).
+    self._start_connect = start_connect
+    # The keepalive probe task of the established session (None while disconnected, connecting,
+    # or when keepalive is disabled by configuration).
+    self._probe_task: asyncio.Task[None] | None = None
+    # Incremented on every same-client re-establishment: a probe records the epoch it was
+    # issued on so a deadline miss that outlives the stream it probed (the recovery already
+    # re-established the session before the stale deadline fired) is not mistaken for a dead
+    # current stream.
+    self._session_epoch = 0
+    # True from the moment a same-client re-establishment is requested until the session comes
+    # back; guards the recovery path against double requests (the keepalive timeout, the
+    # resulting stream end, and a transport loss can race, and the recovery's own stream end
+    # re-fires ``disconnected``).
+    self._recovery_armed = False
+    # True from the first post-establishment ``disconnected`` report until the session
+    # re-establishes; collapses the re-fired event of the recovery's own disconnect step into
+    # the one real transition.
+    self._stream_reported = False
+
+  def start_session(self, client: ClientXMPP) -> None:
+    """Begin supervising a newly established session: reset the bookkeeping and arm the probe
+    loop (the caller has just set its lifecycle state to connected)."""
+    self._stream_reported = False
+    self._recovery_armed = False
+    self._session_epoch = 0
+    if self._keepalive.enabled:
+      self._probe_task = asyncio.create_task(self._watch_keepalive(client), name=f"xmpp-keepalive-{self._owner_jid}")
+
+  async def stop(self) -> None:
+    """Cancel the probe loop (and any in-flight re-preparation task) and join it, so a
+    wrapper teardown returns without abandoned tasks. Idempotent."""
+    for task in (self._probe_task,):
+      if task is None:
+        continue
+      self._probe_task = None
+      task.cancel()
+      try:
+        await task
+      except asyncio.CancelledError:
+        pass
+
+  def on_stream_lost(self, client: ClientXMPP, reason: object) -> None:
+    """Post-establishment stream end: report one transition and start the same-client recovery.
+
+    Runs inside slixmpp's ``disconnected`` dispatch, after the caller's ownership guard.
+    Wrapper-initiated teardowns never reach this point (the owner called ``disconnect`` and
+    knows), and the recovery's own disconnect step re-fires this event synchronously when the
+    transport is already gone, which ``_stream_reported`` collapses into the one real report.
+    The fresh connection is started here, on the same client object, through the wrapper's
+    connect seam: every attempt stays registered in slixmpp's cancellable connection-attempt
+    slot (``_request_recovery``).
+    """
+    if self._stream_reported:
+      return
+    self._stream_reported = True
+    self._recovery_armed = True
+    reason_text_value = reason_text(reason)
+    self._report_transition(client, ConnectionState.DISCONNECTED, reason=reason_text_value)
+    self._start_connect(client)
+
+  def on_stream_reestablished(self, client: ClientXMPP, *, resumed: bool) -> None:
+    """Post-establishment re-establishment: refresh the session facts and report the transition.
+
+    Runs inside slixmpp's ``session_start`` (fresh stream after recovery) or
+    ``session_resumed`` (XEP-0198, issue #16) dispatch, after the caller's ownership guard.
+    The recovery bookkeeping clears before the report so a subsequent stream end reports
+    ``recovery_scheduled`` accurately.
+    """
+    self._stream_reported = False
+    self._recovery_armed = False
+    # The session the probes were issued on is gone: stale deadline misses from the previous
+    # stream must not trigger a recovery against this one (see _watch_keepalive).
+    self._session_epoch += 1
+    state = ConnectionState.RESUMED if resumed else ConnectionState.RECONNECTED_FRESH
+    self._report_transition(client, state, session=session_info(client))
+
+  def on_refused_stream(self, client: ClientXMPP, error: Exception) -> None:
+    """A re-established stream failed the TLS/authentication guard: abort it loudly.
+
+    The refusal is a fresh stream end of a re-established session: the latches clear so the
+    abort's ``disconnected`` reports its own transition and schedules a new recovery instead
+    of being collapsed into the previous stream's bookkeeping (which would wedge the wrapper
+    on a dead client, because the previous recovery's reconnect machinery is already
+    consumed).
+    """
+    _LOGGER.error("refusing re-established XMPP session for %s: %s", self._owner_jid, error)
+    self._stream_reported = False
+    self._recovery_armed = False
+    client.abort()
+
+  async def _watch_keepalive(self, client: ClientXMPP) -> None:
+    """Probe the server on the configured cadence until cancelled (docs/10-XMPP-Roadmap.md, Phase 0).
+
+    The loop survives recovery: while the stream is down the probes fail fast (``ping_once``
+    refuses a dead transport), and once the session re-establishes the next probe runs
+    against it. A deadline miss only counts against the session it was issued on
+    (``_session_epoch``): the recovery may already have replaced the stream before a stale
+    deadline fires, and killing that healthy session would be a self-inflicted reconnect
+    loop. An unexpected probe failure must never silently kill keepalive, so it is logged
+    loudly and requested as a recovery under the same epoch rule.
+    """
+    keepalive = self._keepalive
+    while True:
+      await asyncio.sleep(keepalive.interval_seconds)
+      epoch = self._session_epoch
+      try:
+        await ping_once(client, keepalive.timeout_seconds)
+      except XmppPingError as exc:
+        # A correlated error answer still demonstrates that the stream is responsive.
+        _LOGGER.debug("XMPP keepalive for %s was answered with %s", self._owner_jid, exc.condition)
+      except XmppTimeoutError as exc:
+        if self._session_epoch != epoch:
+          _LOGGER.debug("XMPP keepalive for %s missed a deadline on a replaced session: %s", self._owner_jid, exc)
+          continue
+        _LOGGER.warning("XMPP keepalive for %s expired: %s", self._owner_jid, exc)
+        self._request_recovery(client, str(exc))
+      except XmppConnectionError as exc:
+        # The stream is down: a recovery is in flight, or the disconnected handler owns the
+        # request.
+        _LOGGER.debug("XMPP keepalive for %s found no stream: %s", self._owner_jid, exc)
+      except Exception as exc:
+        if self._session_epoch != epoch:
+          _LOGGER.debug("XMPP keepalive for %s failed on a replaced session: %s", self._owner_jid, exc)
+          continue
+        _LOGGER.exception("XMPP keepalive probe for %s failed unexpectedly", self._owner_jid)
+        self._request_recovery(client, "keepalive probe failed unexpectedly")
+
+  def _request_recovery(self, client: ClientXMPP, reason: str) -> None:
+    """End a half-open stream so the ``disconnected`` handler starts the same-client
+    re-establishment.
+
+    Idempotent per stream end: ``_recovery_armed`` is set here and cleared when the session
+    comes back (``on_stream_reestablished``) or the wrapper disconnects, so the keepalive
+    timeout, the resulting stream end, and a racing transport loss produce exactly one
+    recovery. The zero close wait aborts a half-open stream immediately after attempting the
+    stream footer (docs/10-XMPP-Roadmap.md, Phase 0); with no transport left the library
+    fires ``disconnected`` directly and the handler takes over.
+    slixmpp's own ``XMLStream.reconnect`` is deliberately not used: it registers a disposable
+    event handler the wrapper neither owns nor can cancel, so a teardown racing the recovery
+    could let a fresh, unowned connection attempt start after ``disconnect()`` returned
+    (module docstring).
+    """
+    if self._recovery_armed:
+      return
+    self._recovery_armed = True
+    _LOGGER.warning("requesting XMPP reconnection for %s: %s", self._owner_jid, reason)
+    client.disconnect(0.0, reason)  # pyright: ignore[reportUnknownMemberType]
+
+  def _report_transition(
+    self,
+    client: ClientXMPP,
+    state: ConnectionState,
+    *,
+    reason: str | None = None,
+    session: SessionInfo | None = None,
+  ) -> None:
+    """Hand one ``StreamTransition`` to the owner's receiver; see ``StreamTransition`` (values.py)."""
+    if self._on_transition is None:
+      return
+    transition = StreamTransition(
+      state=state,
+      reason=reason,
+      session=session,
+      # Every reported stream end has recovery scheduled (wrapper-initiated teardowns report
+      # nothing); the explicit flag keeps that contract visible to receivers instead of
+      # implying it.
+      recovery_scheduled=state is ConnectionState.DISCONNECTED,
+    )
+    try:
+      self._on_transition(transition)
+    except Exception:
+      # A faulty receiver must not break slixmpp's event dispatch (its remaining handlers
+      # still run); the log keeps the failure loud for the operator.
+      _LOGGER.exception("stream transition receiver failed for %s", self._owner_jid)

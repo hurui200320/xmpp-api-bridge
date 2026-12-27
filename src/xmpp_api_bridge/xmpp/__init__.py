@@ -45,13 +45,16 @@ probed):
 - Keepalive and recovery (issue #15): slixmpp 1.18 has no automatic reconnection at all — a transport
   loss fires ``session_end`` and ``disconnected`` and nothing retries, and the xep_0199 keepalive would
   both disable itself on that event and, for a ping timeout, call ``reconnect`` outside the wrapper's
-  lifecycle. The wrapper therefore owns the probe loop (``ping.py``) and every reconnection: a
-  half-open stream is ended by the wrapper itself (``disconnect(0.0)``), and the ``disconnected``
-  handler starts the fresh connection on the same client object through the wrapper's own ``connect``
-  seam. slixmpp's ``XMLStream.reconnect`` is deliberately not used (its disposable event handler is
-  neither owned nor cancellable, so a teardown racing the recovery could start an unowned attempt).
+  lifecycle. The wrapper therefore owns the probe loop (``ping.py`` request mapping, ``keepalive.py``
+  supervisor) and every reconnection: a half-open stream is ended by the wrapper itself
+  (``disconnect(0.0)``), and the ``disconnected`` handler starts the fresh connection on the same
+  client object through the wrapper's own ``connect`` seam. slixmpp's ``XMLStream.reconnect`` is
+  deliberately not used (its disposable event handler is neither owned nor cancellable, so a teardown
+  racing the recovery could start an unowned attempt).
   The same-client object keeps the library's plugin state (disco store, caps node, and — from issue
-  #16 — the XEP-0198 resumption state) alive across recovery. The plugin's higher-level ``ping`` is
+  #16 — the XEP-0198 resumption state) alive across recovery; the discovery preparation is re-run after
+  every fresh re-establishment because the store keys its entries on the bound JID (a server-assigned
+  resource changes it). The plugin's higher-level ``ping`` is
   not used: it swallows an own-host IQ error answer and times on the wall clock. A keepalive task
   cancelled mid-probe leaves slixmpp's deadline housekeeping to clean the registered handler up; the
   library's timeout callback guards already-done futures, so no late exception escapes a cancelled

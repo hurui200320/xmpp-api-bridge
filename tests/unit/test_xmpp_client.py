@@ -29,12 +29,8 @@ from xmpp_api_bridge.xmpp import (
 )
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.client import (  # pyright: ignore[reportPrivateUsage]
-  _ClientState,  # pyright: ignore[reportPrivateUsage]
-  _ConnectOutcome,  # pyright: ignore[reportPrivateUsage]
-  _reason_text,  # pyright: ignore[reportPrivateUsage]
-  _tls_version,  # pyright: ignore[reportPrivateUsage]
-)
+from xmpp_api_bridge.xmpp.client import _ClientState, _ConnectOutcome  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.xmpp.stream_facts import _tls_version, reason_text  # pyright: ignore[reportPrivateUsage]
 
 from .fake_xmpp_server import FakeXmppServer
 
@@ -284,9 +280,9 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
   def test_reason_text_renders_strings_and_exceptions(self) -> None:
     # slixmpp delivers either the disconnect reason string or the transport exception (client.py);
     # a missing reason names its absence instead of rendering "None".
-    self.assertEqual(_reason_text(None), "stream lost without a reason")
-    self.assertEqual(_reason_text("footer timeout"), "footer timeout")
-    self.assertEqual(_reason_text(ValueError("boom")), "ValueError: boom")
+    self.assertEqual(reason_text(None), "stream lost without a reason")
+    self.assertEqual(reason_text("footer timeout"), "footer timeout")
+    self.assertEqual(reason_text(ValueError("boom")), "ValueError: boom")
 
   async def test_success_is_single_shot(self) -> None:
     outcome = _ConnectOutcome()
