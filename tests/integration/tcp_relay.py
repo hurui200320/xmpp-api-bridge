@@ -5,6 +5,9 @@ transport to simulate a connection loss).
 
 import asyncio
 import contextlib
+import logging
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class TcpRelay:
@@ -115,8 +118,12 @@ class TcpRelay:
           for task in tasks:
             task.cancel()
           for result in await asyncio.gather(*tasks, return_exceptions=True):
-            if isinstance(result, BaseException) and not isinstance(result, (asyncio.CancelledError, ConnectionError)):
-              raise result
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+              # The relay ends quietly on transport-level errors (the tests fail through their own
+              # observations, not through the relay's I/O errors, like the upstream-gone branch
+              # above); anything else is logged instead of re-raised, so a relay bug is visible
+              # without stranding an unretrieved task exception.
+              _LOGGER.warning("relay forward task failed", exc_info=result)
       finally:
         await self._close_writer(to_server)
     finally:
@@ -133,5 +140,7 @@ class TcpRelay:
   @staticmethod
   async def _close_writer(writer: asyncio.StreamWriter) -> None:
     writer.close()
-    with contextlib.suppress(ConnectionError):
+    # ConnectionError is the expected peer-gone signal; a plain OSError (e.g. a timeout on
+    # wait_closed) is equally benign for an already-closing relay direction.
+    with contextlib.suppress(OSError):
       await writer.wait_closed()

@@ -31,6 +31,7 @@ from xmpp_api_bridge.xmpp import (
   XmppConnectionError,
   XmppPingError,
   XmppTimeoutError,
+  XmppTlsError,
 )
 from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
 from xmpp_api_bridge.xmpp.ping import ping_once
@@ -612,11 +613,13 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
 
   async def test_stop_propagates_the_callers_cancellation_after_joining(self) -> None:
     # stop()'s join loop must not swallow the caller's own cancellation (a cancelled disconnect,
-    # client.py's teardown contract): the cancellation propagates only after every task is joined,
-    # so the no-abandoned-tasks guarantee survives the propagation. The scripted preparation below
-    # finishes its cancellation only after a short delay, which is what keeps the join window open
-    # long enough to land the caller cancellation inside it deterministically (stop() cancels its
-    # tasks before joining, so an immediate cancellation would close the window first).
+    # client.py's teardown contract): the cancellation propagates only after every task has
+    # completed. A cancellation that lands inside a join interrupts that await; the join is
+    # retried, so the no-abandoned-tasks guarantee survives the propagation. The scripted
+    # preparation below finishes its cancellation only after a short delay, which is what keeps
+    # the join window open long enough to land the caller cancellation inside it deterministically
+    # (stop() cancels its tasks before joining, so an immediate cancellation would close the
+    # window first).
     supervisor = StreamSupervisor(
       keepalive=KeepaliveConfig(enabled=False),
       owner_jid="probe@srv.unit.test",
@@ -631,6 +634,26 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     stopped.cancel()
     with self.assertRaises(asyncio.CancelledError):
       await stopped
+    # The interrupted join was retried: the preparation task completed its cancellation before the
+    # propagation, so nothing but the finished test task remains on the loop.
+    self.assertFalse([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+
+  async def test_stop_does_not_misread_a_captured_cancellation(self) -> None:
+    # A captured cancellation leaves the caller's cancelling() count positive for the rest of the
+    # task, so that count cannot tell the caller's own cancellation from a joined child's: without
+    # the task.cancelled() check, stop() would raise a cancellation that never happened after
+    # every child had completed its own cancellation normally.
+    gate = _ReprepareGate()
+    supervisor = self.supervisor([gate])
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    supervisor.on_stream_reestablished(client, resumed=False)  # the preparation task is pending
+    try:
+      await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+      pass  # consumed; the cancelling() count stays positive for the rest of this task
+    # Every child completes its own cancellation normally: stop() must not propagate anything.
+    await supervisor.stop()
+    self.assertEqual(self.transitions, [])
 
   async def test_stop_joins_and_logs_a_failed_supervision_task(self) -> None:
     # stop()'s join guard (keepalive.py): a supervision task that dies with a non-cancellation
@@ -712,6 +735,19 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
       await self.wait_until(lambda: len(logs.output) >= 2, message="the repeated teardown failures")
     self.assertTrue(any("ending the half-open stream failed" in line for line in logs.output))
+    await supervisor.stop()
+
+  async def test_refused_stream_abort_failure_is_guarded(self) -> None:
+    # The refusal's abort is a synchronous teardown like the half-open teardown in
+    # _request_recovery: a failure is a bug escape that must neither escape into slixmpp's event
+    # dispatch nor wedge the wrapper — the armed flag was already cleared (on_refused_stream), the
+    # probe loop's deadline-miss and no-stream branches re-request the recovery, and the log keeps
+    # the escape loud.
+    supervisor = self.supervisor([])  # keepalive disabled: no probe task to stop
+    client = _AbortFailsClient("probe@srv.unit.test", "pw")
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+      supervisor.on_refused_stream(client, XmppTlsError("the downgrade as scripted"))
+    self.assertTrue(any("aborting the refused stream failed" in line for line in logs.output))
     await supervisor.stop()
 
   async def test_unexpected_probe_failure_requests_recovery(self) -> None:
@@ -829,6 +865,14 @@ class _DisconnectFailsClient(ClientXMPP):
 
   def disconnect(self, *args: object, **kwargs: object) -> asyncio.Future[None]:
     raise RuntimeError("disconnect failed as scripted")
+
+
+class _AbortFailsClient(ClientXMPP):
+  """A slixmpp client whose abort raises synchronously: the scripted bug escape the
+  refusal-abort guard test needs (the real abort closes the transport directly)."""
+
+  def abort(self) -> None:
+    raise RuntimeError("abort failed as scripted")
 
 
 class _ExplodingProbeSupervisor(StreamSupervisor):

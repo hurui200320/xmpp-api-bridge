@@ -200,7 +200,8 @@ supervision task, and the stop-cancellation propagation are locked by the script
 white-box tests instead — so the measured total settled at 58.45% and the threshold stayed at 58.3% (the
 ratchet never moves down; `omemo_storage` and the
 `probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
-to register the slixmpp-omemo plugin, and the probe listener for its own suite).
+to register the slixmpp-omemo plugin, and the probe listener for its own suite). The same phase's review
+fixes for the stop() join and the refusal-abort guard measured 58.48%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
@@ -295,15 +296,16 @@ replies and the deadline-miss reasoning must be revisited.
 
 ## Recovery-Machinery Bug-Escape Guards Have No Retry Fallback Without the Probe Loop
 
-The synchronous-failure guards of the recovery machinery (`xmpp/keepalive.py`, `on_stream_lost` and
-`_request_recovery`) clear `_recovery_armed` and rely on the keepalive probe loop's deadline-miss and
-no-stream branches to re-request the recovery. With `[xmpp.keepalive]` `enabled = false` the probe loop does
-not exist, so a guard failure would leave the wrapper's lifecycle state connected over a dead stream after
-its loud exception log, with no further transitions for the session owner. The guarded paths are currently
-unreachable: slixmpp 1.18's `connect()` only schedules the attempt task and its `disconnect()` only
-schedules the teardown task, so neither raises synchronously. Worth re-verifying on the next slixmpp
-upgrade: if either call can fail synchronously, the guards need a fallback that does not depend on the
-probe loop (for example a transition report the composition layer can act on).
+The synchronous-failure guards of the recovery machinery (`xmpp/keepalive.py`, `on_stream_lost`,
+`on_refused_stream`'s abort of a refused stream, and `_request_recovery`) clear `_recovery_armed` and
+rely on the keepalive probe loop's deadline-miss and no-stream branches to re-request the recovery.
+With `[xmpp.keepalive]` `enabled = false` the probe loop does not exist, so a guard failure would
+leave the wrapper's lifecycle state connected over a dead stream after its loud exception log, with
+no further transitions for the session owner. The guarded paths are currently unreachable: slixmpp
+1.18's `connect()` only schedules the attempt task, and its `disconnect()` and `abort()` only
+schedule teardown work, so none of them raises synchronously. Worth re-verifying on the next slixmpp
+upgrade: if any of these calls can fail synchronously, the guards need a fallback that does not
+depend on the probe loop (for example a transition report the composition layer can act on).
 
 ## slixmpp Caps Hash Generation Supports Only sha-1/md5
 

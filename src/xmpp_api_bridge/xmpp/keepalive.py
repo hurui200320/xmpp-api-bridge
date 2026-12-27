@@ -112,7 +112,8 @@ class StreamSupervisor:
     """Cancel the probe loop and every in-flight discovery re-preparation, joining each task so a
     wrapper teardown returns without abandoned tasks. Idempotent. A cancellation of the caller
     itself (a cancelled ``disconnect``, client.py's teardown contract) propagates only after every
-    task is joined, so the no-abandoned-tasks guarantee survives the propagation."""
+    task has completed: a cancellation landing inside a join interrupts that await, and the join is
+    retried, so the no-abandoned-tasks guarantee survives the propagation."""
     tasks = list(self._reprepare_tasks)
     if self._probe_task is not None:
       tasks.append(self._probe_task)
@@ -120,17 +121,27 @@ class StreamSupervisor:
     self._reprepare_tasks.clear()
     for task in tasks:
       task.cancel()
-    caller = asyncio.current_task()
     caller_cancelled = False
     for task in tasks:
       try:
-        await task
+        while not task.done():
+          try:
+            await asyncio.shield(task)
+          except asyncio.CancelledError:
+            # The joined child's own cancellation completes with task.cancelled() == True; an
+            # exception that finds the child still running is the caller's own cancellation
+            # (the caller's cancelling() count is unusable here: it stays positive forever after
+            # a captured cancellation). Either way the join is retried, so every task completes
+            # before stop() returns or propagates the caller's cancellation.
+            if not task.cancelled():
+              caller_cancelled = True
+        # Retrieve the completed task's outcome: a task that finished before its join started (a
+        # cancelled probe dying instantly) would otherwise keep its exception unretrieved.
+        task.result()
       except asyncio.CancelledError:
-        # Every task above was cancelled by this call, so a cancelled child is the expected
-        # outcome; only the caller's own cancellation request must propagate, and it does so after
-        # the remaining joins instead of abandoning them.
-        if caller is not None and caller.cancelling() > 0:
-          caller_cancelled = True
+        # The child's own cancellation (the loop above already identified the caller's own);
+        # the expected outcome of every task this call cancelled.
+        pass
       except Exception:
         # Both task bodies catch Exception by contract, so this is a bug escape, not an operational
         # outcome; it must never abort the wrapper's teardown (a raise here would skip the
@@ -249,11 +260,22 @@ class StreamSupervisor:
     forwarded event of its own and re-enters ``on_stream_lost``, and an armed flag cleared here
     lets a later deadline miss re-request the recovery even if the abort delivered no event.
     Without a fresh request the wrapper would wedge on a dead client, because the previous
-    recovery's connect attempt is already consumed.
+    recovery's connect attempt is already consumed. A synchronous abort failure is guarded like
+    the other recovery-machinery machinery (the guard below), since the call runs inside
+    slixmpp's event dispatch.
     """
     _LOGGER.error("refusing re-established XMPP session for %s: %s", self._owner_jid, error)
     self._recovery_armed = False
-    client.abort()
+    try:
+      client.abort()
+    except Exception:
+      # A synchronous abort failure is a bug escape like the connect-start failure in
+      # on_stream_lost: a raise here would escape into slixmpp's event dispatch and wedge the
+      # wrapper on a dead client. The armed flag is already down, so the probe loop's
+      # deadline-miss and no-stream branches re-request the recovery (with keepalive disabled
+      # that fallback relies on the recorded unreachability of this path, docs/99-TODO.md), and
+      # the log keeps the escape loud.
+      _LOGGER.exception("aborting the refused stream failed for %s", self._owner_jid)
 
   async def _watch_keepalive(self, client: ClientXMPP) -> None:
     """Probe the server on the configured cadence until cancelled (docs/10-XMPP-Roadmap.md, Phase 0).
