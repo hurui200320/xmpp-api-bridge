@@ -61,6 +61,8 @@ Configuration surface
 - ``[xmpp.disco]``: the optional discovery advertisement section (``DiscoConfig``): ``identity_category``,
   ``identity_type``, ``identity_name``, and ``caps_node`` with stable defaults. The capability verification string is
   derived from the advertised disco#info and is never configured (docs/00-Intro.md);
+- ``[xmpp.keepalive]``: the XEP-0199 server-probe cadence and deadline (``KeepaliveConfig``); the behavior contract
+  lives in docs/10-XMPP-Roadmap.md (Phase 0);
 - ``[nats]``: ``servers`` (required list of ``nats://`` or ``tls://`` URLs without query or fragment),
   ``expected_stream`` (required, must match ``[A-Za-z0-9_-]+``), optional ``user``, ``password``, and ``token``
   (a token excludes user/password authentication; a password requires a user). The section is passed to nats-py
@@ -77,8 +79,9 @@ Configuration surface
 - ``[xml.outbound]``: ``max_request_bytes`` (default 524288), ``max_xml_bytes`` (262144), ``max_depth`` (32),
   ``max_attributes`` (128), ``max_extensions`` (128).
 
-``[xmpp.disco]``, ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional sections: an omitted
-section uses its documented defaults, and unknown keys at any level fail validation (there are no ignored keys).
+``[xmpp.disco]``, ``[xmpp.keepalive]``, ``[publication]``, ``[xml.inbound]``, and ``[xml.outbound]`` are optional
+sections: an omitted section uses its documented defaults, and unknown keys at any level fail validation (there are
+no ignored keys).
 ``config.example.toml`` at the repository root lists every key with placeholders or recommended values.
 
 Secret handling
@@ -89,7 +92,8 @@ errors never contain input values. Server URLs may carry credentials as ``user:p
 stored URLs are ``str`` values whose repr renders through ``_redact_url``, so embedded credentials never appear in
 any repr. Prefer ``${NAME}`` references over literal secrets in the file.
 
-Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``DiscoConfig``, ``XmppConfig``, ``NatsConfig``,
+Public API: ``TlsMode``, ``InitialPresenceMode``, ``SaslMechanism``, ``DiscoConfig``, ``KeepaliveConfig``,
+``XmppConfig``, ``NatsConfig``,
 ``StorageConfig``, ``ProbeConfig``, ``PublicationRetryConfig``, ``InboundXmlBudgets``, ``OutboundXmlBudgets``,
 ``XmlBudgets``, ``BridgeConfig``, ``ConfigurationError``, ``load_config``, and ``BRIDGE_ID_PATTERN`` (the subject-token
 charset of 20-NATS-Producer.md, shared with ``nats_io.validation``).
@@ -134,9 +138,13 @@ _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 # Budget ceilings. Byte ceilings bound operator error only: a value at a ceiling can exceed a NATS or JetStream
 # payload limit, so startup stream validation (20-NATS-Producer.md) is the enforcement point for that compatibility.
 # Depth ceilings guard parser recursion; count ceilings keep pathological configurations out while staying generous.
+# The keepalive time ceilings bound operator error the same way: a probe interval of a day is almost certainly a
+# mistake, not an intent (docs/10-XMPP-Roadmap.md, Phase 0).
 _MAX_XML_BYTES = 65_536 * 1024
 _MAX_XML_DEPTH = 1024
 _MAX_XML_COUNT = 65_536
+_MAX_KEEPALIVE_INTERVAL_SECONDS = 86_400.0
+_MAX_KEEPALIVE_TIMEOUT_SECONDS = 3_600.0
 # The probe listener reads the request head with the stream limit set to max_request_bytes, so the floor must
 # still fit the CRLFCRLF terminator and the smallest request line ("GET /health HTTP/1.1\r\n\r\n", 26 bytes);
 # below it every probe would be answered 400 (40-Health-Probe.md, Minimal HTTP Contract).
@@ -229,8 +237,29 @@ class DiscoConfig(_FrozenModel):
     return value
 
 
+class KeepaliveConfig(_FrozenModel):
+  """XEP-0199 server-probe cadence and deadline (docs/10-XMPP-Roadmap.md, Phase 0).
+
+  The wrapper probes the server every ``interval_seconds`` and treats a missing reply within ``timeout_seconds``
+  as a dead stream worth re-establishing; ``timeout_seconds`` must therefore stay below ``interval_seconds``,
+  which the model validator enforces (probes must never overlap). Every other choice — aggressiveness, or
+  disabling the probes with ``enabled = False`` — is the operator's; disabling keepalive leaves inbound pings,
+  manual pings, and transport-loss recovery in place (docs/00-Intro.md).
+  """
+
+  enabled: bool = True
+  interval_seconds: float = Field(default=300.0, gt=0, le=_MAX_KEEPALIVE_INTERVAL_SECONDS, allow_inf_nan=False)
+  timeout_seconds: float = Field(default=30.0, gt=0, le=_MAX_KEEPALIVE_TIMEOUT_SECONDS, allow_inf_nan=False)
+
+  @model_validator(mode="after")
+  def _validate_deadline_below_interval(self) -> KeepaliveConfig:
+    if self.timeout_seconds >= self.interval_seconds:
+      raise ValueError("timeout_seconds must stay below interval_seconds so probes never overlap")
+    return self
+
+
 class XmppConfig(_FrozenModel):
-  """XMPP account authentication, transport security, and connect addressing.
+  """XMPP account authentication, transport security, connect addressing, and keepalive session settings.
 
   Value validity is delegated to the executing layer (module docstring, "Validation layering"): the JID and
   resourcepart grammar is slixmpp's, enforced at connect time through the typed errors of the ``xmpp``
@@ -254,6 +283,8 @@ class XmppConfig(_FrozenModel):
   sasl_mechanism: SaslMechanism | None = None
   # The discovery advertisement surface ([xmpp.disco]); the whole section is optional with stable defaults.
   disco: DiscoConfig = Field(default_factory=DiscoConfig)
+  # The keepalive probe surface ([xmpp.keepalive]); the whole section is optional with stable defaults.
+  keepalive: KeepaliveConfig = Field(default_factory=KeepaliveConfig)
 
   @field_validator("jid")
   @classmethod

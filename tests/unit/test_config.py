@@ -20,6 +20,7 @@ from xmpp_api_bridge.config import (
   ConfigurationError,
   DiscoConfig,
   InitialPresenceMode,
+  KeepaliveConfig,
   SaslMechanism,
   StorageConfig,
   TlsMode,
@@ -55,6 +56,11 @@ initial_presence_mode = "CLIENT"
 jid = "bot@example.com/bridge"
 password = "${XAB_TEST_PASSWORD}"
 tls_mode = "DIRECT_TLS"
+
+[xmpp.keepalive]
+enabled = false
+interval_seconds = 120.0
+timeout_seconds = 10.0
 
 [nats]
 servers = ["nats://127.0.0.1:4222", "${XAB_TEST_SERVER}"]
@@ -133,6 +139,9 @@ class ValidConfigTest(ConfigTestCase):
     self.assertIsInstance(config.xmpp.password, SecretStr)
     self.assertEqual(config.xmpp.password.get_secret_value(), "xmpp-secret")
     self.assertIs(config.xmpp.tls_mode, TlsMode.DIRECT_TLS)
+    self.assertEqual(
+      config.xmpp.keepalive, KeepaliveConfig(enabled=False, interval_seconds=120.0, timeout_seconds=10.0)
+    )
     self.assertEqual(config.nats.servers, ("nats://127.0.0.1:4222", "tls://nats2.example.test:4222"))
     self.assertEqual(config.nats.user, "bridge")
     nats_password = config.nats.password
@@ -162,6 +171,7 @@ class ValidConfigTest(ConfigTestCase):
     self.assertIsNone(config.xmpp.host)
     self.assertIsNone(config.xmpp.port)
     self.assertIsNone(config.xmpp.sasl_mechanism)
+    self.assertEqual(config.xmpp.keepalive, KeepaliveConfig())
     self.assertEqual(config.probe.max_request_bytes, 8192)
     self.assertEqual(config.probe.max_header_count, 64)
     self.assertEqual(config.probe.read_timeout_seconds, 5.0)
@@ -796,6 +806,68 @@ class XmppConnectSettingsTest(ConfigTestCase):
       with self.subTest(mechanism=mechanism):
         toml = self._with_xmpp_line(f'sasl_mechanism = "{mechanism}"\ntls_mode = "DISABLED"')
         self.assertIn("require transport TLS", self.load_failure(self.write_config(toml)))
+
+
+class KeepaliveSettingsTest(ConfigTestCase):
+  """The [xmpp.keepalive] probe cadence section (issue #15)."""
+
+  def test_section_defaults_when_omitted(self) -> None:
+    config = load_config(self.write_config(_MINIMAL_TOML))
+    self.assertEqual(config.xmpp.keepalive, KeepaliveConfig())
+
+  def test_section_is_accepted(self) -> None:
+    toml = _MINIMAL_TOML + ("\n[xmpp.keepalive]\nenabled = false\ninterval_seconds = 120.0\ntimeout_seconds = 10.0\n")
+    config = load_config(self.write_config(toml))
+    self.assertEqual(
+      config.xmpp.keepalive, KeepaliveConfig(enabled=False, interval_seconds=120.0, timeout_seconds=10.0)
+    )
+
+  def test_unknown_keys_fail_validation(self) -> None:
+    toml = _MINIMAL_TOML + "\n[xmpp.keepalive]\nretries = 3\n"
+    self.assertIn("retries", self.load_failure(self.write_config(toml)))
+
+  def test_times_must_be_positive(self) -> None:
+    for field in ("interval_seconds", "timeout_seconds"):
+      for value in (0.0, -1.0):
+        with self.subTest(field=field, value=value):
+          with self.assertRaises(ValidationError):
+            if field == "interval_seconds":
+              KeepaliveConfig(interval_seconds=value)
+            else:
+              KeepaliveConfig(timeout_seconds=value)
+
+  def test_time_ceilings_bound_operator_error(self) -> None:
+    # The ceilings (config.py) reject values that are almost certainly mistakes; the exact
+    # boundary stays usable.
+    with self.assertRaises(ValidationError):
+      KeepaliveConfig(interval_seconds=86_400.0, timeout_seconds=7_200.0 + 1.0)
+    with self.assertRaises(ValidationError):
+      KeepaliveConfig(interval_seconds=7_200.0, timeout_seconds=3_600.0 + 1.0)
+    accepted = KeepaliveConfig(interval_seconds=86_400.0, timeout_seconds=3_600.0)
+    self.assertEqual(accepted.interval_seconds, 86_400.0)
+    self.assertEqual(accepted.timeout_seconds, 3_600.0)
+
+  def test_non_finite_times_are_rejected(self) -> None:
+    for value in (float("inf"), float("-inf"), float("nan")):
+      with self.subTest(value=value):
+        with self.assertRaises(ValidationError):
+          KeepaliveConfig(interval_seconds=value)
+      with self.subTest(value=value):
+        with self.assertRaises(ValidationError):
+          KeepaliveConfig(timeout_seconds=value)
+
+  def test_timeout_must_stay_below_interval(self) -> None:
+    # The bridge's own probe-loop rule (KeepaliveConfig): probes must never overlap, so an equal
+    # or larger deadline is a configuration contradiction, not a runtime surprise.
+    for interval, timeout in ((30.0, 30.0), (30.0, 60.0)):
+      with self.subTest(interval=interval, timeout=timeout):
+        with self.assertRaises(ValidationError) as caught:
+          KeepaliveConfig(interval_seconds=interval, timeout_seconds=timeout)
+        self.assertIn("below interval_seconds", str(caught.exception))
+
+  def test_default_factory_on_xmpp_config(self) -> None:
+    config = XmppConfig(jid="bot@example.com", password=SecretStr("secret"))
+    self.assertEqual(config.keepalive, KeepaliveConfig())
 
 
 class DiscoSettingsTest(ConfigTestCase):

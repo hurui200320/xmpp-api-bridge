@@ -1,16 +1,17 @@
-"""The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement, ping probe,
-discovery and entity-capabilities advertisement.
+"""The thin slixmpp C2S client: factory, bounded connect/disconnect lifecycle, TLS enforcement,
+XEP-0199 ping requests, discovery and entity-capabilities advertisement.
 
 The behavioral contract lives in the package docstring (verified library behavior) and in
-docs/00-Intro.md (mandatory transport TLS, the discovery surface); this module implements it. One
-``XmppClient`` drives one account through successive fresh slixmpp clients: every ``connect`` builds a
-new ``ClientXMPP``, and a finished, failed, or cancelled attempt tears it down completely before the
-state returns to disconnected, so no retry loop, transport, or filter task survives a
-connect/disconnect cycle.
-Runtime-status reporting and the process-level reconnect policy arrive with their own slices; this
-module neither reports nor retries on its own. The registered xep_0030/xep_0115/xep_0199 plugins answer
-protocol IQ inside the stream (30-NATS-RPC.md, IQ Handling); the wrapper only writes the configured
-disco identity and derives the caps verification string at session establishment (issue #14).
+docs/00-Intro.md and docs/10-XMPP-Roadmap.md (Phase 0); this module implements it. One ``XmppClient``
+drives one account through successive fresh slixmpp clients: every ``connect`` builds a new
+``ClientXMPP``, and a finished, failed, or cancelled attempt tears it down completely before the state
+returns to disconnected, so no retry loop, transport, or filter task survives a connect/disconnect cycle.
+Stream liveness after establishment is the supervisor's business (``keepalive.py``): the wrapper hands
+it the connect seam at construction, drives it from the lifecycle hooks (``start_session`` on success,
+``stop`` on teardown), and forwards guarded stream events from ``_register_handlers``. The registered
+xep_0030/xep_0115/xep_0199 plugins answer protocol IQ inside the stream (30-NATS-RPC.md, IQ Handling);
+the wrapper only writes the configured disco identity and derives the caps verification string at session
+establishment (issue #14).
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event loop");
 slixmpp invokes its event handlers on that same loop, synchronously for plain-function handlers, which
@@ -25,12 +26,11 @@ import asyncio
 import contextlib
 import logging
 import ssl
-import time
+from collections.abc import Callable
 from enum import StrEnum
 from typing import cast
 
 from slixmpp import ClientXMPP
-from slixmpp.exceptions import IqError, IqTimeout
 from slixmpp.jid import InvalidJID
 from slixmpp.plugins.xep_0030 import XEP_0030
 from slixmpp.plugins.xep_0115 import XEP_0115
@@ -44,7 +44,10 @@ from xmpp_api_bridge.xmpp.errors import (
   XmppTimeoutError,
   XmppTlsError,
 )
-from xmpp_api_bridge.xmpp.values import SessionInfo
+from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
+from xmpp_api_bridge.xmpp.ping import ping_once
+from xmpp_api_bridge.xmpp.stream_facts import session_info, stream_is_encrypted
+from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,6 +83,10 @@ class _ConnectOutcome:
     # True exactly when disconnect() settled this outcome with its abort error; the attempt's teardown
     # (_abandon) uses it to report a deterministic owner-initiated abort instead of a failure.
     self.aborted_by_disconnect = False
+    # Set by the disconnected handler for every stream end of this attempt's client, including one that
+    # arrives after the outcome already settled as success: connect() must then refuse the session (see
+    # _require_connect_owner) instead of reporting a stream that is already gone.
+    self.stream_ended = False
 
   def succeed(self, session: SessionInfo) -> None:
     if self.future.done():
@@ -124,11 +131,27 @@ class XmppClient:
   synchronously while slixmpp's abort fallback finishes the stream teardown.
   """
 
-  def __init__(self, xmpp_config: XmppConfig, *, inbound_budgets: InboundXmlBudgets) -> None:
+  def __init__(
+    self,
+    xmpp_config: XmppConfig,
+    *,
+    inbound_budgets: InboundXmlBudgets,
+    on_stream_transition: Callable[[StreamTransition], None] | None = None,
+  ) -> None:
     self._config = xmpp_config
     # The inbound XML admission budgets are their own config section (``[xml.inbound]``), so the
     # composition root passes them next to the XMPP section (admission.py owns their enforcement).
     self._inbound_budgets = inbound_budgets
+    # The stream-liveness state machine (keepalive probing, same-client recovery, transition
+    # reporting) lives in its own module (keepalive.py); the wrapper drives it through the
+    # lifecycle hooks below and hands it the collaborators it needs at construction.
+    self._supervisor = StreamSupervisor(
+      keepalive=xmpp_config.keepalive,
+      owner_jid=xmpp_config.jid,
+      on_transition=on_stream_transition,
+      start_connect=self._start_connect,
+      reprepare_discovery=self._prepare_discovery,
+    )
     self._client: ClientXMPP | None = None
     self._state = _ClientState.DISCONNECTED
     # The in-flight connect's settlement channel; non-None exactly while an attempt owns the wrapper,
@@ -142,8 +165,9 @@ class XmppClient:
   def is_connected(self) -> bool:
     """Wrapper lifecycle state: ``connect()`` has succeeded and ``disconnect()`` has not yet run.
 
-    This does not track live stream health: a session dropped by the server mid-life is only
-    observed through failing operations (liveness supervision belongs to the runtime-status slice).
+    This does not track live stream health: a stream lost mid-life is recovered on the same client
+    (module docstring) and reported through the transition callback, while ``is_connected`` keeps
+    describing the wrapper's own lifecycle (liveness supervision belongs to the runtime-status slice).
     """
     return self._state is _ClientState.CONNECTED
 
@@ -159,8 +183,9 @@ class XmppClient:
     instead of success (class docstring). Before returning, ``connect`` writes the configured disco
     identity and derives the caps verification string (``_prepare_discovery``, issue #14): a failure
     there fails the connect with a typed error, and the returned session is immediately ready to answer
-    discovery queries. Stream liveness afterwards is the caller's concern (no keepalive or reconnect
-    policy exists yet).
+    discovery queries. Stream liveness afterwards is the wrapper's own: the keepalive probe loop and the
+    same-client recovery own it (module docstring), and every resulting transition is reported through
+    the ``on_stream_transition`` callback.
     """
     if self._state is not _ClientState.DISCONNECTED:
       raise XmppClientError(f"connect() is invalid while the client is {self._state.value}")
@@ -227,8 +252,7 @@ class XmppClient:
       # attempt no longer owns the wrapper, and reporting the session as success would leave the
       # wrapper wedged in connected with no client; fail the pending connect instead (class
       # docstring). The concurrent teardown has already restored the disconnected state.
-      if self._disconnecting or self._outcome is not outcome or self._client is not client:
-        raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+      self._require_connect_owner(client, outcome)
       # Discovery and capabilities are prepared while this attempt still owns the wrapper, so a
       # failure (or a cancellation, or a concurrent disconnect inside preparation's await points)
       # tears the attempt down through the same cleanup path as any other failure (module docstring:
@@ -237,8 +261,7 @@ class XmppClient:
       # Preparation awaits the event loop, so a concurrent disconnect may complete its teardown
       # inside that window; the same ownership rule as the check above applies before the wrapper
       # reports success (class docstring).
-      if self._disconnecting or self._outcome is not outcome or self._client is not client:
-        raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+      self._require_connect_owner(client, outcome)
     except BaseException:
       # The cleanup is idempotent and ownership-guarded: when a concurrent disconnect already tore the
       # attempt down, _abandon restores nothing and only refines the log (see _abandon).
@@ -246,6 +269,8 @@ class XmppClient:
       raise
     self._outcome = None
     self._state = _ClientState.CONNECTED
+    # The supervisor resets its per-session bookkeeping and arms the keepalive probe loop.
+    self._supervisor.start_session(client)
     _LOGGER.info("XMPP session established for %s (tls=%s)", session.bound_jid, session.tls_version)
     return session
 
@@ -265,7 +290,24 @@ class XmppClient:
     client = self._client
     if client is None:
       return
+    # The disconnecting flag goes up before the supervision stops: a recovery request whose
+    # `disconnected` event lands inside the stop's join window must be skipped by the ownership
+    # guard in the event handlers — a wrapper-initiated teardown reports nothing and starts no
+    # recovery of its own. Stopping the supervision before anything else means a cancelled loop
+    # cannot race this teardown with a recovery request (the probe loop is the only other recovery
+    # requester), and joining the cancelled tasks keeps the wrapper's teardown free of abandoned
+    # tasks when it returns.
     self._disconnecting = True
+    # The supervision stop is the only teardown step before the lifecycle-state restore, so a
+    # cancellation of this call that lands inside it (stop re-raises the caller's own cancellation
+    # only after every supervision task is joined, keepalive.py) must not skip the stream teardown
+    # below: the cancellation is remembered and propagates after the state restore (class
+    # docstring).
+    supervision_cancelled = False
+    try:
+      await self._supervisor.stop()
+    except asyncio.CancelledError:
+      supervision_cancelled = True
     # Abort an in-flight connect deterministically: settle its outcome (single-shot, so an already
     # settled session or failure is untouched) so the pending connect fails with XmppConnectionError
     # even when slixmpp's teardown emits no failure event, and cancel the attempt so it stops
@@ -290,31 +332,29 @@ class XmppClient:
         self._client = None
         self._outcome = None
       _LOGGER.debug("XMPP client for %s disconnected", self._config.jid)
+    if supervision_cancelled:
+      raise asyncio.CancelledError
 
-  async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS) -> float:
-    """Send one XEP-0199 ping IQ to the server's domain and return the round-trip seconds."""
+  async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS, *, target: str | None = None) -> float:
+    """Send one XEP-0199 ping to the server's domain (or an explicit full JID) and return the round-trip
+    seconds; the typed outcome mapping lives in ``ping_once`` (ping.py)."""
     client = self._client
     if client is None or self._state is not _ClientState.CONNECTED:
       # The lifecycle error precedes the timeout argument, mirroring connect(): an invalid-state call
       # names the specific problem instead of a generic ValueError.
       raise XmppClientError("ping() requires a connected client")
-    if timeout_seconds <= 0:
-      raise ValueError("timeout_seconds must be positive")
-    iq = client.make_iq_get(ito=client.boundjid.domain)
-    iq.enable("ping")
-    started = time.monotonic()
-    try:
-      # iq.send returns an unparameterized Future (slixmpp 1.18 typing); a result resolves to the
-      # response Iq (which needs no inspection), an error answer raises IqError, a missing answer
-      # IqTimeout.
-      await iq.send(timeout=timeout_seconds)  # pyright: ignore[reportUnknownMemberType]
-    except IqTimeout as exc:
-      raise XmppTimeoutError(f"no ping answer within {timeout_seconds:.1f}s") from exc
-    except IqError as exc:
-      # IqError.iq is untyped in slixmpp 1.18; the condition names the server's answer.
-      condition = str(exc.iq["error"]["condition"])  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-      raise XmppClientError(f"ping() was answered with an IQ error ({condition})") from exc
-    return time.monotonic() - started
+    return await ping_once(client, timeout_seconds, target)
+
+  def _require_connect_owner(self, client: ClientXMPP, outcome: _ConnectOutcome) -> None:
+    """Raise unless this attempt still owns the wrapper and its stream has not died mid-setup.
+
+    The stream-ended check turns a loss between ``session_start`` and ``connect`` resuming into a typed
+    failure instead of a success reporting a stream that is already gone (``_ConnectOutcome.stream_ended``).
+    """
+    if self._disconnecting or self._outcome is not outcome or self._client is not client:
+      raise XmppConnectionError("the established session was aborted by a concurrent disconnect")
+    if outcome.stream_ended:
+      raise XmppConnectionError("the XMPP stream ended during session setup")
 
   async def _prepare_discovery(self, client: ClientXMPP) -> None:
     """Write the configured disco identity and derive the caps verification string (issue #14).
@@ -342,7 +382,7 @@ class XmppClient:
     await _caps_update(caps)
     _require_verstring(await _caps_verstring(caps))
 
-  def _build_client(self) -> ClientXMPP:
+  def _build_client(self) -> AdmissionClientXMPP:
     """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper).
 
     The client is an ``AdmissionClientXMPP``: slixmpp's inbound parser is replaced by the secure
@@ -377,8 +417,9 @@ class XmppClient:
     # sha-1 is the library's only ecosystem-baseline generation algorithm (docs/99-TODO.md); the
     # verification string itself is always derived from the advertised disco#info (docs/00-Intro.md).
     _register_plugin(client, "xep_0115", {"hash": "sha-1", "caps_node": config.disco.caps_node})
-    # XEP-0199 answers inbound pings (30-NATS-RPC.md, IQ Handling); its keepalive scheduling stays a
-    # later slice's decision, so it is pinned off explicitly instead of relying on the library default.
+    # XEP-0199 answers inbound pings (30-NATS-RPC.md, IQ Handling); the plugin's own keepalive stays
+    # pinned off because the wrapper owns the probe loop and the recovery (module docstring), and the
+    # library's keepalive would reconnect outside the wrapper's lifecycle and bookkeeping.
     _register_plugin(client, "xep_0199", {"keepalive": False})
     return client
 
@@ -390,33 +431,60 @@ class XmppClient:
     else:
       client.connect()  # pyright: ignore[reportUnknownMemberType]
 
-  def _register_handlers(self, client: ClientXMPP) -> _ConnectOutcome:
-    """Register the connect-window event handlers and return their settlement channel.
+  def _register_handlers(self, client: AdmissionClientXMPP) -> _ConnectOutcome:
+    """Register the connect-window and session-lifetime event handlers; return the settlement channel.
 
-    Handlers only record outcomes: cleanup runs in ``connect``/``_abandon`` after the wait returns, so
-    no handler ever re-enters slixmpp's connection machinery from inside an event dispatch.
+    Connect-window handlers only record outcomes: cleanup runs in ``connect``/``_abandon`` after the
+    wait returns. Once a session is established the same handlers drive the wrapper's recovery and
+    refusal paths (``_request_recovery``, ``client.abort``) directly from the dispatch; the recovery's
+    fresh connection is started through ``connect`` itself, which only schedules the attempt task, so
+    no handler blocks inside the machinery it triggers.
     """
     outcome = _ConnectOutcome()
+
+    def refuse_session_setup(error: XmppClientError) -> None:
+      # During the connect window the typed error settles the pending connect; after establishment
+      # the outcome is already settled and the same violation aborts the transport instead (fail
+      # loud: the re-established stream is refused, and the disconnected handler schedules recovery
+      # for it). A teardown owns the client instead: a refusal landing inside one reaches neither
+      # the stopping supervisor nor a redundant abort (the ownership guard below).
+      if outcome.fail(error):
+        return
+      if supervisor_owned(client):
+        self._supervisor.on_refused_stream(client, error)
+
+    # The ownership guard shared by the session-lifetime forwardings below: only a session this
+    # wrapper still owns reaches the supervisor. A settled-but-failed connect outcome means the
+    # attempt's teardown owns this client.
+    def supervisor_owned(client: ClientXMPP) -> bool:
+      return self._state is _ClientState.CONNECTED and not self._disconnecting and self._client is client
 
     def on_session_start(event: object) -> None:
       # Transport-TLS enforcement (package docstring): slixmpp would happily authenticate on a stream
       # whose server never offered STARTTLS, so the wrapper refuses the session itself.
-      if self._config.tls_mode is not TlsMode.DISABLED and not _stream_is_encrypted(client):
-        outcome.fail(XmppTlsError("server completed stream negotiation without transport TLS"))
+      if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
+        refuse_session_setup(XmppTlsError("server completed stream negotiation without transport TLS"))
         return
       # Authentication enforcement (package docstring): slixmpp skips SASL and binds directly when a
       # server advertises no mechanisms, so the wrapper refuses an unauthenticated session in every
       # mode; SASL negotiation is mandatory before resource binding (RFC 6120).
       if not client.authenticated:
-        outcome.fail(XmppAuthenticationError("server completed the session without authentication"))
+        refuse_session_setup(XmppAuthenticationError("server completed the session without authentication"))
         return
-      outcome.succeed(
-        SessionInfo(
-          bound_jid=str(client.boundjid),
-          resource=client.boundjid.resource,
-          tls_version=_tls_version(client),
-        )
-      )
+      if outcome.future.done():
+        # A re-establishment of this client (keepalive timeout or transport-loss recovery): the
+        # connect-window outcome settled long ago.
+        if supervisor_owned(client):
+          self._supervisor.on_stream_reestablished(client, resumed=False)
+        return
+      outcome.succeed(session_info(client))
+
+    def on_session_resumed(event: object) -> None:
+      # XEP-0198 resumption keeps the logical stream alive across the reconnect (30-NATS-RPC.md); the
+      # wrapper only refreshes its facts and reports. session_start does not fire for a resumed stream,
+      # so this is the sole re-establishment signal for that case (verified when issue #16 lands).
+      if supervisor_owned(client):
+        self._supervisor.on_stream_reestablished(client, resumed=True)
 
     def on_auth_failed(event: object) -> None:
       # slixmpp fires this event per rejected mechanism and would then fall through to the server's
@@ -435,7 +503,7 @@ class XmppClient:
       # authentication error that would send the operator credential-hunting (package docstring).
       # The same reasoning makes a server-side mechanism rejection (failed_auth) unreachable on a
       # required-TLS plaintext stream, so on_auth_failed needs no such branch.
-      if self._config.tls_mode is not TlsMode.DISABLED and not _stream_is_encrypted(client):
+      if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
         outcome.fail(XmppTlsError("the server offered no transport TLS for the configured tls_mode"))
         return
       outcome.fail(XmppAuthenticationError("no usable SASL mechanism or the server rejected authentication"))
@@ -449,22 +517,28 @@ class XmppClient:
         outcome.record_transport_failure(data)
 
     def on_disconnected(reason: object) -> None:
-      # Fires for every stream end, including our own cleanup and later operational drops; only a
-      # pre-session loss during the connect window is a connect failure. A failed TLS upgrade
-      # surfaces here first: the event loop aborts the transport (connection_lost carries the
-      # SSLError into this event) before XMLStream.start_tls's own handler runs, so classify the
-      # reason instead of relying on the later ssl_invalid_chain event. This is also the fallback
-      # for failures slixmpp reports without any event: a credential value that fails SASLprep makes
-      # slixmpp disconnect silently (feature_mechanisms/mechanisms.py, _send_auth), so a credential
-      # problem can classify here as a connection failure (docs/99-TODO.md).
-      if outcome.future.done():
+      # Fires for every stream end, including our own cleanup and later operational drops. Mark the
+      # attempt's stream ended first: a loss after the outcome already settled as success must fail the
+      # pending connect (see _require_connect_owner) instead of reporting a dead stream.
+      outcome.stream_ended = True
+      if not outcome.future.done():
+        # Only a pre-session loss during the connect window is a connect failure. A failed TLS upgrade
+        # surfaces here first: the event loop aborts the transport (connection_lost carries the
+        # SSLError into this event) before XMLStream.start_tls's own handler runs, so classify the
+        # reason instead of relying on the later ssl_invalid_chain event. This is also the fallback
+        # for failures slixmpp reports without any event: a credential value that fails SASLprep makes
+        # slixmpp disconnect silently (feature_mechanisms/mechanisms.py, _send_auth), so a credential
+        # problem can classify here as a connection failure (docs/99-TODO.md).
+        if isinstance(reason, ssl.SSLError):
+          outcome.fail(XmppTlsError(f"TLS connection failed: {reason}"))
+          return
+        outcome.fail(XmppConnectionError("stream closed before a session was established"))
         return
-      if isinstance(reason, ssl.SSLError):
-        outcome.fail(XmppTlsError(f"TLS connection failed: {reason}"))
-        return
-      outcome.fail(XmppConnectionError("stream closed before a session was established"))
+      if supervisor_owned(client):
+        self._supervisor.on_stream_lost(client, reason)
 
     client.add_event_handler("session_start", on_session_start)
+    client.add_event_handler("session_resumed", on_session_resumed)
     client.add_event_handler("failed_auth", on_auth_failed)
     client.add_event_handler("failed_all_auth", on_failed_all_auth)
     client.add_event_handler("connection_failed", on_connection_failed)
@@ -529,23 +603,6 @@ class XmppClient:
       out_filters.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await out_filters
-
-
-def _stream_is_encrypted(client: ClientXMPP) -> bool:
-  # Same signal slixmpp's own SASL security callback uses (feature_mechanisms): a completed STARTTLS
-  # upgrade is recorded in the negotiated feature set, and Direct TLS exposes an SSL socket object from
-  # the first transport byte. asyncio's TLS transport exposes an SSLObject (not an SSLSocket), so both
-  # types must be accepted.
-  return "starttls" in client.features or isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject))
-
-
-def _tls_version(client: ClientXMPP) -> str | None:
-  # Only SSL sockets carry a negotiated version: asyncio exposes the TLS peer as an SSLObject (not an
-  # SSLSocket, despite slixmpp's declared attribute type), and a plaintext stream's socket is neither
-  # (SessionInfo: tls_version is None exactly when transport TLS is disabled by configuration).
-  if isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject)):
-    return client.socket.version()
-  return None
 
 
 def _require_verstring(verstring: str | None) -> None:

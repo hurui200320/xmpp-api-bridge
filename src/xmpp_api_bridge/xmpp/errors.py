@@ -5,7 +5,7 @@ outcome; the wrapper raises them exclusively (see the ``xmpp`` package docstring
 events map onto them).
 
 Public API: ``XmppClientError``, ``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``,
-``XmppAuthenticationError``.
+``XmppAuthenticationError``, ``XmppPingError``.
 """
 
 
@@ -18,7 +18,7 @@ class XmppTimeoutError(XmppClientError):
 
 
 class XmppConnectionError(XmppClientError):
-  """The stream was lost before a session could be established."""
+  """The stream ended before connection setup or a pending operation could complete."""
 
 
 class XmppTlsError(XmppClientError):
@@ -28,3 +28,13 @@ class XmppTlsError(XmppClientError):
 
 class XmppAuthenticationError(XmppClientError):
   """The server rejected the credentials or the pinned SASL mechanism."""
+
+
+class XmppPingError(XmppClientError):
+  """A correlated XEP-0199 ping was answered with an IQ error (a completed exchange, not a transport
+  failure). The error still proves the wire responsive; ``condition`` names the remote stanza condition."""
+
+  def __init__(self, target: str, condition: str) -> None:
+    self.target = target
+    self.condition = condition
+    super().__init__(f"ping() to {target} was answered with an IQ error ({condition})")

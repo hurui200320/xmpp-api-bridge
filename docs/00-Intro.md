@@ -94,6 +94,12 @@ those callers MUST account for the effective deployment contract.
   contribution `jabber:x:data` for the data forms the caps machinery itself processes (the precise list lives in the
   `xmpp` package docstring). Capabilities ride on available presence as the initial-presence bootstrap defines
   (30-NATS-RPC.md); the bridge publishes no presence before that gate opens.
+- **Configurable XMPP keepalive and self-recovery**: the `[xmpp.keepalive]` section (enabled by default; see
+  `config.example.toml`) controls the wrapper's periodic server probes. When a probe deadline expires, or an
+  established stream ends for any reason the wrapper did not cause, the wrapper re-establishes the stream on the same
+  XMPP client and reports the transition through its typed callback (docs/10-XMPP-Roadmap.md, Phase 0), so the
+  session owner re-runs the fresh-stream bootstrap; the bridge keeps its XMPP connection alive without process-level
+  intervention. Disabling keepalive leaves inbound pings, manual pings, and transport-loss recovery in place.
 - **Single-owner account and solo device**: the account belongs exclusively to one bridge instance, and that bridge is
   its sole legitimate XMPP client. This removes multi-device synchronization mechanisms such as XEP-0280 Message
   Carbons. Starting another bridge against the same account or local OMEMO state is invalid even if NATS subjects are

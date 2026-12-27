@@ -13,7 +13,8 @@ exercises the wrapper's session guards (transport-TLS enforcement for the TLS mo
 enforcement in every mode), because slixmpp's SASL layer refuses unencrypted mechanisms on its own
 unless the wrapper relaxes PLAIN for tls_mode DISABLED (see the xmpp package docstring).
 
-Public API: ``FakeXmppServer`` (``start``, ``close``, ``host``, ``port``, ``domain``, ``cert_path``).
+Public API: ``FakeXmppServer`` (``start``, ``close``, ``wait_for_connections``, ``host``, ``port``,
+``domain``, ``cert_path``, and the ``connections``/``ping_count`` observation counters).
 """
 
 import asyncio
@@ -201,6 +202,10 @@ class FakeXmppServer:
     ping_error: bool = False,
     blanket_iq_results: bool = True,
     assigned_resource: str = "srv-assigned",
+    resource_per_session: list[str] | None = None,
+    drop_first_pings: int = 0,
+    drop_transport_on_first_iq: int = 0,
+    unauthenticated_after_first: bool = False,
     prolog_dtd: str | None = None,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
@@ -217,6 +222,31 @@ class FakeXmppServer:
     # disable the blanket so a late bridge-initiated IQ can never receive a bogus empty result.
     self.blanket_iq_results = blanket_iq_results
     self.assigned_resource = assigned_resource
+    # Per-session resource rotation (the recovery scenarios): the Nth session (1-based) binds the
+    # Nth entry of this list, the last entry covering every later session. Real servers assign a
+    # fresh random resource per c2s session, so a re-established stream lands on a different
+    # bound JID; the fake server defaults to one fixed resource, which is exactly the degenerate
+    # case that hides bound-JID-keyed state from a recovery test.
+    self.resource_per_session = resource_per_session
+    # The keepalive-timeout scenarios drop an exact number of ping gets (consumed silently, like
+    # ``drop_pings``) so a reconnect fires deterministically once and later probes answer again.
+    self.drop_first_pings = drop_first_pings
+    # The transport-loss scenarios drop the transport abruptly (EOF without any stream footer) when
+    # the first post-bind IQ of a session arrives, for the first N sessions only. The trigger is an
+    # inbound IQ, so the drop always lands after the wrapper's connect() has returned: an immediate
+    # post-bind close would race the connect window's stream-ended guard instead of exercising the
+    # established-session recovery path.
+    self.drop_transport_on_first_iq = drop_transport_on_first_iq
+    # The downgrade-recovery scenarios: the first session authenticates normally, every later one
+    # offers bind without any SASL round, so the wrapper's authentication guard must refuse the
+    # re-established stream instead of silently accepting it.
+    self.unauthenticated_after_first = unauthenticated_after_first
+    # Observation counters for the keepalive scenarios: how many c2s sessions were accepted (the
+    # recovery scenarios expect a second one without any owner-driven connect) and how many ping
+    # gets were answered with a result or an error reply.
+    self.connections = 0
+    self.ping_count = 0
+    self._dropped_pings = 0
     # A DTD injected into the server prolog (valid XML position, before the stream root); the
     # admission scenarios use it to attack the client's parser during the connect phase. The client's
     # reaction (stream error bytes before the close) is recorded in ``prolog_response``.
@@ -285,8 +315,19 @@ class FakeXmppServer:
     self._tasks.add(task)
     task.add_done_callback(self._tasks.discard)
 
+  async def wait_for_connections(self, count: int, timeout_seconds: float = 10.0) -> None:
+    """Wait until ``count`` sessions have been accepted; the recovery scenarios' observation point."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while self.connections < count:
+      remaining = deadline - loop.time()
+      if remaining <= 0:
+        raise TimeoutError(f"fake XMPP server saw {self.connections} of {count} expected sessions")
+      await asyncio.sleep(0.005)
+
   async def _run_session(self, peer: _ScriptedPeer) -> None:
     """Run the scripted session; every premature end is a lost test connection, not a server fault."""
+    self.connections += 1
     try:
       header = _STREAM_HEADER.format(domain=self.domain)
       if self.prolog_dtd is not None:
@@ -321,12 +362,13 @@ class FakeXmppServer:
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
       features = _BIND_FEATURE
-      if self.advertise_mechanisms:
+      advertise = self.advertise_mechanisms and not (self.unauthenticated_after_first and self.connections > 1)
+      if advertise:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
       await self._send_prolog(peer, header, features)
       if self.pre_bind is not None:
         await self.pre_bind(peer)
-      if self.advertise_mechanisms:
+      if advertise:
         await self._run_sasl(peer)
         await peer.take_until(b"<stream:stream")
         await peer.take_until(b">")
@@ -380,6 +422,13 @@ class FakeXmppServer:
     context.load_cert_chain(self.cert_path, self._temp_dir / "server.key")
     return context
 
+  def _session_resource(self) -> str:
+    """The resource to assign to the current session (constructor docstring, ``resource_per_session``)."""
+    if self.resource_per_session is None:
+      return self.assigned_resource
+    index = min(self.connections - 1, len(self.resource_per_session) - 1)
+    return self.resource_per_session[index]
+
   async def _serve_iqs(self, peer: _ScriptedPeer) -> None:
     """Answer bind and ping IQs until the connection closes.
 
@@ -391,7 +440,7 @@ class FakeXmppServer:
       iq_id = _extract_attribute(block, b"id")
       if b"<bind" in block:
         match = re.search(rb"<resource>(.*?)</resource>", block)
-        resource = match.group(1).decode() if match else self.assigned_resource
+        resource = match.group(1).decode() if match else self._session_resource()
         bound_jid = escape(f"{self._bound_localpart}@{self.domain}/{resource}")
         await peer.send(
           f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'
@@ -401,9 +450,20 @@ class FakeXmppServer:
           # The scripted phase owns the peer until it returns (the admission scenarios synchronize
           # with the test through their own events), then the serving loop resumes.
           await self.post_bind(peer)
+      elif self.drop_transport_on_first_iq and self.connections <= self.drop_transport_on_first_iq:
+        # EOF without a footer on the first post-bind IQ (constructor docstring): the serving loop
+        # never resumes, and the client observes the transport-loss class of stream end.
+        peer.writer.close()
+        raise ConnectionError("fake server dropped the transport on the first post-bind IQ as scripted")
       elif self.drop_pings:
         pass
+      elif b"<ping" in block and self._dropped_pings < self.drop_first_pings:
+        # An exact-count drop (constructor docstring): consumed silently like drop_pings, but only
+        # for the first N ping gets across all connections.
+        self._dropped_pings += 1
       elif self.ping_error:
+        if b"<ping" in block:
+          self.ping_count += 1
         await peer.send(
           f'<iq id={quoteattr(iq_id)} type="error"><error type="cancel">'
           f'<feature-not-implemented xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>'
@@ -413,4 +473,6 @@ class FakeXmppServer:
         # consumed silently instead of receiving a bogus empty result (constructor docstring).
         pass
       else:
+        if b"<ping" in block:
+          self.ping_count += 1
         await peer.send(f'<iq id={quoteattr(iq_id)} type="result"/>')
