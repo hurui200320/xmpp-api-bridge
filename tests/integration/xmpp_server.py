@@ -8,7 +8,7 @@ account provisioning.
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
 DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
 connect_client, disconnect_and_wait, settle_server_caps_verification,
-probe_login, TestXmppServer, get_test_server.
+caps_verstring_for_current_jid, probe_login, TestXmppServer, get_test_server.
 """
 
 import asyncio
@@ -103,8 +103,11 @@ async def settle_server_caps_verification(client: XmppClient, wait_seconds: floa
   the quiescence window, and no wrapper-side handle can reach it. Tests that disconnect shortly
   after connecting (racing the query) or that impair the reply path therefore settle the
   verification first and detach the handler, so no later feature round can spawn another query.
-  The wrapper's privately owned slixmpp client is the only seam exposing the handler and the
-  verification state (AGENTS.md, "Underscore means internal").
+  The detach relies on the first feature round having fired the caps event before connect()
+  returned (slixmpp negotiates stream features before session_start), so the verification
+  coroutine is already running and continues despite the detach. The wrapper's privately owned
+  slixmpp client is the only seam exposing the handler and the verification state
+  (AGENTS.md, "Underscore means internal").
   """
   loop = asyncio.get_running_loop()
   deadline = loop.time() + wait_seconds
@@ -122,6 +125,21 @@ async def settle_server_caps_verification(client: XmppClient, wait_seconds: floa
     if loop.time() >= deadline:
       raise TimeoutError("the server's caps verification coroutine never completed")
     await asyncio.sleep(0.01)
+
+
+async def caps_verstring_for_current_jid(client: XmppClient) -> str | None:
+  """The wrapper client's caps verification string assigned to its current bound JID.
+
+  White-box read (AGENTS.md, "Underscore means internal"): the recovery tests use it to prove
+  that the wrapper re-ran its discovery preparation for a server-assigned resource, which keys
+  the library's verification-string store on the bound JID. None means the current bound JID
+  has no verification string (or the client is torn down).
+  """
+  wrapper_client = client._client  # pyright: ignore[reportPrivateUsage]
+  if wrapper_client is None:
+    return None
+  caps = wrapper_client.plugin["xep_0115"]  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType, reportUnknownMemberType]
+  return cast("str | None", await caps.get_verstring())  # pyright: ignore[reportUnknownMemberType]
 
 
 async def probe_login(port: int, *, enable_starttls: bool) -> None:

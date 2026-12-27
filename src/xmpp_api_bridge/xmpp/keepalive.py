@@ -19,7 +19,7 @@ Package-internal API: ``StreamSupervisor``.
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from slixmpp import ClientXMPP
 
@@ -59,6 +59,7 @@ class StreamSupervisor:
     owner_jid: str,
     on_transition: Callable[[StreamTransition], None] | None,
     start_connect: Callable[[ClientXMPP], None],
+    reprepare_discovery: Callable[[ClientXMPP], Awaitable[None]],
   ) -> None:
     self._keepalive = keepalive
     # Log identity of the account; the supervisor logs in its own voice and never touches the
@@ -69,9 +70,15 @@ class StreamSupervisor:
     # same entry point the wrapper's own lifecycle uses, so every attempt stays registered in
     # slixmpp's cancellable connection-attempt slot (``_request_recovery``).
     self._start_connect = start_connect
+    # The wrapper's discovery preparation (all-local awaits, no network I/O): re-run after every
+    # fresh re-establishment, see ``on_stream_reestablished``.
+    self._reprepare_discovery = reprepare_discovery
     # The keepalive probe task of the established session (None while disconnected, connecting,
     # or when keepalive is disabled by configuration).
     self._probe_task: asyncio.Task[None] | None = None
+    # In-flight discovery re-preparations of recent recoveries; tracked so the wrapper's teardown
+    # joins them instead of abandoning tasks, and self-cleaning through the done callback.
+    self._reprepare_tasks: set[asyncio.Task[None]] = set()
     # Incremented on every same-client re-establishment: a probe records the epoch it was
     # issued on so a deadline miss that outlives the stream it probed (the recovery already
     # re-established the session before the stale deadline fired) is not mistaken for a dead
@@ -97,13 +104,16 @@ class StreamSupervisor:
       self._probe_task = asyncio.create_task(self._watch_keepalive(client), name=f"xmpp-keepalive-{self._owner_jid}")
 
   async def stop(self) -> None:
-    """Cancel the probe loop (and any in-flight re-preparation task) and join it, so a
+    """Cancel the probe loop and every in-flight discovery re-preparation, joining each task so a
     wrapper teardown returns without abandoned tasks. Idempotent."""
-    for task in (self._probe_task,):
-      if task is None:
-        continue
-      self._probe_task = None
+    tasks = list(self._reprepare_tasks)
+    if self._probe_task is not None:
+      tasks.append(self._probe_task)
+    self._probe_task = None
+    self._reprepare_tasks.clear()
+    for task in tasks:
       task.cancel()
+    for task in tasks:
       try:
         await task
       except asyncio.CancelledError:
@@ -141,8 +151,38 @@ class StreamSupervisor:
     # The session the probes were issued on is gone: stale deadline misses from the previous
     # stream must not trigger a recovery against this one (see _watch_keepalive).
     self._session_epoch += 1
+    if not resumed:
+      self._schedule_discovery_repreparation(client)
     state = ConnectionState.RESUMED if resumed else ConnectionState.RECONNECTED_FRESH
     self._report_transition(client, state, session=session_info(client))
+
+  def _schedule_discovery_repreparation(self, client: ClientXMPP) -> None:
+    """Re-run the wrapper's discovery preparation for a freshly re-established stream.
+
+    A fresh stream usually carries a server-assigned resource, and the first connect keyed the
+    static disco store entries and the caps verification string on the previous bound JID:
+    without a re-run, the caps out-filter finds no verification string for the new JID and
+    presences lose their caps stamp, and disco#info queries against the new bound JID answer
+    without the configured identity. The preparation awaits only local state (client.py's
+    ``_prepare_discovery``), so scheduling it here closes before the owner's fresh-stream
+    bootstrap can react to the transition report this method emits afterwards. A failure makes
+    the stream unusable rather than degradable (client.py, fail-loud gate), so it requests a
+    recovery like any other dead stream.
+    """
+    task = asyncio.create_task(
+      self._reprepare_after_recovery(client), name=f"xmpp-discovery-reprepare-{self._owner_jid}"
+    )
+    self._reprepare_tasks.add(task)
+    task.add_done_callback(self._reprepare_tasks.discard)
+
+  async def _reprepare_after_recovery(self, client: ClientXMPP) -> None:
+    try:
+      await self._reprepare_discovery(client)
+    except Exception:
+      # Recovery bookkeeping is already clear (on_stream_reestablished ran), so this requests a
+      # fresh recovery instead of wedging on a stream the wrapper cannot advertise for.
+      _LOGGER.exception("discovery re-preparation failed for %s after recovery", self._owner_jid)
+      self._request_recovery(client, "discovery re-preparation failed")
 
   def on_refused_stream(self, client: ClientXMPP, error: Exception) -> None:
     """A re-established stream failed the TLS/authentication guard: abort it loudly.

@@ -4,7 +4,7 @@ The xep_0199 plugin owns the protocol: its stream handler answers inbound pings 
 ``send_ping`` builds the outbound request over slixmpp's own IQ correlation. This module adds only the typed
 outcome mapping and the target rules. The plugin's higher-level ``ping`` method is deliberately not used: it
 treats a server's IQ error answer as success and measures on the wall clock. The keepalive probe loop lives
-in ``client.py`` because it shares the wrapper's recovery state; this module stays a pure request mapping.
+in ``keepalive.py`` because it shares the wrapper's recovery state; this module stays a pure request mapping.
 
 Verified slixmpp 1.18 behavior this mapping relies on: ``Iq.send`` hands the stanza to the outbound filter
 task and only the reply handler or the deadline schedule settles its future, and ``run_filters`` logs and
@@ -48,7 +48,9 @@ async def ping_once(client: ClientXMPP, timeout_seconds: float, target: str | No
   entity, and a bare JID would let the server answer on the account's behalf, blurring whose responsiveness
   was measured. Every failure mode is typed: ``XmppTimeoutError`` for a missing reply before the deadline,
   ``XmppPingError`` for an IQ error answer (a completed exchange that still proves the wire responsive),
-  and ``XmppConnectionError`` when the stream is gone before the request can be written.
+  and ``XmppConnectionError`` when the stream is gone before the request can be written. ``XmppPingError``
+  reports the target the caller asked for: the caller-provided string for an explicit target, the server's
+  domain for the default (not the normalized JID the request was built from).
   """
   if timeout_seconds <= 0:
     raise ValueError("timeout_seconds must be positive")
@@ -65,10 +67,10 @@ async def ping_once(client: ClientXMPP, timeout_seconds: float, target: str | No
   started = time.monotonic()
   try:
     await _ping_plugin(client).send_ping(jid, timeout=timeout_seconds)  # pyright: ignore[reportUnknownMemberType]
-  except IqTimeout:
-    raise XmppTimeoutError(f"no ping answer from {jid} within {timeout_seconds:g}s") from None
+  except IqTimeout as exc:
+    raise XmppTimeoutError(f"no ping answer from {jid} within {timeout_seconds:g}s") from exc
   except IqError as exc:
     # IqError.iq is untyped in slixmpp 1.18; the condition names the remote answer (client.py precedent).
     condition = str(exc.iq["error"]["condition"])  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-    raise XmppPingError(str(jid), condition) from None
+    raise XmppPingError(target if target is not None else str(jid), condition) from exc
   return time.monotonic() - started

@@ -35,6 +35,7 @@ from .xmpp_server import (
   LOGIN_TIMEOUT_SECONDS,
   STARTTLS_PORT,
   build_ssl_context,
+  caps_verstring_for_current_jid,
   connect_client,
   disconnect_and_wait,
   get_test_server,
@@ -210,6 +211,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # is what the recovery preserves.
     if back.session is not None:
       self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+    # The recovery re-ran the discovery preparation for the server-assigned resource: the caps
+    # verification string is assigned to the new bound JID again.
+    self.assertIsNotNone(await caps_verstring_for_current_jid(client))
     # The recovered session answers pings again: the reply path is re-enabled and the stream works.
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))

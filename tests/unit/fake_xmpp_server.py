@@ -202,6 +202,7 @@ class FakeXmppServer:
     ping_error: bool = False,
     blanket_iq_results: bool = True,
     assigned_resource: str = "srv-assigned",
+    resource_per_session: list[str] | None = None,
     drop_first_pings: int = 0,
     drop_transport_on_first_iq: int = 0,
     unauthenticated_after_first: bool = False,
@@ -221,6 +222,12 @@ class FakeXmppServer:
     # disable the blanket so a late bridge-initiated IQ can never receive a bogus empty result.
     self.blanket_iq_results = blanket_iq_results
     self.assigned_resource = assigned_resource
+    # Per-session resource rotation (the recovery scenarios): the Nth session (1-based) binds the
+    # Nth entry of this list, the last entry covering every later session. Real servers assign a
+    # fresh random resource per c2s session, so a re-established stream lands on a different
+    # bound JID; the fake server defaults to one fixed resource, which is exactly the degenerate
+    # case that hides bound-JID-keyed state from a recovery test.
+    self.resource_per_session = resource_per_session
     # The keepalive-timeout scenarios drop an exact number of ping gets (consumed silently, like
     # ``drop_pings``) so a reconnect fires deterministically once and later probes answer again.
     self.drop_first_pings = drop_first_pings
@@ -415,6 +422,13 @@ class FakeXmppServer:
     context.load_cert_chain(self.cert_path, self._temp_dir / "server.key")
     return context
 
+  def _session_resource(self) -> str:
+    """The resource to assign to the current session (constructor docstring, ``resource_per_session``)."""
+    if self.resource_per_session is None:
+      return self.assigned_resource
+    index = min(self.connections - 1, len(self.resource_per_session) - 1)
+    return self.resource_per_session[index]
+
   async def _serve_iqs(self, peer: _ScriptedPeer) -> None:
     """Answer bind and ping IQs until the connection closes.
 
@@ -426,7 +440,7 @@ class FakeXmppServer:
       iq_id = _extract_attribute(block, b"id")
       if b"<bind" in block:
         match = re.search(rb"<resource>(.*?)</resource>", block)
-        resource = match.group(1).decode() if match else self.assigned_resource
+        resource = match.group(1).decode() if match else self._session_resource()
         bound_jid = escape(f"{self._bound_localpart}@{self.domain}/{resource}")
         await peer.send(
           f'<iq id={quoteattr(iq_id)} type="result"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind">'

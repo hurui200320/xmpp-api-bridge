@@ -150,6 +150,7 @@ class XmppClient:
       owner_jid=xmpp_config.jid,
       on_transition=on_stream_transition,
       start_connect=self._start_connect,
+      reprepare_discovery=self._prepare_discovery,
     )
     self._client: ClientXMPP | None = None
     self._state = _ClientState.DISCONNECTED

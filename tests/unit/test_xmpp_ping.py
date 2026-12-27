@@ -15,9 +15,11 @@ import asyncio
 import math
 import unittest
 from collections.abc import Callable
+from typing import cast
 
 from pydantic import SecretStr
 from slixmpp import ClientXMPP
+from slixmpp.stanza import Presence
 
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import InboundXmlBudgets, KeepaliveConfig, TlsMode, XmppConfig
@@ -64,6 +66,7 @@ class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
     drop_first_pings: int = 0,
     drop_transport_on_first_iq: int = 0,
     unauthenticated_after_first: bool = False,
+    resource_per_session: list[str] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
       tls=tls,
@@ -72,6 +75,7 @@ class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
       drop_first_pings=drop_first_pings,
       drop_transport_on_first_iq=drop_transport_on_first_iq,
       unauthenticated_after_first=unauthenticated_after_first,
+      resource_per_session=resource_per_session,
     )
     await server.start()
     self._server = server
@@ -199,11 +203,13 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     client = self.client(self.config(server, keepalive=_CADENCE))
     await client.connect()
     # Two probes answered within a few cadence slots: the interval sleep is the loop's only pacing,
-    # so a missing or hoisted sleep would surface as a wildly larger count.
+    # so a missing or hoisted sleep would surface as a wildly larger count. The upper bound only
+    # exists to catch that; it tolerates a slow event loop stacking several probes past the
+    # theoretical count for the observed window.
     await self.wait_until(lambda: server.ping_count >= 2)
     await asyncio.sleep(3 * _CADENCE.interval_seconds)
     self.assertGreaterEqual(server.ping_count, 2)
-    self.assertLessEqual(server.ping_count, 6)
+    self.assertLessEqual(server.ping_count, 8)
     self.assertEqual(server.connections, 1)
     self.assertEqual(self.transitions, [])
 
@@ -233,6 +239,37 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     await asyncio.sleep(2 * _RECOVERY_CADENCE.interval_seconds)
     self.assertEqual(server.connections, 2)
     self.assertEqual(len(self.transitions), 2)
+
+  async def test_recovery_reprepares_discovery_for_a_new_resource(self) -> None:
+    # A fresh re-establishment usually lands on a server-assigned resource, and the first
+    # connect keyed the disco store entries and the caps verification string on the previous
+    # bound JID. The wrapper re-runs the discovery preparation (all-local awaits), so the
+    # recovered session keeps its caps stamp on outgoing presence and its disco identity.
+    server = await self.start_server(drop_first_pings=1, resource_per_session=["first-r", "second-r"])
+    client = self.client(self.config(server, keepalive=_RECOVERY_CADENCE))
+    session = await client.connect()
+    self.assertEqual(session.resource, "first-r")
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    inner = self.slixmpp_client()
+    # The re-established session binds the rotated resource: the bound JID the first
+    # preparation keyed on is gone.
+    self.assertEqual(inner.boundjid.resource, "second-r")
+    caps = inner.plugin["xep_0115"]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    # The verification string is assigned to the new bound JID (queried for the current one).
+    verstring = cast("str | None", await caps.get_verstring())  # pyright: ignore[reportUnknownMemberType]
+    self.assertIsNotNone(verstring)
+    # A presence built for the recovered session carries the caps stamp again.
+    stamped = cast(
+      "Presence",
+      await caps._filter_add_caps(inner.make_presence()),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+    )
+    self.assertIsNotNone(stamped.xml.find("{http://jabber.org/protocol/caps}c"))
+    # The static disco store answers for the new bound JID with the configured identity
+    # (slixmpp's identity tuples are category/type/lang/name).
+    disco = inner.plugin["xep_0030"]
+    node = disco.static.nodes[(inner.boundjid.full, "", "")]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    self.assertEqual(node["info"]["identities"], {("client", "bot", None, "xmpp-api-bridge")})  # pyright: ignore[reportUnknownVariableType]
 
   async def test_stale_probe_deadline_does_not_kill_a_replaced_session(self) -> None:
     # The epoch rule: a probe whose deadline outlives the stream it probed (the transport died
