@@ -248,6 +248,42 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
+  async def test_relayed_transport_loss_recovers_with_keepalive_disabled(self) -> None:
+    # docs/00-Intro.md: disabling keepalive leaves transport-loss recovery in place. The relay's
+    # abrupt close is the connection-loss class; the disconnected handler re-establishes on the same
+    # client with no probe loop involved, and the recovered session answers pings again.
+    server = get_test_server()
+    relay = TcpRelay(HOST, STARTTLS_PORT)
+    port = await relay.start()
+    self._relays.append(relay)
+    bridge_user, bridge_password = await server.register_ephemeral_account()
+    client = self.connect_bridge(
+      bridge_user,
+      bridge_password,
+      port=port,
+      keepalive=KeepaliveConfig(enabled=False),
+      on_transition=self.transitions.append,
+    )
+    session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    await settle_server_caps_verification(client)
+    relay.abort_sessions()
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertGreaterEqual(relay.accepted, 2)
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    lost, back = self.transitions
+    self.assertTrue(lost.recovery_scheduled)
+    self.assertIsNotNone(back.session)
+    # Prosody assigns a fresh random resource to the re-established session; the account identity
+    # is what the recovery preserves.
+    if back.session is not None:
+      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+    rtt = await client.ping()
+    self.assertTrue(math.isfinite(rtt))
+
   async def test_faulty_transition_receiver_does_not_break_recovery(self) -> None:
     # The typed receiver is the composition's fresh-stream bootstrap trigger; a faulty one must
     # not break slixmpp's event dispatch nor the recovery machinery (keepalive.py): every report

@@ -161,7 +161,10 @@ class StreamSupervisor:
       # A synchronous start failure is a bug escape (slixmpp 1.18's connect only schedules the
       # attempt task, client.py): it must neither escape into slixmpp's event dispatch nor wedge
       # the wrapper silently. The flag goes back down so the probe loop's no-stream branch
-      # re-requests the recovery (see _watch_keepalive), and the log keeps the escape loud.
+      # re-requests the recovery (see _watch_keepalive), and the log keeps the escape loud. With
+      # keepalive disabled there is no probe loop to re-request; that fallback relies on the
+      # recorded unreachability of this path (docs/99-TODO.md, "Recovery-Machinery Bug-Escape
+      # Guards Have No Retry Fallback Without the Probe Loop").
       self._recovery_armed = False
       _LOGGER.exception("starting the recovery connection failed for %s", self._owner_jid)
 

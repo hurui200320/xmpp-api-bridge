@@ -291,6 +291,18 @@ empty or unknown condition (documented at `xmpp/ping.py`). Worth revisiting on t
 `IqError` learns to carry arbitrary conditions through, the mapping gains the remote's real condition for such
 replies and the deadline-miss reasoning must be revisited.
 
+## Recovery-Machinery Bug-Escape Guards Have No Retry Fallback Without the Probe Loop
+
+The synchronous-failure guards of the recovery machinery (`xmpp/keepalive.py`, `on_stream_lost` and
+`_request_recovery`) clear `_recovery_armed` and rely on the keepalive probe loop's deadline-miss and
+no-stream branches to re-request the recovery. With `[xmpp.keepalive]` `enabled = false` the probe loop does
+not exist, so a guard failure would leave the wrapper's lifecycle state connected over a dead stream after
+its loud exception log, with no further transitions for the session owner. The guarded paths are currently
+unreachable: slixmpp 1.18's `connect()` only schedules the attempt task and its `disconnect()` only
+schedules the teardown task, so neither raises synchronously. Worth re-verifying on the next slixmpp
+upgrade: if either call can fail synchronously, the guards need a fallback that does not depend on the
+probe loop (for example a transition report the composition layer can act on).
+
 ## slixmpp Caps Hash Generation Supports Only sha-1/md5
 
 slixmpp 1.18's XEP-0115 implementation generates capability verification strings with sha-1 or md5 only

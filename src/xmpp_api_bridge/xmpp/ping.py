@@ -50,7 +50,7 @@ async def ping_once(client: ClientXMPP, timeout_seconds: float, target: str | No
   ``XmppPingError`` for an IQ error answer (a completed exchange that still proves the wire responsive),
   and ``XmppConnectionError`` when the stream is gone before the request can be written. ``XmppPingError``
   reports the target the caller asked for: the caller-provided string for an explicit target, the server's
-  domain for the default (not the normalized JID the request was built from).
+  domain for the default (the domain-only JID the request was built from, never the full bound JID).
   """
   if timeout_seconds <= 0:
     raise ValueError("timeout_seconds must be positive")

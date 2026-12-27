@@ -14,7 +14,7 @@ per-test ``disconnect`` also proves the recovery bookkeeping tears down cleanly 
 import asyncio
 import math
 import unittest
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import cast
 
 from pydantic import SecretStr
@@ -35,7 +35,7 @@ from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
 from xmpp_api_bridge.xmpp.ping import ping_once
 from xmpp_api_bridge.xmpp.values import StreamTransition
 
-from .fake_xmpp_server import FakeXmppServer
+from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
 
 # Shortened cadences shared by the keepalive scenarios: the probe deadline must stay below the
 # interval (KeepaliveConfig's own rule), and the error-answer window must span at least two probes.
@@ -68,6 +68,7 @@ class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
     drop_transport_on_first_iq: int = 0,
     unauthenticated_after_first: bool = False,
     resource_per_session: list[str] | None = None,
+    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
       tls=tls,
@@ -77,6 +78,7 @@ class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
       drop_transport_on_first_iq=drop_transport_on_first_iq,
       unauthenticated_after_first=unauthenticated_after_first,
       resource_per_session=resource_per_session,
+      post_bind=post_bind,
     )
     await server.start()
     self._server = server
@@ -354,6 +356,42 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     await asyncio.sleep(2 * _RECOVERY_CADENCE.interval_seconds)
     self.assertEqual(server.connections, 2)
     self.assertEqual(len(self.transitions), 2)
+
+  async def test_transport_loss_recovers_with_keepalive_disabled(self) -> None:
+    # docs/00-Intro.md: disabling keepalive leaves transport-loss recovery in place — the
+    # disconnected handler owns the recovery and no probe loop participates. No probe IQ exists to
+    # trigger ``drop_transport_on_first_iq``, so the fake server drops the transport from a scripted
+    # post_bind phase, gated on the owner-visible connect so the loss lands on the established
+    # session instead of racing the connect window's stream-ended guard (constructor docstring).
+    owner_connected = asyncio.Event()
+
+    async def drop_when_connected(peer: _ScriptedPeer) -> None:
+      if owner_connected.is_set():
+        # The recovered session: keep it alive for the teardown on a stable stream (the downgrade
+        # test's comment).
+        return
+      await owner_connected.wait()
+      peer.writer.close()
+      raise ConnectionError("fake server dropped the transport after the owner's connect as scripted")
+
+    server = await self.start_server(post_bind=drop_when_connected)
+    client = self.client(self.config(server, keepalive=KeepaliveConfig(enabled=False)))
+    session = await client.connect()
+    owner_connected.set()
+    await server.wait_for_connections(2)
+    await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
+    self.assertTrue(client.is_connected)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    lost, back = self.transitions
+    self.assertTrue(lost.recovery_scheduled)
+    self.assertIsNotNone(back.session)
+    if back.session is not None:
+      # The fake server assigns one fixed resource, so the recovered bound JID is unchanged.
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
+    self.assertEqual(server.connections, 2)
 
   async def test_downgraded_reestablished_stream_is_refused_and_retried(self) -> None:
     # A recovery that comes back without authentication is refused loudly (the wrapper aborts the
