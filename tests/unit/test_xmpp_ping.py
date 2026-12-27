@@ -31,6 +31,7 @@ from xmpp_api_bridge.xmpp import (
   XmppPingError,
   XmppTimeoutError,
 )
+from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
 from xmpp_api_bridge.xmpp.ping import ping_once
 from xmpp_api_bridge.xmpp.values import StreamTransition
 
@@ -474,6 +475,108 @@ class KeepaliveLoopTest(KeepaliveTestCase):
     # strands slixmpp's pending reply coroutine past the quiescence window (downgrade-test comment).
     await self.wait_until(lambda: server.ping_count >= 1, message="an answered probe on the new session")
     self.assertTrue(client.is_connected)
+
+
+class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
+  """White-box tests of the supervisor's stale-preparation rules (AGENTS.md, "Underscore means
+  internal"): the fresh-stream report and its failure path are bounded by the session they were
+  prepared for, and the exact timing (a preparation pending across a stream end or a replacement)
+  needs the scripted collaborator below, which the full-stack fixture cannot provide because the
+  preparation is all-local awaits and completes before any scripted stream death could race it."""
+
+  async def asyncSetUp(self) -> None:
+    await super().asyncSetUp()
+    self.connect_calls: list[ClientXMPP] = []
+
+  def supervisor(self, gates: list[_ReprepareGate]) -> StreamSupervisor:
+    """A supervisor with disabled keepalive (no probe task), a recording connect seam, and the
+    scripted re-preparation collaborator (the real one is all-local awaits)."""
+    return StreamSupervisor(
+      keepalive=KeepaliveConfig(enabled=False),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=self.connect_calls.append,
+      reprepare_discovery=_ScriptedReprepare(gates),
+    )
+
+  async def test_fresh_report_is_dropped_when_the_stream_died_mid_preparation(self) -> None:
+    # The prepared stream ends while the preparation task is still pending (the recovery is
+    # armed, no replacement session yet): the fresh-stream report would describe a dead session
+    # and is dropped; the recovery's own path delivers the next transition.
+    gate = _ReprepareGate()
+    supervisor = self.supervisor([gate])
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    supervisor.on_stream_reestablished(client, resumed=False)
+    supervisor.on_stream_lost(client, "stream lost without a reason")
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.DISCONNECTED])
+    self.assertEqual(len(self.connect_calls), 1)  # on_stream_lost started the recovery connection
+    gate.release()
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="DEBUG") as logs:
+      await self.wait_until(lambda: any("dropped the fresh-stream report" in line for line in logs.output))
+    self.assertEqual([transition.state for transition in self.transitions], [ConnectionState.DISCONNECTED])
+    await supervisor.stop()
+
+  async def test_stale_preparation_failure_does_not_kill_a_replaced_session(self) -> None:
+    # The stale preparation fails after a newer session replaced its stream: its failure must not
+    # request a recovery against the healthy replacement (the stale-deadline rule), while the
+    # replacement's own preparation reports the fresh-stream transition normally.
+    stale, current = _ReprepareGate(), _ReprepareGate()
+    current.release()  # the replacement session's preparation completes immediately
+    supervisor = self.supervisor([stale, current])
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    disconnects: list[object] = []
+    client.add_event_handler("disconnected", disconnects.append)
+    supervisor.on_stream_reestablished(client, resumed=False)  # the stale session, task pending
+    supervisor.on_stream_lost(client, "stream lost without a reason")
+    supervisor.on_stream_reestablished(client, resumed=False)  # the replacement, reported at once
+    await self.wait_until(lambda: current.finished)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    stale.fail = True
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="WARNING") as logs:
+      stale.release()
+      await self.wait_until(lambda: any("replaced session" in line for line in logs.output))
+    # The stale failure requested no recovery: the healthy replacement was never torn down (a
+    # recovery request ends the stream through client.disconnect, recorded by the event handler),
+    # and the recovery connection on_stream_lost started remains the only connect call.
+    self.assertEqual(disconnects, [])
+    self.assertEqual(len(self.connect_calls), 1)
+    await supervisor.stop()
+
+
+class _ReprepareGate:
+  """One scripted re-preparation call: the test releases it, optionally failing the call.
+
+  ``finished`` flips before the scripted failure raises, so a test can drive the supervisor's
+  task deterministically through its own collaborator instead of reaching into the supervisor's
+  private task set."""
+
+  def __init__(self) -> None:
+    self.fail = False
+    self.finished = False
+    self._release = asyncio.Event()
+
+  def release(self) -> None:
+    self._release.set()
+
+  async def wait_release(self) -> None:
+    await self._release.wait()
+    self.finished = True
+    if self.fail:
+      raise XmppClientError("re-preparation failed as scripted")
+
+
+class _ScriptedReprepare:
+  """The supervisor's re-preparation collaborator, scripted by a queue of gates: every call takes
+  the next gate and waits for its release."""
+
+  def __init__(self, gates: list[_ReprepareGate]) -> None:
+    self._gates = gates
+
+  async def __call__(self, client: ClientXMPP) -> None:
+    await self._gates.pop(0).wait_release()
 
 
 if __name__ == "__main__":

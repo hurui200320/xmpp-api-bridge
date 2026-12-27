@@ -70,8 +70,9 @@ Establishes a resilient C2S connection before handling chat traffic.
   retry continues until the session comes back. The session owner observes every such transition through a typed
   wrapper callback (DISCONNECTED, then RECONNECTED_FRESH, or RESUMED once XEP-0198 is active) and re-runs the
   fresh-stream bootstrap defined in 30-NATS-RPC.md; the fresh-stream transition is reported only after the
-  re-established stream's discovery advertisement is prepared, so the bootstrap's initial presence carries the
-  capabilities stamp. Recovery failure escalation (for example giving up or exiting after exhausted retries) is a
+  re-established stream's discovery advertisement is prepared and only while that stream is still the live one,
+  so the bootstrap's initial presence carries the capabilities stamp and never describes a stream that was
+  already replaced. Recovery failure escalation (for example giving up or exiting after exhausted retries) is a
   composition-layer policy deferred to Phase 0.4 (docs/99-TODO.md). An intentional shutdown cancels the probe loop
   and pending requests; liveness and readiness never change because of ordinary XMPP loss or recovery
   (40-Health-Probe.md).

@@ -44,8 +44,10 @@ class StreamTransition:
   ``DISCONNECTED`` and ``RESUMED`` fire synchronously inside slixmpp's event dispatch on the bridge's
   single event loop; ``RECONNECTED_FRESH`` fires from the supervisor's re-preparation task, after the
   re-established stream's discovery advertisement is fully prepared, so a receiver may send the
-  fresh-stream bootstrap's initial presence immediately. A receiver must not block, re-enter wrapper
-  APIs, or hand the object to another thread.
+  fresh-stream bootstrap's initial presence immediately. A preparation that outlives its stream reports
+  nothing (the supervisor drops the stale report, ``keepalive.py``), so a receiver never sees a
+  fresh-stream transition for a stream that was already replaced. A receiver must not block, re-enter
+  wrapper APIs, or hand the object to another thread.
   """
 
   state: ConnectionState

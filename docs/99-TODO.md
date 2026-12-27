@@ -259,6 +259,20 @@ stream-feature round). Worth revisiting on the next slixmpp upgrade: if the libr
 tasks or resolving pending iq futures on stream end, the orphan window disappears and the test suites can
 disconnect at any cycle point.
 
+## Upstream slixmpp Queued Stanzas Survive Stream Teardown
+
+slixmpp 1.18's `XMLStream.send` queues stanza payloads in a private list while the stream's features are not
+negotiated yet (`_session_started` False), and only the session-start handler flushes that list; a stream end
+leaves it untouched. A stanza queued during a mid-negotiation window therefore survives the stream's death and
+flushes onto the *next* stream's session_start. For the wrapper this is reachable through the keepalive probe
+loop (Phase 0.3.4): a probe issued while a recovery attempt is still negotiating is queued, and if that attempt
+dies before its session, the stale ping get flushes onto the re-established stream. The consequence is bounded:
+the flushed ping carries the dead request's id, so its reply (when the server answers it) matches no registered
+handler and is silently ignored (`Iq.unhandled` answers feature-not-implemented only for inbound get/set, not
+for an unmatched result), and the dead request itself was already settled by its own deadline. Worth
+re-verifying on the next slixmpp upgrade: if the library starts clearing the queue on stream teardown, the
+stale-flush window disappears and this record can be dropped.
+
 ## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
 
 slixmpp 1.18's `IqError.__init__` (`slixmpp/exceptions.py`) forwards the reply's error condition into

@@ -121,6 +121,12 @@ class StreamSupervisor:
         await task
       except asyncio.CancelledError:
         pass
+      except Exception:
+        # Both task bodies catch Exception by contract, so this is a bug escape, not an operational
+        # outcome; it must never abort the wrapper's teardown (a raise here would skip the
+        # slixmpp-side close and wedge the wrapper on a live stream), so it is logged loudly and
+        # the join continues.
+        _LOGGER.exception("supervision task failed while stopping for %s", self._owner_jid)
 
   def on_stream_lost(self, client: ClientXMPP, reason: object) -> None:
     """Post-establishment stream end: report one transition and start the same-client recovery.
@@ -150,7 +156,8 @@ class StreamSupervisor:
     ``_watch_keepalive``). A resumed stream keeps its bound JID, so its facts are reported
     directly; a fresh stream is reported only after the discovery re-preparation completes
     (``_reprepare_and_report``), so the owner's fresh-stream bootstrap sees a fully prepared
-    session.
+    session. The preparation task captures this session's epoch and reports only while the
+    stream is still the live one (``_reprepare_and_report``).
     """
     self._recovery_armed = False
     # The session the probes were issued on is gone: stale deadline misses from the previous
@@ -160,13 +167,14 @@ class StreamSupervisor:
     if resumed:
       self._report_transition(client, ConnectionState.RESUMED, session=session)
       return
+    epoch = self._session_epoch
     task = asyncio.create_task(
-      self._reprepare_and_report(client, session), name=f"xmpp-discovery-reprepare-{self._owner_jid}"
+      self._reprepare_and_report(client, session, epoch), name=f"xmpp-discovery-reprepare-{self._owner_jid}"
     )
     self._reprepare_tasks.add(task)
     task.add_done_callback(self._reprepare_tasks.discard)
 
-  async def _reprepare_and_report(self, client: ClientXMPP, session: SessionInfo) -> None:
+  async def _reprepare_and_report(self, client: ClientXMPP, session: SessionInfo, epoch: int) -> None:
     """Re-run the wrapper's discovery preparation for a freshly re-established stream, then
     report the fresh-stream transition.
 
@@ -177,17 +185,37 @@ class StreamSupervisor:
     without the configured identity. The preparation awaits only local state (client.py's
     ``_prepare_discovery``), so reporting after it lets the owner's fresh-stream bootstrap send
     the initial presence immediately (30-NATS-RPC.md) without missing the capabilities stamp.
-    A failure makes the stream unusable rather than degradable (client.py, fail-loud gate), so
-    it requests a recovery like any other dead stream and reports nothing: the recovery's own
-    stream end delivers the next ``DISCONNECTED``.
+    The report and the failure's recovery request are bounded by the captured session epoch
+    (``on_stream_reestablished``): a preparation that outlives its stream — the stream died while
+    the preparation was pending, or a newer session replaced it — belongs to a session the owner
+    can no longer use, so the stale report is dropped and a stale failure never requests a
+    recovery against the healthy replacement (the same rule as the probe deadline,
+    ``_watch_keepalive``). While a recovery is still armed the current session is dead or being
+    torn down, so the fresh-stream report is dropped there too and the recovery's own path
+    delivers the next transition. A preparation failure on the live session makes the stream
+    unusable rather than degradable (client.py, fail-loud gate), so it requests a recovery like
+    any other dead stream and reports nothing: the recovery's own stream end delivers the next
+    ``DISCONNECTED``.
     """
     try:
       await self._reprepare_discovery(client)
     except Exception:
+      if self._session_epoch != epoch:
+        # The prepared session is already gone (a recovery is armed or in flight): the failure
+        # belongs to that dead session, and a recovery request here could kill the healthy
+        # replacement (the stale-deadline rule, _watch_keepalive).
+        _LOGGER.warning("discovery re-preparation failed for a replaced session of %s", self._owner_jid)
+        return
       # Recovery bookkeeping is already clear (on_stream_reestablished ran), so this requests a
       # fresh recovery instead of wedging on a stream the wrapper cannot advertise for.
       _LOGGER.exception("discovery re-preparation failed for %s after recovery", self._owner_jid)
       self._request_recovery(client, "discovery re-preparation failed")
+      return
+    if self._session_epoch != epoch or self._recovery_armed:
+      # The prepared stream died or is being torn down while the preparation was pending (its
+      # stream end reported the loss and the recovery owns the next transition): a fresh-stream
+      # report here would describe a session the owner can no longer bootstrap on.
+      _LOGGER.debug("dropped the fresh-stream report for a replaced session of %s", self._owner_jid)
       return
     self._report_transition(client, ConnectionState.RECONNECTED_FRESH, session=session)
 
