@@ -293,13 +293,21 @@ class XmppClient:
     # The disconnecting flag goes up before the supervision stops: a recovery request whose
     # `disconnected` event lands inside the stop's join window must be skipped by the ownership
     # guard in the event handlers — a wrapper-initiated teardown reports nothing and starts no
-    # recovery of its own.
+    # recovery of its own. Stopping the supervision before anything else means a cancelled loop
+    # cannot race this teardown with a recovery request (the probe loop is the only other recovery
+    # requester), and joining the cancelled tasks keeps the wrapper's teardown free of abandoned
+    # tasks when it returns.
     self._disconnecting = True
-    # Stop the stream supervision before anything else: a cancelled loop cannot race this
-    # teardown with a recovery request (the probe loop is the only other recovery requester).
-    # Joining the cancelled tasks keeps the wrapper's teardown free of abandoned tasks when it
-    # returns.
-    await self._supervisor.stop()
+    # The supervision stop is the only teardown step before the lifecycle-state restore, so a
+    # cancellation of this call that lands inside it (stop re-raises the caller's own cancellation
+    # only after every supervision task is joined, keepalive.py) must not skip the stream teardown
+    # below: the cancellation is remembered and propagates after the state restore (class
+    # docstring).
+    supervision_cancelled = False
+    try:
+      await self._supervisor.stop()
+    except asyncio.CancelledError:
+      supervision_cancelled = True
     # Abort an in-flight connect deterministically: settle its outcome (single-shot, so an already
     # settled session or failure is untouched) so the pending connect fails with XmppConnectionError
     # even when slixmpp's teardown emits no failure event, and cancel the attempt so it stops
@@ -324,6 +332,8 @@ class XmppClient:
         self._client = None
         self._outcome = None
       _LOGGER.debug("XMPP client for %s disconnected", self._config.jid)
+    if supervision_cancelled:
+      raise asyncio.CancelledError
 
   async def ping(self, timeout_seconds: float = _PING_TIMEOUT_SECONDS, *, target: str | None = None) -> float:
     """Send one XEP-0199 ping to the server's domain (or an explicit full JID) and return the round-trip

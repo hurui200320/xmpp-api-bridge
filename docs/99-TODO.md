@@ -192,7 +192,11 @@ The threshold ratchets up as integration-counted layers gain their drivers: it s
 Phase 0.3.2 (issue #13) added the admission driver to the same counted scope, raising it to 55%; Phase 0.3.3
 (issue #14) added the disco/caps driver and raised it to the newly measured 55.8%; Phase 0.3.4 (issue #15)
 added the ping and keepalive driver and raised it to 57.5% (measured 57.58%), and the same phase's recovery
-discovery re-preparation fix raised it to 58.3% (measured 58.37%; `omemo_storage` and the
+discovery re-preparation fix raised it to 58.3% (measured 58.37%). The same phase's recovery-machinery guard
+hardening (issue #15 review) then added branches that cannot fire against real servers — the synchronous
+connect-start and teardown-failure guards and the stop-cancellation propagation are locked by the scripted
+white-box tests instead — so the measured total settled at 58.45% and the threshold stayed at 58.3% (the
+ratchet never moves down; `omemo_storage` and the
 `probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
 to register the slixmpp-omemo plugin, and the probe listener for its own suite).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of

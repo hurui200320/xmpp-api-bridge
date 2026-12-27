@@ -30,6 +30,7 @@ from xmpp_api_bridge.xmpp import (
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
 from xmpp_api_bridge.xmpp.client import _ClientState, _ConnectOutcome  # pyright: ignore[reportPrivateUsage]
+from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor  # pyright: ignore[reportPrivateUsage]
 from xmpp_api_bridge.xmpp.stream_facts import _tls_version, reason_text  # pyright: ignore[reportPrivateUsage]
 
 from .fake_xmpp_server import FakeXmppServer
@@ -323,6 +324,19 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(_tls_version(client))
 
 
+class _ParkedSupervisor(StreamSupervisor):
+  """A scripted supervisor whose ``stop`` parks until released: it opens the join window a
+  cancellation needs in order to land inside the supervision stop (disconnect's contract,
+  client.py). Only ``stop`` is driven by the teardown; the unused inherited configuration and
+  collaborators are never touched."""
+
+  def __init__(self) -> None:
+    self.release = asyncio.Event()
+
+  async def stop(self) -> None:
+    await self.release.wait()
+
+
 class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
   """White-box teardown tests against a slixmpp client whose close never completes.
 
@@ -387,6 +401,27 @@ class TeardownResilienceTest(unittest.IsolatedAsyncioTestCase):
     task.cancel()
     with self.assertRaises(asyncio.CancelledError):
       await task
+    self.assertIs(client._state, _ClientState.DISCONNECTED)  # pyright: ignore[reportPrivateUsage]
+    self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
+    await assert_quiescent(self)
+
+  async def test_cancellation_during_supervision_stop_propagates_after_restore(self) -> None:
+    # The supervision stop is the only teardown step before the lifecycle-state restore (client.py):
+    # a cancellation landing inside it must neither skip the remaining teardown (the stream close
+    # would never run) nor be swallowed by the stop's join loop — it propagates after the state is
+    # restored, exactly like the close-window cancellation above.
+    client = self.client()
+    client._client = self._wedged_client()  # pyright: ignore[reportPrivateUsage]
+    client._state = _ClientState.CONNECTED  # pyright: ignore[reportPrivateUsage]
+    parked = _ParkedSupervisor()
+    client._supervisor = parked  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(client.disconnect(timeout_seconds=0.2))
+    await asyncio.sleep(0.1)  # park the disconnect inside the supervision stop's join window
+    task.cancel()
+    parked.release.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await task
+    # The remaining teardown ran and the lifecycle state was restored before the propagation.
     self.assertIs(client._state, _ClientState.DISCONNECTED)  # pyright: ignore[reportPrivateUsage]
     self.assertIsNone(client._client)  # pyright: ignore[reportPrivateUsage]
     await assert_quiescent(self)

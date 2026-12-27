@@ -545,6 +545,110 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     self.assertEqual(len(self.connect_calls), 1)
     await supervisor.stop()
 
+  async def test_stop_propagates_the_callers_cancellation_after_joining(self) -> None:
+    # stop()'s join loop must not swallow the caller's own cancellation (a cancelled disconnect,
+    # client.py's teardown contract): the cancellation propagates only after every task is joined,
+    # so the no-abandoned-tasks guarantee survives the propagation. The scripted preparation below
+    # finishes its cancellation only after a short delay, which is what keeps the join window open
+    # long enough to land the caller cancellation inside it deterministically (stop() cancels its
+    # tasks before joining, so an immediate cancellation would close the window first).
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(enabled=False),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=self.connect_calls.append,
+      reprepare_discovery=_SlowToCancelReprepare(),
+    )
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+    supervisor.on_stream_reestablished(client, resumed=False)  # the preparation task is pending
+    stopped = asyncio.create_task(supervisor.stop())
+    await asyncio.sleep(0.05)  # the stop is parked in its join of the cancelling preparation
+    stopped.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await stopped
+
+  async def test_recovery_start_failure_retries(self) -> None:
+    # The guarded connect start (keepalive.py, on_stream_lost): a synchronous failure is a bug
+    # escape that must neither escape into slixmpp's event dispatch nor wedge the wrapper — the
+    # log is loud, the armed flag goes back down, and the probe loop's no-stream branch
+    # re-requests the recovery, so the retry continues instead of stopping after one failure.
+    # The bare client needs the wrapper's forwarding seam (client.py's on_disconnected) to drive
+    # the supervisor, since the supervisor's handlers are otherwise registered by the wrapper.
+    calls: list[ClientXMPP] = []
+
+    def failing_start(client: ClientXMPP) -> None:
+      calls.append(client)
+      raise RuntimeError("start failed as scripted")
+
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=failing_start,
+      reprepare_discovery=no_reprepare,
+    )
+    client = ClientXMPP("probe@srv.unit.test", "pw")
+
+    def forward_disconnected(event: object) -> None:
+      supervisor.on_stream_lost(client, event)
+
+    client.add_event_handler("disconnected", forward_disconnected)
+    supervisor.start_session(client)
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+      await self.wait_until(lambda: len(calls) >= 3, message="the retrying recovery start")
+    self.assertTrue(any("starting the recovery connection failed" in line for line in logs.output))
+    await supervisor.stop()
+
+  async def test_recovery_teardown_failure_retries(self) -> None:
+    # The same guard on the teardown side (keepalive.py, _request_recovery): a synchronous failure
+    # of the half-stream teardown must not wedge the wrapper silently — the armed flag goes back
+    # down and every later probe re-requests the recovery on the configured cadence.
+    started: list[ClientXMPP] = []
+
+    def recording_start(client: ClientXMPP) -> None:
+      started.append(client)
+
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=recording_start,
+      reprepare_discovery=no_reprepare,
+    )
+    client = _DisconnectFailsClient("probe@srv.unit.test", "pw")
+    supervisor.start_session(client)
+    with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
+      await self.wait_until(lambda: len(logs.output) >= 2, message="the repeated teardown failures")
+    self.assertTrue(any("ending the half-open stream failed" in line for line in logs.output))
+    await supervisor.stop()
+
+
+class _SlowToCancelReprepare:
+  """A scripted re-preparation that finishes its cancellation only after a short delay: stop()
+  cancels it up front, so the delayed completion is what keeps stop()'s join window open (the
+  cancellation-propagation test)."""
+
+  async def __call__(self, _client: ClientXMPP) -> None:
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      await asyncio.sleep(0.2)
+      raise
+
+
+class _DisconnectFailsClient(ClientXMPP):
+  """A slixmpp client whose zero-wait teardown raises synchronously: the scripted bug escape the
+  teardown-failure guard test needs (the real client's disconnect only schedules its teardown)."""
+
+  def disconnect(self, *args: object, **kwargs: object) -> asyncio.Future[None]:
+    raise RuntimeError("disconnect failed as scripted")
+
 
 class _ReprepareGate:
   """One scripted re-preparation call: the test releases it, optionally failing the call.
