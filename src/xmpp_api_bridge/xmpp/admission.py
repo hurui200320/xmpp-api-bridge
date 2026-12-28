@@ -95,9 +95,10 @@ Enforcement shape (decisions recorded here once):
 Stream-management seam: every admission verdict is settled synchronously inside ``data_received`` — an
 admitted stanza dispatches, a rejected stanza's reply (if any) is issued or explicitly dropped before
 ``data_received`` returns, and a fatal framing violation closes the stream. The XEP-0198 acknowledgement
-gate (``stream_management.py``) must only ever mark stanzas handled after the publication contract of
-docs/20 completes and only for stanzas the admission layer did not reject; no rejected stanza can reach it
-earlier.
+gate (``stream_management.py``) observes rejected stanzas as the vetoed element this layer swaps in at the
+dispatch point and counts them handled at the drain's end — after the reply was issued or explicitly
+dropped, exactly the docs/20 rule (Inbound XML Admission) — while admitted message and presence stanzas
+stay gated on their event's ``PubAck``.
 
 Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
 ``REJECTED_ELEMENT_TAG``, ``close_stream_with_error``, and ``AdmissionClientXMPP.stream_close_latched``.

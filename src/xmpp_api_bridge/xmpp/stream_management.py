@@ -12,8 +12,12 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
 
 - Every counted stanza enqueues one entry in arrival order. The counter only ever advances to the
   longest completed prefix, so blocked work is never overtaken: an inbound ``<r/>`` is answered with
-  the current durable prefix (the stock ``send_ack`` reads the gate-advanced counter), and a
-  completion that unblocks the prefix later emits exactly one cumulative acknowledgement.
+  the current durable prefix (the wrapper's ``send_ack`` reads the gate-advanced counter), and a
+  completion that unblocks the prefix later emits exactly one cumulative acknowledgement. The
+  acknowledgement is written only while the inbound direction is negotiated on the current stream —
+  a dead stream's counter must never reach a replacement transport during its feature negotiation —
+  and it is queued through the client's send path, so it reaches the wire after the rejection and
+  protocol replies whose settlement it reports (docs/20, Inbound XML Admission).
 - Completion is classified at enqueue time. Handling that completes inside the XMPP layer — protocol
   IQ answers (30-NATS-RPC.md, IQ Handling: internal exchanges never produce NATS events) and rejected
   stanzas (docs/20, Inbound XML Admission: counted as handled only after the rejection reply is
@@ -26,15 +30,26 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   the seam runs (docs/99-TODO.md, "Publication-Aware Gate Completes Coroutine-Answered IQs Before
   Their Reply Is Queued").
 - Inconsistent input closes instead of corrupting: a server acknowledgement claiming more outstanding
-  stanzas than the client has in flight (or moving the cumulative sequence backward, which the
-  modular arithmetic surfaces as the same impossibility) ends the stream with a ``policy-violation``
-  stream error. The library's stock implementation clamps and continues, which would silently
-  replace the bridge's bookkeeping with the peer's.
-- Stream transitions reset the gate with the library's own state changes: a fresh ``<enabled>``
-  starts both sides at zero and drops every entry of the dead stream; a successful ``<resumed>``
-  drops the pre-loss pending entries (the server redelivers everything after the ``h`` the client
-  reported in ``<resume>``, and the redelivered stanzas enqueue fresh entries) while the cumulative
-  counter continues; the ``session_end`` a failed resumption fires resets everything. Old pending
+  stanzas than the client has in flight, moving the cumulative sequence backward (the modular
+  arithmetic surfaces both as the same impossibility), or carrying no usable ``h`` value (missing or
+  non-integer) ends the stream with a ``policy-violation`` stream error. The validation reads the raw
+  attribute instead of the library's ``get_h``, whose bare ``int()`` raises inside the stream handler
+  where slixmpp's ``recv_stanza`` swallows it into a no-op ``stanza.exception`` — a malformed ``<a>``
+  was silently ignored, and a malformed ``<resumed>`` resolved the handshake waiter without ever
+  firing ``session_resumed``, wedging the recovery. The validation also runs before the stock
+  ``<resumed>`` handler, whose unconditional resend-and-``session_resumed`` path would otherwise
+  report a resumed session the bridge had just closed. The stock acknowledgement bookkeeping clamps
+  and continues, which would silently replace the bridge's counters with the peer's.
+- Stream transitions reset the gate and the SM session state with the library's own changes. A fresh
+  ``<enable>`` starts a new SM session on both sides (XEP-0198), so the wrapper resets ``last_ack``,
+  ``seq``, and the request window when the stock outbound filter sees the enable: the stock
+  implementation clears only the unacknowledged queue, and a replacement stream's first server
+  acknowledgement would otherwise be read against the dead session's ``last_ack``, closing every
+  recovery after a condemned stream (verified). A fresh ``<enabled>`` then starts both sides at zero
+  and drops every entry of the dead stream; a successful ``<resumed>`` drops the pre-loss pending
+  entries (the server redelivers everything after the ``h`` the client reported in ``<resume>``, and
+  the redelivered stanzas enqueue fresh entries) while the cumulative counter continues; the
+  ``session_end`` a failed resumption fires resets everything. Old pending
   work is never migrated into a replacement stream, and a late ``commit`` for a dropped entry is a
   typed ``False`` that never advances the replacement's counter. The same holds across replacement
   wrapper clients: every connect builds a fresh gate whose sequences restart at zero, so each token
@@ -249,6 +264,31 @@ class PublicationAwareStreamManagement(XEP_0198):
       # through the h of a <resume> or starts at zero with a fresh <enabled>.
       self.send_ack()
 
+  def send_ack(self) -> None:
+    """Answer an acknowledgement request with the durable prefix, under the wrapper's two rules.
+
+    The stock method writes whenever a transport exists; the wrapper only answers while the inbound
+    direction is negotiated on the current stream (``enabled_in``): between a transport loss and the
+    next ``<enabled>``/``<resumed>`` the gate still holds the dead stream's counter, and the stock
+    write would put its acknowledgement onto a replacement transport during feature negotiation —
+    before authentication, on a stream that has not negotiated SM at all (verified). The
+    acknowledgement is also queued through the client's send path instead of the stock raw write:
+    the send queue orders it after the rejection and protocol replies whose settlement it reports,
+    where ``send_raw`` let a crash between the two writes lose the reply while the server had
+    already stopped redelivering the stanza (docs/20, Inbound XML Admission).
+    """
+    if not self.enabled_in:
+      return
+    if not self.xmpp.transport:  # pyright: ignore[reportUnknownMemberType] — the stock guard, on the untyped client seam
+      return
+    ack = sm_stanza.Ack(self.xmpp)
+    ack["h"] = self.handled  # pyright: ignore[reportUnknownMemberType] — the library's counters are untyped
+    # A str payload bypasses the outgoing filters (xmlstream.run_filters applies them to stanza
+    # objects only), so the acknowledgement is never counted as an outbound stanza; the SM namespace
+    # is not stream-mapped, so the serializer defect recorded in docs/99-TODO.md does not apply
+    # (module docstring).
+    self.xmpp.send(str(ack))  # pyright: ignore[reportUnknownMemberType] — slixmpp's send is untyped on the plugin seam
+
   def _handle_enabled(self, stanza: sm_stanza.Enabled) -> None:
     # The gate resets before the library announces the transition, so every observer of
     # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring).
@@ -261,6 +301,14 @@ class PublicationAwareStreamManagement(XEP_0198):
     # after the h of the <resume> and the redelivered stanzas enqueue fresh entries. The counter
     # continues — the library's _handle_resumed does not reset it.
     self._gate_reset()
+    # The peer's h is validated before the stock handler runs: the stock _handle_resumed resends
+    # the unacknowledged queue and fires session_resumed unconditionally, so an unusable or
+    # inconsistent h would otherwise resend stanzas onto the stream the bridge is closing and
+    # report a resumed session for it (verified).
+    verdict = self._peer_ack_verdict(stanza)
+    if verdict is not None:
+      cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(verdict)
+      return
     super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def session_end(self, event: object) -> None:
@@ -271,35 +319,69 @@ class PublicationAwareStreamManagement(XEP_0198):
     # (module docstring).
     self._gate_reset()
 
+  def _handle_outgoing(self, stanza: StanzaBase) -> StanzaBase:
+    """Reset the outbound SM session state when a fresh enable starts (module docstring).
+
+    A fresh ``<enable>`` starts a new SM session on both sides (XEP-0198). The stock filter clears
+    the unacknowledged queue but leaves ``last_ack``, ``seq``, and the request window at the dead
+    session's values, so the replacement stream's first server acknowledgement is read as a backward
+    sequence and closes it — every recovery after a condemned stream looped that way (verified).
+    Resetting here, at the enable's own outbound filter run, also covers the window between the
+    enable and its ``<enabled>`` answer, where the owner may already send counted stanzas. A
+    ``<resume>`` deliberately keeps the counters — the logical stream continues.
+    """
+    if isinstance(stanza, sm_stanza.Enable):
+      # The assignment declares the counters on this subclass for the type checker; the library's
+      # own session_end resets the same attributes (module docstring).
+      self.last_ack = 0
+      self.seq = 0
+      self.window_counter = self.window
+    return cast("StanzaBase", super()._handle_outgoing(stanza))  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
   def _handle_ack(self, ack: sm_stanza.Ack) -> None:
     """Validate the server's acknowledgement before the stock bookkeeping runs (module docstring).
 
+    The shared rule lives in ``_peer_ack_verdict``; a verdict ends the stream instead of the stock
+    clamp-and-continue (docs/10-XMPP-Roadmap.md, Phase 0).
+    """
+    verdict = self._peer_ack_verdict(ack)
+    if verdict is not None:
+      # The plugin is registered only on the wrapper's client class (module docstring); the cast
+      # pins that contract the registry override already guarantees.
+      cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(verdict)
+      return
+    super()._handle_ack(ack)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+  def _peer_ack_verdict(self, ack: StanzaBase) -> str | None:
+    """Return the close detail for an unusable or inconsistent peer acknowledgement, else ``None``.
+
     ``h`` counts our outbound stanzas the server received. A value that would release more entries
     than the client has outstanding — or, through the same modular arithmetic, one that moves
-    backward — means the peer's SM state and ours have diverged beyond repair, and the stream ends
-    instead of the stock clamp-and-continue (docs/10-XMPP-Roadmap.md, Phase 0).
+    backward — means the peer's SM state and ours have diverged beyond repair. A missing or
+    non-integer ``h`` is the same class of unusable bookkeeping. The attribute is read from the raw
+    element instead of the library's ``get_h``: the library parses it with a bare ``int()`` whose
+    ``ValueError`` (and whose ``None`` for a missing attribute) escapes inside the stream handler,
+    where slixmpp's ``recv_stanza`` swallows it into a no-op ``stanza.exception`` — a malformed
+    ``<a>`` was silently ignored, and a malformed ``<resumed>`` resolved the handshake waiter
+    without ever firing ``session_resumed``, wedging the recovery (verified against slixmpp 1.18).
     """
-    # slixmpp's ElementBase interface access and the plugin's counter attributes are untyped
-    # (slixmpp 1.18); the values are pinned with int() and the queue with an explicit cast.
-    reported = ack["h"]  # pyright: ignore[reportUnknownVariableType]
+    raw = ack.xml.get("h")
+    if raw is None:
+      return "the peer's acknowledgement element carries no h value"
+    try:
+      reported = int(raw)
+    except ValueError:
+      return "the peer's acknowledgement element carries a non-integer h value"
+    # The plugin's unacknowledged queue is untyped (slixmpp 1.18); the queue is pinned with an
+    # explicit cast like the other library-boundary reads of this module.
     unacked_queue = cast(
       "deque[tuple[int, StanzaBase]]",
       self.unacked_queue,  # pyright: ignore[reportUnknownMemberType]
     )
-    last_ack = cast(
-      "int",
-      self.last_ack,  # pyright: ignore[reportUnknownMemberType]
-    )
-    num_acked = (int(reported or 0) - last_ack) % MAX_SEQ
+    num_acked = (reported - self.last_ack) % MAX_SEQ
     if num_acked > len(unacked_queue):
-      # The plugin is registered only on the wrapper's client class (module docstring); the cast
-      # pins that contract the registry override already guarantees.
-      client = cast("StreamManagementClientXMPP", self.xmpp)
-      client.close_stream_on_inconsistent_ack(
-        f"the server acknowledged {num_acked} outstanding stanzas, {len(unacked_queue)} tracked"
-      )
-      return
-    super()._handle_ack(ack)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+      return f"the server acknowledged {num_acked} outstanding stanzas, {len(unacked_queue)} tracked"
+    return None
 
 
 class StreamManagementClientXMPP(AdmissionClientXMPP):

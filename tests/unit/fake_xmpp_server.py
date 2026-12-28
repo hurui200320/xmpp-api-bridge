@@ -256,6 +256,7 @@ class FakeXmppServer:
     stream_management_resume: bool = True,
     resume_failed_after_first: bool = False,
     unauthenticated_second_session: bool = False,
+    resume_answer_h: int | str | None = None,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
@@ -315,6 +316,10 @@ class FakeXmppServer:
     self.stream_management = stream_management
     self.stream_management_resume = stream_management_resume
     self.resume_failed_after_first = resume_failed_after_first
+    # A scripted literal for the <resumed/> h answer (the malformed/inconsistent-answer scenarios):
+    # when set, every resume answer carries it verbatim instead of the server's inbound counter,
+    # which stays a working integer for the rest of the session.
+    self.resume_answer_h = resume_answer_h
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
     self.sm_resume_requests: list[str] = []
@@ -325,6 +330,10 @@ class FakeXmppServer:
     # <failed/> resets it (the failure ends the old SM session before the fresh enable).
     self.sm_server_inbound = 0
     self._sm_session_id = 0
+    # The raw client bytes that preceded the SASL auth element on the most recent authenticating
+    # connection: the condemned-drain scenarios assert that no stream-management acknowledgement
+    # precedes authentication on the replacement stream.
+    self.pre_auth_client_bytes: bytes | None = None
     # Set after each <enabled/> wire answer: the scripted phases wait on this event instead of
     # polling the counters, because a phase runs inside the serving loop and the loop can only
     # produce those counters while the phase is not blocking it.
@@ -499,6 +508,9 @@ class FakeXmppServer:
   async def _run_sasl(self, peer: _ScriptedPeer) -> None:
     """Decode the PLAIN blob; with reject_auth, answer failure and close so the client sees both."""
     auth_head = await peer.take_until(b"</auth>")
+    # Everything the client wrote before its auth element on this connection (see the record's
+    # constructor comment for the scenarios that assert on it).
+    self.pre_auth_client_bytes = auth_head
     blob = auth_head.rsplit(b">", 1)[-1]
     try:
       _authzid, authcid, _password = base64.b64decode(blob).split(b"\x00", 2)
@@ -642,7 +654,10 @@ class FakeXmppServer:
           await peer.send(f"<failed xmlns='{_SM_NAMESPACE}'/>")
           self.sm_server_inbound = 0
         else:
-          # Resumption continues the logical stream: the counters carry over (XEP-0198).
-          await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
+          # Resumption continues the logical stream: the counters carry over (XEP-0198). A scripted
+          # literal (constructor docstring) overrides the counter for the malformed/inconsistent
+          # resumed-answer scenarios.
+          h = self.resume_answer_h if self.resume_answer_h is not None else self.sm_server_inbound
+          await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{h}'/>")
       else:
         raise AssertionError(f"fake server read an unexpected element {name!r}")

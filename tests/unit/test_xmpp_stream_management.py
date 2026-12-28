@@ -60,6 +60,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     downgrade_second_session: bool = False,
     unauthenticated_after_first: bool = False,
     unauthenticated_second_session: bool = False,
+    resume_answer_h: int | str | None = None,
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
@@ -70,6 +71,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       resume_failed_after_first=resume_failed_after_first,
       unauthenticated_after_first=unauthenticated_after_first,
       unauthenticated_second_session=unauthenticated_second_session,
+      resume_answer_h=resume_answer_h,
       post_bind=post_bind,
     )
     await server.start()
@@ -263,6 +265,27 @@ class PublicationGateTest(StreamManagementTestCase):
     self.assertEqual(gate.handled, 0)
     await self.wait_for_acks([0])
 
+  async def test_commit_does_not_acknowledge_while_the_stream_is_not_negotiated(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    gate = self.gate()
+    # Between a transport loss and the next establishment the inbound direction is disabled while
+    # the gate still holds the dead stream's entries: a commit may complete one, but the dead
+    # stream's cumulative acknowledgement must never reach a replacement transport (send_ack's
+    # guard, stream_management.py).
+    gate.enabled_in = False
+    token = gate.pending_tokens()[0]
+    self.assertTrue(client.mark_stanza_handled(token))
+    self.assertEqual(gate.handled, 1)
+    await asyncio.sleep(0.05)
+    self.assertEqual(server.sm_client_acks, [])
+
 
 class InconsistentAckTest(StreamManagementTestCase):
   """Inconsistent server input closes the stream instead of corrupting the counters (issue #16)."""
@@ -300,16 +323,179 @@ class InconsistentAckTest(StreamManagementTestCase):
     self.assertGreaterEqual(rtt, 0.0)
 
 
+class StaleCounterRecoveryTest(StreamManagementTestCase):
+  """A fresh <enable> restarts the SM session state (verified: a stale last_ack closed every recovery)."""
+
+  async def test_recovery_after_a_condemned_close_restarts_the_counters(self) -> None:
+    inject = asyncio.Event()
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # The server acknowledges the client's pings only on the client's <r/> (the outbound window),
+      # so the client's last_ack is nonzero when the inconsistent acknowledgement lands.
+      await inject.wait()
+      await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='100' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    for _ in range(10):
+      await client.ping(timeout_seconds=2.0)
+    await self.wait_until(lambda: self.gate().last_ack >= 5, message="the server never acknowledged the client's pings")
+    inject.set()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the inconsistent acknowledgement never produced the close-and-recover pair",
+    )
+    # The replacement stream's SM session restarted with the <enable>: the dead session's
+    # last_ack/seq are gone, so its first server acknowledgement is read against a zero base
+    # instead of closing the stream as a backward sequence.
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the fresh stream never re-enabled SM")
+    self.assertEqual(self.gate().last_ack, 0)
+    self.assertEqual(self.gate().seq, 0)
+    self.assertEqual(self.gate().handled, 0)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    # The recovered stream survives a full acknowledgement window (the stale-counter bug closed it
+    # at the first <r/> round and looped the recovery forever).
+    for _ in range(6):
+      rtt = await client.ping(timeout_seconds=2.0)
+      self.assertGreaterEqual(rtt, 0.0)
+    await asyncio.sleep(0.1)
+    self.assertEqual(
+      [transition.state for transition in self.transitions],
+      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    )
+    self.assertTrue(client.is_connected)
+
+
+class CondemnedDrainResidueTest(StreamManagementTestCase):
+  """A drain that closes the stream leaves no counted residue on the replacement stream (verified:
+  the stale entry's acknowledgement reached the wire before SASL authentication)."""
+
+  async def test_condemned_drain_leaves_no_acknowledgement_before_authentication(self) -> None:
+    release = asyncio.Event()
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      await release.wait()
+      # One transport chunk: a complete ping (internally settled) followed by an unterminated
+      # over-allowance stanza. The fatal close latches the stream, so the drain seam never
+      # completes the ping's entry and it must not leak onto the replacement stream.
+      await peer.send(
+        "<iq id='p1' type='get'><ping xmlns='urn:xmpp:ping'/></iq>"
+        f"<message to='probe@srv.unit.test' type='chat'><body>{'x' * 2000}"
+      )
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=500))
+    await client.connect()
+    release.set()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the allowance close never produced the close-and-recover pair",
+    )
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    # The replacement stream authenticated without any stream-management acknowledgement: the dead
+    # drain's entry stayed on the dead stream (the stock write put <a h='1'/> before <auth>).
+    pre_auth = server.pre_auth_client_bytes
+    assert pre_auth is not None
+    self.assertNotIn(b"<a xmlns", pre_auth)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class ResumedPeerAckTest(StreamManagementTestCase):
+  """The <resumed> h is validated before the stock handler resends or reports (verified)."""
+
+  async def test_inconsistent_resumed_h_closes_without_reporting_a_resumed_session(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # The recovery's <resume> is answered with an h claiming far more outstanding stanzas than
+      # the client tracks; a resumed answer carries the logical stream's server-side count, so an
+      # inflated value is exactly the inconsistent shape the close must cover.
+      peer.writer.close()
+
+    server = await self.start_server(post_bind=scripted, resume_answer_h=999)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [
+          ConnectionState.DISCONNECTED,
+          ConnectionState.DISCONNECTED,
+          ConnectionState.RECONNECTED_FRESH,
+        ]
+      ),
+      message="the inconsistent resumed acknowledgement never converged on a fresh stream",
+    )
+    # The transport loss reports its own DISCONNECTED; the resumed stream's close is the second one.
+    self.assertIn("policy-violation", self.transitions[1].reason or "")
+    # The condemned resumed stream was never reported as a session, and the refusal discarded the
+    # resumption identity so the recovery re-enabled SM on a fresh stream.
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_malformed_resumed_h_closes_instead_of_wedging_the_handshake(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # A non-integer h: the library's get_h raises inside the handler where slixmpp swallows it,
+      # which left the resumed handshake permanently unresolved and looped the recovery.
+      peer.writer.close()
+
+    server = await self.start_server(post_bind=scripted, resume_answer_h="x")
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [
+          ConnectionState.DISCONNECTED,
+          ConnectionState.DISCONNECTED,
+          ConnectionState.RECONNECTED_FRESH,
+        ]
+      ),
+      message="the malformed resumed acknowledgement never converged on a fresh stream",
+    )
+    self.assertIn("policy-violation", self.transitions[1].reason or "")
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
 class RejectionCountingTest(StreamManagementTestCase):
   """A rejected stanza counts as handled once its reply settled (docs/20, Inbound XML Admission)."""
 
   async def test_rejected_message_counts_after_the_reply(self) -> None:
+    peers: list[_ScriptedPeer] = []
+
     async def scripted(peer: _ScriptedPeer) -> None:
+      peers.append(peer)
       await self.wait_enabled()
       # Far beyond the test's 200-byte budget: the admission layer replies resource-constraint and
       # the vetoed element must still count as handled at the drain's end. The poll keeps the
       # acknowledgement request in its own drain, so the recorded acks are deterministic.
-      await peer.send(f"<message to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>")
+      await peer.send(
+        f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
+      )
       await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
       await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
 
@@ -319,6 +505,14 @@ class RejectionCountingTest(StreamManagementTestCase):
     await self.wait_for_acks([1, 1])
     self.assertEqual(self.gate().handled, 1)
     self.assertEqual(self.gate().pending_tokens(), ())
+    # The cumulative acknowledgement is queued behind the rejection reply it settles: the reply's
+    # bytes precede the acknowledgement's on the wire (the stock raw write reversed the order, and
+    # a crash between the two writes then lost the reply of a stanza the server stops resending).
+    raw = bytes(peers[0].raw_received)
+    reply_at = raw.find(b"resource-constraint")
+    ack_at = raw.find(b"<a xmlns")
+    self.assertGreaterEqual(reply_at, 0)
+    self.assertLess(reply_at, ack_at)
 
 
 class ResumptionTest(StreamManagementTestCase):
