@@ -43,9 +43,9 @@ from cryptography.x509.oid import NameOID
 _DOMAIN = "srv.unit.test"
 _READ_TIMEOUT_SECONDS = 10.0
 _XML_DECL = "<?xml version='1.0'?>"
-# The close-window hold (``hold_after_footer``): how long a footer-closed managed stream keeps its
-# TCP connection open. The window must outlast the scenario's commit-and-observe beats but stay
-# clearly inside the client's two-second disconnect wait.
+# The assertion-window hold (``hold_after_footer`` / ``hold_after_stream_error``): how long a managed
+# stream whose scripted end has run keeps its TCP connection open. The window must outlast the
+# scenario's commit-and-observe beats but stay clearly inside the client's two-second disconnect wait.
 _HOLD_AFTER_FOOTER_SECONDS = 1.5
 
 _STREAM_HEADER = (
@@ -283,6 +283,13 @@ class FakeXmppServer:
     # the bytes that arrive inside that window. Everything received is appended to the peer's
     # ``raw_received`` like any other read.
     hold_after_footer: bool = False,
+    # When the server reads a stream:error element from the peer (the scenario's own phase sent it,
+    # the managed loop serves it like any other element), hold the TCP connection open for a bounded
+    # window before closing (the peer-stream-error scenarios): slixmpp keeps the stream open after a
+    # peer stream error, so the hold is what gives a leaked post-error write a window to reach the
+    # wire, and the scenario asserts on ``raw_received`` like the footer hold. Without the flag the
+    # element simply ends the scripted session.
+    hold_after_stream_error: bool = False,
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -386,9 +393,12 @@ class FakeXmppServer:
     self.post_bind = post_bind
     self.post_resume = post_resume
     self.hold_after_footer = hold_after_footer
+    self.hold_after_stream_error = hold_after_stream_error
     self.domain = _DOMAIN
     self.host = "127.0.0.1"
     self.port = 0
+    # Type anchor only: start() always replaces this with the generated certificate's path (the
+    # constructor docstring's scenarios read it through the ``client()`` helpers' tls_ca_file).
     self.cert_path = Path("/nonexistent/fake.crt")
     self._temp_dir: Path | None = None
     self._server: asyncio.Server | None = None
@@ -396,18 +406,24 @@ class FakeXmppServer:
     self._bound_localpart = "probe"
 
   async def start(self) -> None:
-    """Start listening on an ephemeral localhost port, generating certificates when TLS is enabled."""
+    """Start listening on an ephemeral localhost port, always generating the server certificate.
+
+    The certificate exists even for plaintext sessions: a client configured for a TLS mode builds
+    its SSL context from ``cert_path`` before any dial (client.py, ``_build_client``), so a
+    nonexistent placeholder path here would fail the connect before the scenario's scripted
+    behavior ever runs — a trap that once made a refusal scenario pass on the wrong error. The TLS
+    contexts only load it when the scenario actually negotiates TLS.
+    """
     if self._server is not None:
       return
     server_ssl: ssl.SSLContext | None = None
-    if self.tls != "none":
-      self._temp_dir = Path(tempfile.mkdtemp(prefix="fake-xmpp-"))
-      self.cert_path = self._temp_dir / "server.crt"
-      key_path = self._temp_dir / "server.key"
-      _generate_self_signed_cert(self.cert_path, key_path, self.domain)
-      if self.tls == "direct":
-        server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server_ssl.load_cert_chain(self.cert_path, key_path)
+    self._temp_dir = Path(tempfile.mkdtemp(prefix="fake-xmpp-"))
+    self.cert_path = self._temp_dir / "server.crt"
+    key_path = self._temp_dir / "server.key"
+    _generate_self_signed_cert(self.cert_path, key_path, self.domain)
+    if self.tls == "direct":
+      server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+      server_ssl.load_cert_chain(self.cert_path, key_path)
     self._server = await asyncio.start_server(self._handle_connection, self.host, 0, ssl=server_ssl)
     self.port = self._server.sockets[0].getsockname()[1]
 
@@ -655,9 +671,13 @@ class FakeXmppServer:
     (unlike the inline admission phases): it waits on the enable event this loop sets, and a phase
     that blocked this loop could never let the loop produce the event it waits for. With
     ``hold_after_footer``, a footer-closed stream keeps the TCP connection open for a bounded window
-    and keeps recording (the constructor comment).
+    and keeps recording (the constructor comment). The stream:error element is only served as an
+    element when the hold flag asks for it: a footer-hold scenario needs the client's own stream
+    error to stay unread so the footer path (with its hold) owns the session's end.
     """
-    names = (b"iq", b"enable", b"resume", b"a", b"r")
+    names: tuple[bytes, ...] = (b"iq", b"enable", b"resume", b"a", b"r")
+    if self.hold_after_stream_error:
+      names = (*names, b"stream:error")
     try:
       while True:
         name, block = await peer.take_element(names)
@@ -721,6 +741,15 @@ class FakeXmppServer:
               phase = asyncio.create_task(self.post_resume(peer), name="fake-sm-post-resume")
               self._tasks.add(phase)
               phase.add_done_callback(self._tasks.discard)
+        elif name == b"stream:error":
+          # The peer condemned the stream with a stream error (XEP-0198: the SM session dies with
+          # it). The scripted session ends here — the element's sender decides what follows on its
+          # own side. With the hold flag the connection stays open for the assertion window first,
+          # so a leaked post-error client write lands in raw_received (the constructor comment).
+          if self.hold_after_stream_error:
+            await self._hold_open(peer)
+          peer.writer.close()
+          raise ConnectionError("fake server's scripted stream error ended the session")
         else:
           raise AssertionError(f"fake server read an unexpected element {name!r}")
     except ConnectionError as exc:
@@ -729,13 +758,17 @@ class FakeXmppServer:
       # The close-window hold (constructor comment): the client sent its stream error and footer and
       # is waiting for the peer's close, so reads continue and everything that arrives inside the
       # window lands in raw_received for the scenario's assertions.
-      loop = asyncio.get_running_loop()
-      deadline = loop.time() + _HOLD_AFTER_FOOTER_SECONDS
-      while loop.time() < deadline:
-        try:
-          chunk = await asyncio.wait_for(peer.reader.read(4096), timeout=0.2)
-        except TimeoutError:
-          continue
-        if not chunk:
-          return
-        peer.raw_received += chunk
+      await self._hold_open(peer)
+
+  async def _hold_open(self, peer: _ScriptedPeer) -> None:
+    """Keep reading a held-open connection into ``raw_received`` for the assertion window."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _HOLD_AFTER_FOOTER_SECONDS
+    while loop.time() < deadline:
+      try:
+        chunk = await asyncio.wait_for(peer.reader.read(4096), timeout=0.2)
+      except TimeoutError:
+        continue
+      if not chunk:
+        return
+      peer.raw_received += chunk

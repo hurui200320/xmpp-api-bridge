@@ -471,9 +471,11 @@ class AdmissionClientXMPP(ClientXMPP):
   def stream_close_latched(self) -> bool:
     """Whether a stream-error close already ran for the current stream (module docstring).
 
-    Package-internal read seam for the stream-management client subclass: after the latch, nothing
-    may follow the stream error on the wire, so the gate's drain completion (which can emit a
-    cumulative acknowledgement) must not run for that drain.
+    Package-internal read seam for the stream-management client subclass's ``data_received`` branch:
+    after the latch, nothing may follow the stream error on the wire, so the drain's gate completion
+    must not run and the resumption state is discarded with the stream (stream_management.py). The
+    gate's own write paths read the gate's condemnation flag instead, which every latching close
+    sets through ``discard_resumption_state``.
     """
     return self._closing
 

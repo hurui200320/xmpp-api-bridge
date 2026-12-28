@@ -71,6 +71,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     resume_gate: bool = False,
     unsolicited_resumed_before_auth: bool = False,
     hold_after_footer: bool = False,
+    hold_after_stream_error: bool = False,
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
     post_resume: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
@@ -87,6 +88,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       resume_gate=resume_gate,
       unsolicited_resumed_before_auth=unsolicited_resumed_before_auth,
       hold_after_footer=hold_after_footer,
+      hold_after_stream_error=hold_after_stream_error,
       post_bind=post_bind,
       post_resume=post_resume,
     )
@@ -969,10 +971,10 @@ class ResumptionTest(StreamManagementTestCase):
     client = self.client(server, tls_mode=TlsMode.STARTTLS)
     await client.connect()
     # The recovery's second transport never authenticated (no mechanisms were advertised on it): the
-    # pre-resume guard withholds the resume round exactly like the transport-TLS refusal, so the
-    # unauthenticated transport never receives the resumption token; the stream falls through to a
-    # fresh enable and the establishment guard refuses it, and the retry converges on the next,
-    # valid session instead of re-resuming into the same refusal.
+    # pre-resume guard withholds the resume round exactly like the transport-TLS refusal and ends the
+    # stream with the condemned-stream close, so the unauthenticated transport never receives the
+    # resumption token and never reaches a fresh enable; the retry converges on the next, valid
+    # session instead of re-resuming into the same refusal.
     await self.wait_until(
       lambda: bool(self.transitions) and self.transitions[-1].state is ConnectionState.RECONNECTED_FRESH,
       message="the refused resumption never converged on a fresh stream",
@@ -1120,9 +1122,14 @@ class UnsolicitedResumedTest(StreamManagementTestCase):
   async def test_unsolicited_resumed_on_a_plaintext_transport_is_refused(self) -> None:
     server = await self.start_server(tls="none", unsolicited_resumed_before_auth=True)
     client = self.client(server, tls_mode=TlsMode.STARTTLS)
-    with self.assertRaises(XmppTlsError):
+    with self.assertRaises(XmppTlsError) as caught:
       await client.connect(timeout_seconds=5.0)
-    # No session was reported and the failed attempt was torn down completely.
+    # The refusal is the resumed-stream guard's own (client.py), not an earlier failure: the message
+    # names the guard, and the connect reached the feature round (the server accepted one session
+    # and its unsolicited <resumed/> was dispatched). The certificate always exists (fake_xmpp_server
+    # start()), so an unusable trust configuration can no longer satisfy this assertion vacuously.
+    self.assertIn("resumed the stream without transport TLS", str(caught.exception))
+    self.assertEqual(server.connections, 1)
     self.assertFalse(client.is_connected)
 
   async def test_unsolicited_resumed_without_authentication_is_refused(self) -> None:
@@ -1191,3 +1198,124 @@ class ServerStreamErrorTest(StreamManagementTestCase):
     await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
+
+
+class PeerStreamErrorAckTest(StreamManagementTestCase):
+  """Nothing may follow a peer-sent <stream:error> on the wire (issue #16 review fixes).
+
+  The gate's condemnation flag (stream_management.py, ``_condemned``) covers the peer's stream error
+  the same way as the wrapper's own closes: the drain that carried the error completes nothing, a
+  commit inside the window is a typed no-op, and no acknowledgement is written. slixmpp keeps the
+  stream open after a peer stream error, so the scenarios hold the connection open after the error
+  (the fake server's ``hold_after_stream_error``) — a leaked write would reach the wire and land in
+  the peer's recorded bytes (verified before the fix).
+  """
+
+  async def test_the_condemned_drain_completes_nothing_and_writes_no_acknowledgement(self) -> None:
+    peers: list[_ScriptedPeer] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      peers.append(peer)
+      await self.wait_enabled()
+      # One transport chunk: the ping is internally settled at the drain's end, and the stream error
+      # condemns the stream inside the same drain — the drain seam must not complete its entry.
+      await peer.send(
+        "<iq id='p1' type='get'><ping xmlns='urn:xmpp:ping'/></iq>"
+        "<stream:error><conflict xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error>"
+      )
+
+    server = await self.start_server(post_bind=scripted, hold_after_stream_error=True)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      # enabled_in guards the pre-negotiation state, where sm_id is None for the wrong reason.
+      lambda: self.gate().enabled_in and self.gate().sm_id is None,
+      message="the peer's stream error never discarded the resumption state",
+    )
+    # A window in which an unsuppressed drain-seam write would have reached the wire (the hold keeps
+    # the transport open; slixmpp does not close a stream on a peer stream error on its own).
+    await asyncio.sleep(0.5)
+    self.assertNotIn(b"<a xmlns", bytes(peers[0].raw_received))
+    # The condemned stream never resumes; the recovery lands on a fresh stream that works.
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the condemned stream never converged on a fresh stream",
+      timeout_seconds=10.0,
+    )
+    self.assertEqual(server.sm_resume_requests, [])
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_a_commit_inside_the_peer_error_window_is_a_typed_no_op(self) -> None:
+    peers: list[_ScriptedPeer] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      peers.append(peer)
+      await self.wait_enabled()
+      # The message's entry stays pending across the stream error; the publication path's late
+      # completion lands inside the condemned window.
+      await peer.send(
+        "<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>one</body></message>"
+        "<stream:error><conflict xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error>"
+      )
+
+    server = await self.start_server(post_bind=scripted, hold_after_stream_error=True)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      # enabled_in guards the pre-negotiation state, where sm_id is None for the wrong reason.
+      lambda: self.gate().enabled_in and self.gate().sm_id is None,
+      message="the peer's stream error never discarded the resumption state",
+    )
+    tokens = self.gate().pending_tokens()
+    self.assertEqual(len(tokens), 1)
+    self.assertFalse(client.mark_stanza_handled(tokens[0]))
+    self.assertEqual(self.gate().handled, 0)
+    await asyncio.sleep(0.5)  # a window in which an unsuppressed commit write would have reached the wire
+    self.assertNotIn(b"<a xmlns", bytes(peers[0].raw_received))
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the condemned stream never converged on a fresh stream",
+      timeout_seconds=10.0,
+    )
+    self.assertEqual(server.sm_resume_requests, [])
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class PluginLifecycleTest(StreamManagementTestCase):
+  """``plugin_end`` removes exactly what ``plugin_init`` registered (the handler-symmetry seam).
+
+  Production never disables the plugin (the wrapper's clients live until they are discarded), so
+  this white-box scenario is the hook's only driver: after ``plugin_end``, a ``stream_error`` event
+  no longer reaches the gate's handler and the resumption state survives untouched.
+  """
+
+  async def test_plugin_end_unregisters_the_peer_stream_error_handler(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    gate = self.gate()
+    gate.plugin_end()
+    # The handler is gone: the event fires into no gate handler, so the state survives. The sentinel
+    # goes through the plugin's config store (the attribute reads resolve through it), because the
+    # library's config-backed attributes are typed by their default values. The client is discarded
+    # right after (a plugin whose lifecycle ended cannot serve a stream), so the mutation stays
+    # confined to this scenario's teardown path.
+    gate.config["sm_id"] = "kept"
+    self.inner_client().event("stream_error", object())
+    self.assertEqual(gate.sm_id, "kept")
+    await client.disconnect()

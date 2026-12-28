@@ -219,7 +219,11 @@ entries, and the strict peer-`h` validation) measured 61.23% with `xmpp/stream_m
 round on refused transports, the resumption-window counter resync, and the peer-`h` decimal-length
 bound) measured 61.39% with `xmpp/stream_management.py` at 82.88% — the pre-resume guard, the resync
 and the oversized-`h` branches have no real-server driver and stay unit-covered — raising the
-threshold to 61.3%.
+threshold to 61.3%. The condemned-stream review fix (the gate's `_condemned` flag replacing the
+admission-latch reads, so a peer-sent `<stream:error>` and a refused establishment write no
+acknowledgement either) re-measured 61.54% with `xmpp/stream_management.py` at 83.55% — the
+condemned-drain and refused-establishment branches still have no real-server driver and stay
+unit-covered — raising the threshold to 61.5%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.

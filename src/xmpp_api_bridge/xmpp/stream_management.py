@@ -15,10 +15,10 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   the current durable prefix (the wrapper's ``send_ack`` reads the gate-advanced counter), and a
   completion that unblocks the prefix later emits exactly one cumulative acknowledgement. The
   acknowledgement is written only while the inbound direction is negotiated on the current stream
-  and the stream's error close has not run — a dead stream's counter must never reach a replacement
+  and the stream is not condemned — a dead stream's counter must never reach a replacement
   transport during its feature negotiation, and nothing may follow a stream error on the wire
-  (docs/20, Inbound XML Admission), so a completion landing inside a condemned stream's close window
-  is a typed ``False`` no-op — and the acknowledgement is queued through the client's send path, so
+  (docs/20, Inbound XML Admission), so a completion or commit landing inside a condemned stream's
+  window is a typed no-op — and the acknowledgement is queued through the client's send path, so
   it reaches the wire after the rejection and protocol replies whose settlement it reports.
 - Completion is classified at enqueue time. Handling that completes inside the XMPP layer — protocol
   IQ answers (30-NATS-RPC.md, IQ Handling: internal exchanges never produce NATS events) and rejected
@@ -53,7 +53,8 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   recovery after a condemned stream (verified). A fresh ``<enabled>`` then starts both sides at zero
   and drops every entry of the dead stream — including the entries a condemned stream's final drain
   left unresolved: the drain seam completes entries only while the inbound direction is negotiated
-  on the current stream, so no drain of the replacement stream completes them before the reset, and
+  on the current stream and the stream is not condemned, so no drain of the replacement stream
+  completes them before the reset, and
   a condemned stream never resumes anyway (its stream-error close discards the resumption state, see
   the client subclass's ``data_received`` seam below). A successful ``<resumed>`` drops the pre-loss
   pending entries (the server redelivers everything after the ``h`` the client reported in
@@ -81,7 +82,13 @@ resume round itself is pre-empted on a transport that cannot pass the
 establishment guards (transport TLS when configured, the per-stream authentication fact) so the
 security-sensitive ``<resume previd=...>`` token and the unacknowledged-queue resend it triggers
 never reach a transport the wrapper would refuse, and a refused establishment discards the state as
-well so a rejected stream cannot be re-resumed into the same refusal in a loop. A clean
+well so a rejected stream cannot be re-resumed into the same refusal in a loop. Every discard also
+condemns the gate for the current stream (``discard_resumption_state``, ``_condemned``): the drain
+that carried the condemnation completes nothing, a late commit is a typed ``False``, and an
+acknowledgement request is not answered until the establishment that follows resets the gate
+(``_gate_reset``) — a peer that keeps the transport open after its stream error, and the abort
+window of a refused establishment, are covered by the same flag (docs/20, Inbound XML Admission).
+A clean
 server-initiated end of stream involves no stream error, keeps the state, and the server answers the
 recovery's ``<resume>`` with ``<failed>`` before the fresh enable (docs/10-XMPP-Roadmap.md, Phase 0).
 
@@ -193,6 +200,14 @@ class PublicationAwareStreamManagement(XEP_0198):
     # and the server redelivers exactly the stanzas past that h, so ``_handle_resumed`` resyncs the
     # counter to this snapshot and the redelivered copies re-earn the count.
     self._resume_sent_h: int | None = None
+    # The condemned-stream flag (module docstring, Resumption and the logical stream): set by
+    # ``discard_resumption_state``, cleared by the establishment that resets the gate. While it
+    # holds, nothing may follow the stream error on the wire (docs/20, Inbound XML Admission): the
+    # drain seam completes nothing, a commit is a typed ``False``, and an acknowledgement request is
+    # not answered. The flag is the gate's single source for that rule — every path that latches the
+    # admission layer's close (admission.py, ``_closing``) funnels through the same discard, so the
+    # gate reads its own flag instead of the layer's latch.
+    self._condemned = False
 
   def _handle_incoming(self, stanza: StanzaBase) -> StanzaBase:
     """Replace the stock filter: no automatic advancement, only gate enqueue (module docstring).
@@ -223,7 +238,14 @@ class PublicationAwareStreamManagement(XEP_0198):
       self._gate_unsettled.append(entry)
 
   def _gate_reset(self) -> None:
-    """Drop every pending entry with the stream transition that owns the reset (module docstring)."""
+    """Drop every pending entry with the stream transition that owns the reset (module docstring).
+
+    The establishment that resets the gate also ends the previous stream's condemnation: a fresh
+    ``<enabled>`` or a successful ``<resumed>`` starts a stream whose acknowledgements may flow
+    again, and the ``session_end`` a failed resumption fires precedes the fresh enable that follows
+    it on the same stream.
+    """
+    self._condemned = False
     self._gate_queue.clear()
     self._gate_entries.clear()
     self._gate_unsettled.clear()
@@ -239,12 +261,15 @@ class PublicationAwareStreamManagement(XEP_0198):
     bounded gap and its consequences (docs/99-TODO.md, "Publication-Aware Gate Completes
     Coroutine-Answered IQs Before Their Reply Is Queued"). The prefix advance emits the cumulative
     acknowledgement when it moved. The seam only completes entries while the inbound direction is
-    negotiated on the current stream: the drains of a replacement stream before its
-    ``<enabled>``/``<resumed>`` leave a condemned stream's unresolved entries alone, so the
-    establishment's gate reset drops them instead of a later drain completing them into the dead
-    session's counter (module docstring, stream transitions).
+    negotiated on the current stream and the stream is not condemned: the drains of a replacement
+    stream before its ``<enabled>``/``<resumed>`` leave a condemned stream's unresolved entries
+    alone, so the establishment's gate reset drops them instead of a later drain completing them
+    into the dead session's counter, and a condemned drain — its own stream-error close, the stock
+    framing-violation close, a peer-sent ``<stream:error>``, or a refused establishment — completes
+    nothing, because nothing may follow a stream error on the wire (docs/20, Inbound XML Admission;
+    module docstring, Resumption and the logical stream).
     """
-    if not self.enabled_in:
+    if not self.enabled_in or self._condemned:
       return
     while self._gate_unsettled:
       self._gate_unsettled.popleft().completed = True
@@ -258,9 +283,12 @@ class PublicationAwareStreamManagement(XEP_0198):
     prefix advance, its stream ended, or the token belongs to another gate instance (a previous
     wrapper client's gate: every connect builds a fresh client whose sequences restarted at zero, so
     the identity check is what keeps a late completion from ever resolving there). The same refusal
-    applies while the stream's error close has run: nothing may follow a stream error on the wire
-    (docs/20, Inbound XML Admission), so a commit landing inside a condemned stream's close window
-    is a typed no-op that never advances the dead counter. A commit landing inside the resumption
+    applies while the stream is condemned (``discard_resumption_state``): nothing may follow a
+    stream error on the wire (docs/20, Inbound XML Admission), so a commit landing inside a
+    condemned stream's window — its own stream-error close, the framing-violation latch, a
+    peer-sent ``<stream:error>``, or a refused establishment — is a typed no-op that never advances
+    the dead counter, and it stays refused until the establishment that follows resets the gate. A
+    commit landing inside the resumption
     window (after the ``<resume>`` request was sent, before its answer) advances the counter past
     the request's h, and the ``<resumed>`` answer resyncs the counter to that h: the server
     redelivers the covered stanzas and their fresh entries re-earn the count, so the credit can
@@ -268,7 +296,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     ``False`` result never touches the live counter, so a late completion callback cannot
     acknowledge into a replacement stream or client (docs/10-XMPP-Roadmap.md, Phase 0).
     """
-    if token.gate_id != self._gate_id or cast("StreamManagementClientXMPP", self.xmpp).stream_close_latched:
+    if token.gate_id != self._gate_id or self._condemned:
       return False
     entry = self._gate_entries.get(token.sequence)
     if entry is None:
@@ -291,15 +319,26 @@ class PublicationAwareStreamManagement(XEP_0198):
     )
 
   def discard_resumption_state(self) -> None:
-    """Forget the SM session identity so no later connection attempts a resumption (module docstring).
+    """Forget the SM session identity and condemn the current stream (module docstring).
 
-    The pending entries and the counters are left to the library's own transition handling: the
-    stream is being condemned, its ``disconnected`` event disables the counted directions, and the
-    establishment that follows resets whatever the dead stream left. The resumption window's
-    snapshot dies with the state: no ``<resumed>`` can answer a request that was never sent.
+    Every caller owns a condemned stream: the wrapper's stream-error closes (``close_stream_with_error``),
+    the stock framing-violation close surfaced through the admission layer's close latch, a
+    peer-sent ``<stream:error>`` (the server destroys the SM session together with the stream,
+    XEP-0198), and a refused establishment (client.py). The condemnation flag this sets is what
+    keeps the rule visible to the gate's own write paths while the state around them winds down:
+    the drain seam of the condemned drain completes nothing, a late commit is a typed ``False``, and
+    an acknowledgement request is not answered — nothing may follow a stream error on the wire
+    (docs/20, Inbound XML Admission), and a stream the wrapper is refusing must not carry the
+    counter's acknowledgements either. The flag holds until the establishment that follows resets
+    the gate (``_gate_reset``). The pending entries and the counters are left to the library's own
+    transition handling: the stream is being condemned, its ``disconnected`` event disables the
+    counted directions, and the establishment resets whatever the dead stream left. The resumption
+    window's snapshot dies with the state: no ``<resumed>`` can answer a request that was never
+    sent.
     """
     self.sm_id = None
     self._resume_sent_h = None
+    self._condemned = True
 
   def _on_peer_stream_error(self, event: object) -> None:
     """Drop the resumption state when the peer ends the stream with a stream error (module docstring).
@@ -308,7 +347,8 @@ class PublicationAwareStreamManagement(XEP_0198):
     basexmpp ``_handle_stream_error``) and touches the xep_0198 state nowhere else on that path, so
     this is the one close seam the plugin owns itself. XEP-0198: a stream terminated by a stream
     error is not resumable, and the same rule as ``close_stream_with_error`` (module docstring,
-    Resumption and the logical stream) applies.
+    Resumption and the logical stream) applies — including the condemnation, so the drain that
+    carried the error and any commit landing before the transport dies write nothing.
     """
     _LOGGER.info("discarding XEP-0198 resumption state after the peer's stream error")
     self.discard_resumption_state()
@@ -340,17 +380,18 @@ class PublicationAwareStreamManagement(XEP_0198):
     next ``<enabled>``/``<resumed>`` the gate still holds the dead stream's counter, and the stock
     write would put its acknowledgement onto a replacement transport during feature negotiation —
     before authentication, on a stream that has not negotiated SM at all (verified). The same
-    suppression applies after the stream's error close (``stream_close_latched``): nothing may
-    follow a stream error on the wire (docs/20, Inbound XML Admission), so neither the drain seam's
-    prefix advance nor a commit inside the close window may write an acknowledgement onto the
-    condemned transport. The acknowledgement is also queued through the client's send path instead
-    of the stock raw write:
+    suppression applies while the stream is condemned (``_condemned``): nothing may follow a stream
+    error on the wire (docs/20, Inbound XML Admission), so neither the drain seam's prefix advance,
+    a commit inside the condemned window, nor an acknowledgement request that arrives after the
+    error may write an acknowledgement — the flag covers the wrapper's own closes, the stock
+    framing-violation close, a peer-sent ``<stream:error>`` whose transport the server may keep open,
+    and a refused establishment. The acknowledgement is also queued through the client's send path
+    instead of the stock raw write:
     the send queue orders it after the rejection and protocol replies whose settlement it reports,
     where ``send_raw`` let a crash between the two writes lose the reply while the server had
     already stopped redelivering the stanza (docs/20, Inbound XML Admission).
     """
-    client = cast("StreamManagementClientXMPP", self.xmpp)
-    if not self.enabled_in or client.stream_close_latched:
+    if not self.enabled_in or self._condemned:
       return
     if not self.xmpp.transport:  # pyright: ignore[reportUnknownMemberType] — the stock guard, on the untyped client seam
       return
@@ -547,12 +588,13 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
     gate = stream_management_gate(self)
     if self.stream_close_latched:
       # The latch covers every stream-error close of this stream: the wrapper's own closes already
-      # discarded the resumption state in close_stream_with_error (idempotent here), and the stock
+      # condemned the gate in close_stream_with_error (idempotent here), and the stock
       # framing-violation close — which the admission layer surfaces through the same latch without
-      # a close of its own — gets the discard now, so a condemned stream never attempts a
-      # resumption whose session the server destroyed with the stream error (docs/20, Inbound XML
-      # Admission). Nothing may follow the stream error on the wire, so the drain's entries stay
-      # unresolved and the establishment that follows resets the gate (module docstring).
+      # a close of its own — gets the discard (and with it the condemnation) now, so a condemned
+      # stream never attempts a resumption whose session the server destroyed with the stream error
+      # (docs/20, Inbound XML Admission). Nothing may follow the stream error on the wire, so the
+      # drain's entries stay unresolved and the establishment that follows resets the gate (module
+      # docstring); the gate's write paths read the condemnation flag, not this latch.
       gate.discard_resumption_state()
       return
     # The drain's internally settled handling is settled: the admission replies (if any) are
