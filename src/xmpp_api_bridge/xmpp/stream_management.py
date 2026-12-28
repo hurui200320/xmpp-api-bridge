@@ -72,10 +72,12 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
 Resumption and the logical stream: the library keeps ``sm_id`` and the counters across a transport
 loss (``end_session_on_disconnect`` is False once SM is enabled, so ``session_end`` does not fire),
 which is what makes the wrapper's same-client recovery (keepalive.py) able to resume. Three wrapper
-decisions bound that state: an admission-owned or inconsistent-acknowledgement stream error discards
-the resumption state (docs/20, Inbound XML Admission: a condemned stream does not attempt
-resumption; the stock framing-violation close is covered too, through the client subclass's
-``data_received`` seam), the resume round itself is pre-empted on a transport that cannot pass the
+decisions bound that state: an admission-owned, inconsistent-acknowledgement, or peer-sent stream
+error discards the resumption state (docs/20, Inbound XML Admission: a condemned stream does not
+attempt resumption; the stock framing-violation close is covered too, through the client subclass's
+``data_received`` seam, and a peer-sent ``<stream:error>`` — the server destroys the SM session
+together with the stream, XEP-0198 — through the gate's own ``stream_error`` event handler), the
+resume round itself is pre-empted on a transport that cannot pass the
 establishment guards (transport TLS when configured, the per-stream authentication fact) so the
 security-sensitive ``<resume previd=...>`` token and the unacknowledged-queue resend it triggers
 never reach a transport the wrapper would refuse, and a refused establishment discards the state as
@@ -163,6 +165,12 @@ class PublicationAwareStreamManagement(XEP_0198):
 
   def plugin_init(self) -> None:
     super().plugin_init()
+    # A peer-sent <stream:error> destroys the SM session together with the stream (XEP-0198), so the
+    # resumption state is dropped with it (module docstring, Resumption and the logical stream) — the
+    # wrapper's own stream-error closes discard it through close_stream_with_error, and the stock
+    # framing-violation close through the client subclass's data_received seam; this handler covers
+    # the one close the library performs on its own, with no wrapper seam in between.
+    self.xmpp.add_event_handler("stream_error", self._on_peer_stream_error)
     # The gate instance's identity (values.py, InboundStanzaToken): one per slixmpp client, so a
     # token of a dead client's gate can never resolve against a replacement client's entries whose
     # sequences restarted at zero.
@@ -292,6 +300,22 @@ class PublicationAwareStreamManagement(XEP_0198):
     """
     self.sm_id = None
     self._resume_sent_h = None
+
+  def _on_peer_stream_error(self, event: object) -> None:
+    """Drop the resumption state when the peer ends the stream with a stream error (module docstring).
+
+    The library fires ``stream_error`` for a peer-sent ``<stream:error>`` element (slixmpp 1.18,
+    basexmpp ``_handle_stream_error``) and touches the xep_0198 state nowhere else on that path, so
+    this is the one close seam the plugin owns itself. XEP-0198: a stream terminated by a stream
+    error is not resumable, and the same rule as ``close_stream_with_error`` (module docstring,
+    Resumption and the logical stream) applies.
+    """
+    _LOGGER.info("discarding XEP-0198 resumption state after the peer's stream error")
+    self.discard_resumption_state()
+
+  def plugin_end(self) -> None:
+    super().plugin_end()  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+    self.xmpp.del_event_handler("stream_error", self._on_peer_stream_error)
 
   def _advance_prefix(self) -> None:
     """Advance the counter to the longest completed prefix and report the move (module docstring)."""
@@ -512,8 +536,9 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
   negotiates stream management, so the extension changes nothing for a server that never offers the
   feature. The drain seam completes the internally settled entries of each ``data_received`` drain
   (module docstring), and every stream-error close discards the resumption state: the wrapper's own
-  closes through ``close_stream_with_error``, and the stock framing-violation close through the
-  close latch this subclass observes after the admission layer sets it (docs/20, Inbound XML
+  closes through ``close_stream_with_error``, the stock framing-violation close through the
+  close latch this subclass observes after the admission layer sets it, and a peer-sent
+  ``<stream:error>`` through the gate's own event handler (docs/20, Inbound XML
   Admission: a condemned stream does not attempt resumption).
   """
 

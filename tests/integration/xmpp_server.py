@@ -6,9 +6,10 @@ compose_stack.py. This module adds the XMPP-specific readiness probe and
 account provisioning.
 
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
-DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
-connect_client, disconnect_and_wait, settle_server_caps_verification,
-caps_verstring_for_current_jid, probe_login, TestXmppServer, get_test_server.
+DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, SMACKS_HIBERNATION_SECONDS,
+load_accounts, build_ssl_context, connect_client, disconnect_and_wait,
+settle_server_caps_verification, caps_verstring_for_current_jid, probe_login,
+TestXmppServer, get_test_server.
 """
 
 import asyncio
@@ -31,6 +32,12 @@ DOMAIN = "xmpp.test"
 HOST = "127.0.0.1"
 STARTTLS_PORT = 5222
 DIRECT_TLS_PORT = 5223
+
+# The XEP-0198 hibernation window the shared stack configures (`smacks_hibernation_time` in
+# tests/xmpp_server/prosody.cfg.lua): failed-resumption scenarios wait the hibernated session out,
+# and the recovery scenarios must land their <resume> inside the window, so the tests derive their
+# waits from this constant instead of silently copying the server's value.
+SMACKS_HIBERNATION_SECONDS = 5.0
 
 LOGIN_TIMEOUT_SECONDS = 30.0
 _DISCONNECT_TIMEOUT_SECONDS = 5.0

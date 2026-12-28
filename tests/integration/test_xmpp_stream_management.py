@@ -36,6 +36,7 @@ from .xmpp_server import (
   DOMAIN,
   HOST,
   LOGIN_TIMEOUT_SECONDS,
+  SMACKS_HIBERNATION_SECONDS,
   STARTTLS_PORT,
   build_ssl_context,
   connect_client,
@@ -202,6 +203,9 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.mark_stanza_handled(token))
     self.assertTrue(client.mark_stanza_handled(first_token))
     handled_after_first = gate.handled
+    # Sequences grow monotonically per gate (the reset drops entries but not the counter), so any
+    # post-resumption entry carries a sequence outside this pre-loss set.
+    pre_loss_sequences = {token.sequence for token in gate.pending_tokens()}
     peer.send_raw(f"<message to='{target}' type='chat'><body>blocked</body></message>")
     blocked_token = await self.wait_for_new_pending_token(gate, before)
     self.assertEqual(gate.handled, handled_after_first)
@@ -220,17 +224,22 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(resumed.session.stream_epoch, session.stream_epoch)
     self.assertEqual(resumed.session.bound_jid, session.bound_jid)
     # The committed message was claimed by the cumulative acknowledgement and is not redelivered;
-    # the blocked one comes back as a fresh pending entry of the resumed stream.
-    await self.wait_until(lambda: len(gate.pending_tokens()) == 1, message="the blocked message was never redelivered")
-    redelivered = gate.pending_tokens()[0]
+    # the blocked one comes back as a fresh pending entry of the resumed stream. Unrelated
+    # publication-backed stanzas may share the queue (the capture helper's docstring), so the
+    # scenario identifies its stanza by sequence instead of assuming a single-entry queue.
+    redelivered = await self.wait_for_new_pending_token(gate, pre_loss_sequences)
     self.assertNotEqual(redelivered.sequence, blocked_token.sequence)
     # The old tokens no longer resolve: their entries were dropped with the dead transport.
     self.assertFalse(client.mark_stanza_handled(first_token))
     self.assertFalse(client.mark_stanza_handled(blocked_token))
-    # The gate still works end to end on the resumed stream: the redelivered entry is the only
-    # unclaimed position, so the commit advances the cumulative counter by exactly one.
-    self.assertTrue(client.mark_stanza_handled(redelivered))
-    self.assertEqual(gate.handled, handled_after_first + 1)
+    # The gate still works end to end on the resumed stream: completing every pending entry moves
+    # the durable prefix across all of them (the queue may also carry internally completed
+    # entries behind them, which the prefix covers without being listed as pending).
+    pending = gate.pending_tokens()
+    self.assertIn(redelivered.sequence, {token.sequence for token in pending})
+    for token in pending:
+      self.assertTrue(client.mark_stanza_handled(token))
+    self.assertGreaterEqual(gate.handled, handled_after_first + len(pending))
 
   async def test_failed_resumption_allocates_a_fresh_epoch_with_clean_old_stream_state(self) -> None:
     server = get_test_server()
@@ -246,13 +255,13 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     assert first_sm_id is not None
     # The recovery must not land while the server's hibernated session is alive: the relay's
     # accepting socket pauses BEFORE the transport loss (the recovery's connect attempts fail at
-    # TCP level and back off), and stays paused for twice the stack's smacks_hibernation_time (5s
-    # in tests/xmpp_server/prosody.cfg.lua), so the expiry is decided by the server's timer and not
-    # by scheduling slack: a Prosody that processes the EOF late must not find the hibernated
-    # session alive when the recovery's resume lands.
+    # TCP level and back off), and stays paused for twice the stack's hibernation window
+    # (SMACKS_HIBERNATION_SECONDS, mirroring tests/xmpp_server/prosody.cfg.lua), so the expiry is
+    # decided by the server's timer and not by scheduling slack: a Prosody that processes the EOF
+    # late must not find the hibernated session alive when the recovery's resume lands.
     relay.pause_accepting()
     relay.abort_sessions()
-    await asyncio.sleep(10.0)
+    await asyncio.sleep(2 * SMACKS_HIBERNATION_SECONDS)
     await relay.resume_accepting()
     # The recovery's resume request now finds no session and Prosody answers <failed/>: the
     # wrapper re-establishes a fresh stream (a new bound resource, a new epoch, clean gate state).

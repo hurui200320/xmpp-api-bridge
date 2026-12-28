@@ -330,9 +330,11 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # attempt loop in its rescheduled backoff with no transport at all: the probe loop keeps its
     # cadence, every probe finds no stream, and no recovery request is stacked onto the one the
     # disconnected handler already started. Reopening the listener lets the pending backoff land
-    # the resumed session, which answers probes again. The paused window stays well inside the
-    # stack's smacks_hibernation_time (tests/xmpp_server/prosody.cfg.lua), so the server-side SM
-    # session is still alive when the backoff lands and the resumption succeeds (issue #16).
+    # the resumed session, which answers probes again. The pause stays well under the first backoff
+    # step (1s), so the recovery's second attempt lands ~1s after the loss — inside the stack's
+    # hibernation window (SMACKS_HIBERNATION_SECONDS, tests/xmpp_server/prosody.cfg.lua) — where the
+    # server-side SM session is still alive and the resumption succeeds (issue #16). A longer pause
+    # would push the landing attempt onto the 3s backoff step, against the hibernation deadline.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -356,7 +358,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
         lambda: any(transition.state is ConnectionState.DISCONNECTED for transition in self.transitions),
         message="the loss transition",
       )
-      await asyncio.sleep(1.0)
+      # A probe cadence (0.1s) of pause still logs several no-stream probes while the recovery's
+      # connection attempts back off.
+      await asyncio.sleep(0.3)
     self.assertTrue(any("found no stream" in line for line in logs.output))
     await relay.resume_accepting()
     await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")

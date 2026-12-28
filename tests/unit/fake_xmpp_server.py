@@ -263,6 +263,11 @@ class FakeXmppServer:
     resume_answer_h: int | str | None = None,
     resume_omit_h: bool = False,
     resume_gate: bool = False,
+    # The unsolicited-<resumed/> scenarios (issue #16 review): the element rides the feature round
+    # that precedes SASL in one write, so the client dispatches it before any authentication ran —
+    # no <resume> was ever requested — and the resumed-stream establishment guards (client.py,
+    # on_session_resumed) must refuse it as the fail-loud backstop.
+    unsolicited_resumed_before_auth: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
@@ -344,6 +349,7 @@ class FakeXmppServer:
     self.resume_gate = resume_gate
     self.resume_read = asyncio.Event()
     self.release_resume = asyncio.Event()
+    self.unsolicited_resumed_before_auth = unsolicited_resumed_before_auth
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
     self.sm_resume_requests: list[str] = []
@@ -492,7 +498,18 @@ class FakeXmppServer:
       )
       if advertise:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
+      if self.unsolicited_resumed_before_auth:
+        # The unsolicited-<resumed/> scenarios (issue #16 review): the element rides the feature
+        # round that precedes SASL in one write, so the client dispatches it before any
+        # authentication ran — no <resume> was ever requested — and the resumed-stream
+        # establishment guards (client.py, on_session_resumed) must refuse it as the fail-loud
+        # backstop.
+        features = features + f"<resumed xmlns='{_SM_NAMESPACE}' h='0'/>"
       await self._send_prolog(peer, header, features)
+      if self.unsolicited_resumed_before_auth:
+        # The refusal closes the client's transport during feature negotiation, so the scripted
+        # session ends here (the SASL round below would only wait out its read timeout).
+        raise ConnectionError("fake server sent an unsolicited <resumed/> as scripted")
       if self.pre_bind is not None:
         await self.pre_bind(peer)
       if advertise:

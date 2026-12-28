@@ -83,7 +83,8 @@ Establishes a resilient C2S connection before handling chat traffic.
   resumption requested and adapts it inside the `xmpp/` package (issue #16): the library's stock inbound filter counts
   every stanza as handled the moment it parses, which would claim a stanza before the publication contract of
   20-NATS-Producer.md completes, so the wrapper suppresses that automatic advancement and owns the cumulative handled
-  counter through a publication-aware gate. The gate records every admitted stanza in arrival order and advances the
+  counter through a publication-aware gate. The gate records every counted stanza — admitted or admission-rejected —
+  in arrival order and advances the
   counter only to the longest completed prefix: a stanza-backed event is marked handled only after its JetStream
   `PubAck`, while handling that completes inside the XMPP layer (protocol IQ answers, rejected stanzas once their
   error reply has been issued or dropped) completes at its own point in the same order. An inbound `<r/>` is answered
@@ -103,15 +104,16 @@ Establishes a resilient C2S connection before handling chat traffic.
   `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated
   into its replacement — a late completion for dropped work is a typed no-op that never advances the replacement
   stream's counter, a condemned stream never resumes at all (every stream-error close discards the resumption state,
-  including the library's own framing-violation close through the wrapper's close latch), and a completion landing
+  including the library's own framing-violation close through the wrapper's close latch and a peer-sent `<stream:error>`,
+  whose session the server destroys together with the stream), and a completion landing
   inside the resumption window is resynced onto the `h` the `<resume>` request actually carried, so the server's
   redelivery and the client's counter stay aligned; the token's gate identity (`InboundStanzaToken.gate_id`) extends
   the same rule across replacement
   wrapper clients, whose fresh gates restart their sequences at zero. A resumed stream must still satisfy the
   configured transport-TLS mode and the per-stream authentication fact: the wrapper withholds the `<resume>` request
   itself from a transport that cannot satisfy those guards (the plugin ends the stream with the condemned-stream close
-  before the resume round) and refuses the establishment like any other
-  otherwise. SASL runs again on the resumed stream's new transport (the library negotiates its mechanisms feature
+  before the resume round) and refuses the establishment like any other fresh stream. SASL runs again on the resumed
+  stream's new transport (the library negotiates its mechanisms feature
   before its resume round) and the library resets the authentication fact on every new connection, so the wrapper
   enforces the same authentication refusal for resumed establishments as for fresh ones.
 

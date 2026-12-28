@@ -23,7 +23,12 @@ from slixmpp.xmlstream import StanzaBase
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.events import ConnectionState
-from xmpp_api_bridge.xmpp import InboundStanzaToken, XmppClient
+from xmpp_api_bridge.xmpp import (
+  InboundStanzaToken,
+  XmppAuthenticationError,
+  XmppClient,
+  XmppTlsError,
+)
 from xmpp_api_bridge.xmpp.stream_management import (
   PublicationAwareStreamManagement,
   StreamManagementClientXMPP,
@@ -64,6 +69,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     resume_answer_h: int | str | None = None,
     resume_omit_h: bool = False,
     resume_gate: bool = False,
+    unsolicited_resumed_before_auth: bool = False,
     hold_after_footer: bool = False,
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
     post_resume: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
@@ -79,6 +85,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       resume_answer_h=resume_answer_h,
       resume_omit_h=resume_omit_h,
       resume_gate=resume_gate,
+      unsolicited_resumed_before_auth=unsolicited_resumed_before_auth,
       hold_after_footer=hold_after_footer,
       post_bind=post_bind,
       post_resume=post_resume,
@@ -1098,3 +1105,89 @@ class DisconnectedCommitTest(StreamManagementTestCase):
     # The replacement gate's own token resolves normally.
     self.assertTrue(client.mark_stanza_handled(fresh_token))
     self.assertEqual(self.gate().handled, 1)
+
+
+class UnsolicitedResumedTest(StreamManagementTestCase):
+  """An unsolicited <resumed/> cannot report a session on a transport the guards refuse (issue #16).
+
+  The resumed handler is registered unconditionally (module docstring), so a server can send a
+  ``<resumed/>`` that no ``<resume>`` requested. It arrives during feature negotiation, before the
+  pre-resume guard in ``_handle_sm_feature`` has run, so the establishment guards in the wrapper's
+  ``on_session_resumed`` are the fail-loud backstop (client.py): the transport-TLS refusal fires on a
+  plaintext transport, the authentication refusal on a TLS stream that has not authenticated.
+  """
+
+  async def test_unsolicited_resumed_on_a_plaintext_transport_is_refused(self) -> None:
+    server = await self.start_server(tls="none", unsolicited_resumed_before_auth=True)
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    with self.assertRaises(XmppTlsError):
+      await client.connect(timeout_seconds=5.0)
+    # No session was reported and the failed attempt was torn down completely.
+    self.assertFalse(client.is_connected)
+
+  async def test_unsolicited_resumed_without_authentication_is_refused(self) -> None:
+    server = await self.start_server(tls="starttls", unsolicited_resumed_before_auth=True)
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    with self.assertRaises(XmppAuthenticationError):
+      await client.connect(timeout_seconds=5.0)
+    self.assertFalse(client.is_connected)
+
+
+class TransportlessPrefixAdvanceTest(StreamManagementTestCase):
+  """A durable-prefix move without a transport writes nothing and raises nothing (issue #16)."""
+
+  async def test_commit_with_no_transport_emits_no_acknowledgement(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    # The (enabled_in, no-transport) state is unreachable through the library: connection_lost
+    # clears the transport and disables the counted directions in the same synchronous callback
+    # (xmlstream.py). The test constructs it to pin send_ack's stock-mirror guard (module
+    # docstring): a prefix move without a transport writes nothing and raises nothing.
+    transport = self.inner_client().transport
+    self.inner_client().transport = None
+    token = self.gate().pending_tokens()[0]
+    self.assertTrue(client.mark_stanza_handled(token))
+    self.assertEqual(self.gate().handled, 1)
+    await asyncio.sleep(0.05)
+    self.assertEqual(server.sm_client_acks, [])
+    # Restored so the teardown's disconnect follows the normal transport-backed path.
+    self.inner_client().transport = transport
+
+
+class ServerStreamErrorTest(StreamManagementTestCase):
+  """A peer-sent <stream:error> is a condemned stream: no resumption attempt (issue #16)."""
+
+  async def test_server_stream_error_discards_resumption_and_recovers_fresh(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # A server-initiated stream error (for example <conflict/> on a concurrent login) followed by
+      # the stream footer: the server destroys the SM session together with the stream (XEP-0198),
+      # so the recovery must re-enable a fresh stream instead of resuming the dead session (the
+      # gate's own stream_error handler, module docstring).
+      await peer.send(
+        "<stream:error><conflict xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error></stream:stream>"
+      )
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the server's stream error never converged on a fresh stream",
+    )
+    # No resumption attempt for the destroyed session: the gate saw the peer's stream error.
+    self.assertEqual(server.sm_resume_requests, [])
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)

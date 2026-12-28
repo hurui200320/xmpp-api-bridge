@@ -314,6 +314,18 @@ registry (30-NATS-RPC.md, IQ Handling), which knows exactly when a reply was tra
 of every internally settled IQ entry instead of the drain seam's blanket rule. Revisit when that slice lands: hand
 it the completion seam and drop this record.
 
+## Phase 1 Owes Every Publication-Backed Gate Entry a Commit
+
+The handled gate (`xmpp/stream_management.py`) enqueues one entry per counted stanza and never drops one on its own:
+publication-backed entries (message and presence) wait for the Phase 1 event path to commit them through
+`XmppClient.mark_stanza_handled` (docs/20, Unified Ingestion and Publication Order, step 5). No such caller exists
+yet, so until Phase 1 lands every inbound message or presence accumulates in the gate's queue for the lifetime of
+its stream — bounded only by stream transitions — and the cumulative counter stops advancing at the first
+unpublished stanza, which widens the server's redelivery window after a resumption. This is the intended fail-safe
+posture, not a leak to patch in the gate. Revisit when the Phase 1 delivery seam lands: it must hand each stanza its
+token and commit only after the event's `PubAck`, and a definitive publication failure leaves the entry uncommitted
+under the `INGESTION_DELIVERY_FAILURE` latch (docs/20). This record can then be dropped.
+
 ## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
 
 slixmpp 1.18's `IqError.__init__` (`slixmpp/exceptions.py`) forwards the reply's error condition into
