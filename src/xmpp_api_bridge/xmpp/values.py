@@ -65,15 +65,16 @@ class StreamTransition:
 class InboundStanzaToken:
   """Opaque reference to one inbound stanza's handled-gate entry (issue #16).
 
-  While XEP-0198 is negotiated, the wrapper issues one token per admitted inbound stanza;
-  ``XmppClient.mark_stanza_handled`` resolves it once the stanza's required outcome is durable — a
-  JetStream ``PubAck`` for a stanza-backed event (docs/20-NATS-Producer.md, Unified Ingestion), or
-  nothing at all for handling the XMPP layer completed itself (the gate auto-completes those at
-  their drain). ``gate_id`` names the gate instance that issued the token: every wrapper connect
-  builds a fresh slixmpp client and gate whose sequences restart at zero, so the identity is what
-  keeps a token of a dead client from ever being confused with a replacement client's entries —
-  committing one is a typed ``False`` no-op that never advances the replacement's counter
-  (docs/10-XMPP-Roadmap.md, Phase 0).
+  While XEP-0198 is negotiated, the gate (``stream_management.py``) mints one token per
+  publication-backed inbound stanza; Phase 1's event-production delivery seam hands each token to
+  its caller, and ``XmppClient.mark_stanza_handled`` resolves it once the stanza's required outcome
+  is durable — a JetStream ``PubAck`` for a stanza-backed event (docs/20-NATS-Producer.md, Unified
+  Ingestion), or nothing at all for handling the XMPP layer completed itself (the gate
+  auto-completes those at their drain). ``gate_id`` names the gate instance that issued the token:
+  every wrapper connect builds a fresh slixmpp client and gate whose sequences restart at zero, so
+  the identity is what keeps a token of a dead client from ever being confused with a replacement
+  client's entries — committing one is a typed ``False`` no-op that never advances the replacement's
+  counter (docs/10-XMPP-Roadmap.md, Phase 0).
   """
 
   gate_id: str

@@ -215,7 +215,11 @@ send-queue ordering, and the resumed-`h` pre-validation) measured 61.14% with
 real-server driver and stay unit-covered — raising the threshold to 61.1%. The follow-up review fixes
 (the close-window commit/ack latch guard, the drain-seam isolation of a condemned stream's unresolved
 entries, and the strict peer-`h` validation) measured 61.23% with `xmpp/stream_management.py` at
-86.74%, raising the threshold to 61.2%.
+86.74%, raising the threshold to 61.2%. The resumption-hardening review fixes (the withheld resume
+round on refused transports, the resumption-window counter resync, and the peer-`h` decimal-length
+bound) measured 61.39% with `xmpp/stream_management.py` at 82.88% — the pre-resume guard, the resync
+and the oversized-`h` branches have no real-server driver and stay unit-covered — raising the
+threshold to 61.3%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
@@ -226,7 +230,7 @@ slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix
 top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
 prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
 serializer for its own stream-error closes by writing the RFC 6120 element raw
-(`src/xmpp_api_bridge/xmpp/admission.py`, `_close_stream_with_error`); slixmpp's stock parse-error close still
+(`src/xmpp_api_bridge/xmpp/admission.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
 goes through the broken serializer.
 
 Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
@@ -237,7 +241,7 @@ bridge's own admission closes bypass the serializer and stay well-formed. The de
 an upstream issue and only tracked here.
 
 Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
-in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
+in `close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
 
 ## Upstream slixmpp XEP-0199 Keepalive Scheduling Defects
@@ -293,19 +297,6 @@ handler and is silently ignored (`Iq.unhandled` answers feature-not-implemented 
 for an unmatched result), and the dead request itself was already settled by its own deadline. Worth
 re-verifying on the next slixmpp upgrade: if the library starts clearing the queue on stream teardown, the
 stale-flush window disappears and this record can be dropped.
-
-## Upstream slixmpp Stock Parse-Error Close Keeps Stream-Management Resumption State
-
-slixmpp 1.18's stock framing-violation close (`xmlstream.py` `data_received`, the ParseError branch) sends a
-`not-well-formed` stream error and disconnects without touching the xep_0198 plugin state, and the plugin keeps its
-resumption state across the loss because `end_session_on_disconnect` is False once stream management is enabled. The
-wrapper's own stream-error closes (admission closes and the inconsistent-acknowledgement close) deliberately discard
-the resumption state, because docs/20 requires that a condemned stream does not attempt resumption; the stock close
-has no wrapper seam, so after it the wrapper's recovery reconnect sends a `<resume>` for a session the server
-destroyed together with the stream error and receives `<failed>` before enabling a fresh stream. The cost is one
-bounded round trip through the documented failed-resumption flow, and the server refuses a resumption whose session
-no longer exists, so nothing is corrupted. Worth revisiting on the next slixmpp upgrade: if the library grows a
-post-close hook that wrappers can use, discard the state there as well and drop this record.
 
 ## Publication-Aware Gate Completes Coroutine-Answered IQs Before Their Reply Is Queued
 

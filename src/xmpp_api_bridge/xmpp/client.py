@@ -462,8 +462,18 @@ class XmppClient:
     _register_plugin(client, "xep_0199", {"keepalive": False})
     # XEP-0198 stream management (issue #16): negotiated on every stream with resumption requested;
     # the handled gate (stream_management.py) owns the cumulative inbound counter. The registry
-    # override (stream_management.py) instantiates the wrapper's plugin subclass.
-    _register_plugin(client, "xep_0198", {"window": _SM_WINDOW, "allow_resume": True})
+    # override (stream_management.py) instantiates the wrapper's plugin subclass. The TLS flag
+    # feeds the plugin's pre-resume guard: a transport that cannot satisfy the establishment guards
+    # below never carries the <resume/> round (stream_management.py, _handle_sm_feature).
+    _register_plugin(
+      client,
+      "xep_0198",
+      {
+        "window": _SM_WINDOW,
+        "allow_resume": True,
+        "resume_requires_tls": config.tls_mode is not TlsMode.DISABLED,
+      },
+    )
     return client
 
   def _start_connect(self, client: ClientXMPP) -> None:
@@ -537,6 +547,9 @@ class XmppClient:
       # connection_made) and re-runs SASL before the resume round (its mechanisms feature is
       # registered at order 100, the SM resume at 9000), so a server that resumes without
       # authenticating this transport is refused exactly like a fresh unauthenticated session.
+      # The same guards already withhold the resume request itself at the resume feature
+      # (stream_management.py, _handle_sm_feature); this post-establishment check is the fail-loud
+      # backstop for a resumed session that slips past the feature-time evaluation.
       if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
         refuse_session_setup(XmppTlsError("server resumed the stream without transport TLS"))
         return

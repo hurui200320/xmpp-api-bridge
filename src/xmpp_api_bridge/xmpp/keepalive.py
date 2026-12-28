@@ -116,11 +116,6 @@ class StreamSupervisor:
     self._stream_epoch = str(uuid.uuid4())
     return self._stream_epoch
 
-  @property
-  def stream_epoch(self) -> str:
-    """The logical stream epoch of the current attempt or session (module docstring)."""
-    return self._stream_epoch
-
   def start_session(self, client: ClientXMPP) -> None:
     """Begin supervising a newly established session: reset the bookkeeping and arm the probe
     loop (the caller has just set its lifecycle state to connected)."""

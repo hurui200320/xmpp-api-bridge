@@ -261,11 +261,17 @@ class FakeXmppServer:
     resume_failed_after_first: bool = False,
     unauthenticated_second_session: bool = False,
     resume_answer_h: int | str | None = None,
+    resume_omit_h: bool = False,
+    resume_gate: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
     # its own task (asyncio.create_task requires a coroutine object).
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
+    # The post-resume phase (same shape as post_bind): started as its own task right after a
+    # successful <resumed/> answer, so a scenario can redeliver what the server still owes (the
+    # stand-in for the server's XEP-0198 resend).
+    post_resume: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
     # When the client closes the managed stream with a footer, hold the TCP connection open for a
     # bounded window instead of closing (the close-window commit scenario): the client's
     # disconnect flow waits for the peer's close for up to two seconds, and the scenario asserts on
@@ -328,8 +334,16 @@ class FakeXmppServer:
     self.resume_failed_after_first = resume_failed_after_first
     # A scripted literal for the <resumed/> h answer (the malformed/inconsistent-answer scenarios):
     # when set, every resume answer carries it verbatim instead of the server's inbound counter,
-    # which stays a working integer for the rest of the session.
+    # which stays a working integer for the rest of the session. The omit flag drops the attribute
+    # entirely (the missing-h validation scenarios).
     self.resume_answer_h = resume_answer_h
+    self.resume_omit_h = resume_omit_h
+    # The resumption-window scenarios' synchronization (resume_gate): the serving loop sets
+    # resume_read after recording a <resume> request and waits for release_resume before answering,
+    # so the test can land its beats between the request and the answer deterministically.
+    self.resume_gate = resume_gate
+    self.resume_read = asyncio.Event()
+    self.release_resume = asyncio.Event()
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
     self.sm_resume_requests: list[str] = []
@@ -364,6 +378,7 @@ class FakeXmppServer:
     # A one-shot scripted phase running right after the bind answer; the scenario owns the peer until
     # it returns, then the ordinary bind/ping serving loop resumes.
     self.post_bind = post_bind
+    self.post_resume = post_resume
     self.hold_after_footer = hold_after_footer
     self.domain = _DOMAIN
     self.host = "127.0.0.1"
@@ -642,10 +657,10 @@ class FakeXmppServer:
             await self._answer_iq(peer, block)
         elif name == b"enable":
           self.enable_elements_seen += 1
-          # A fresh <enabled> starts both sides at zero (the counters of a new SM session). The wire
-          # answer goes out and the phase event is set before the counters flip, so a scripted phase
-          # waiting on the event cannot overtake the <enabled> on the wire with traffic the client
-          # must count post-enable.
+          # A fresh <enabled> starts both sides at zero (the counters of a new SM session): the
+          # inbound counter resets here, before the wire answer goes out, and the phase event is
+          # set after the answer, so a scripted phase waiting on the event cannot overtake the
+          # <enabled/> on the wire with traffic the client must count post-enable.
           self.sm_server_inbound = 0
           if self.stream_management_resume:
             self._sm_session_id += 1
@@ -669,10 +684,26 @@ class FakeXmppServer:
             self.sm_server_inbound = 0
           else:
             # Resumption continues the logical stream: the counters carry over (XEP-0198). A scripted
-            # literal (constructor docstring) overrides the counter for the malformed/inconsistent
-            # resumed-answer scenarios.
-            h = self.resume_answer_h if self.resume_answer_h is not None else self.sm_server_inbound
-            await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{h}'/>")
+            # literal (constructor comment) overrides the counter for the malformed/inconsistent
+            # resumed-answer scenarios; the omit flag drops the h attribute entirely (the
+            # missing-attribute validation scenarios).
+            if self.resume_gate:
+              # The resumption-window scenarios synchronize here: the request is on the wire (and
+              # recorded above), the answer waits for the test's release.
+              self.resume_read.set()
+              await asyncio.wait_for(self.release_resume.wait(), _READ_TIMEOUT_SECONDS)
+            if self.resume_omit_h:
+              answer = f"<resumed xmlns='{_SM_NAMESPACE}'/>"
+            else:
+              h = self.resume_answer_h if self.resume_answer_h is not None else self.sm_server_inbound
+              answer = f"<resumed xmlns='{_SM_NAMESPACE}' h='{h}'/>"
+            await peer.send(answer)
+            if self.post_resume is not None:
+              # The phase runs as its own task (the managed loop's bind-phase rule): it must not
+              # block this serving loop.
+              phase = asyncio.create_task(self.post_resume(peer), name="fake-sm-post-resume")
+              self._tasks.add(phase)
+              phase.add_done_callback(self._tasks.discard)
         else:
           raise AssertionError(f"fake server read an unexpected element {name!r}")
     except ConnectionError as exc:

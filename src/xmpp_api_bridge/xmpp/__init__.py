@@ -74,12 +74,19 @@ probed):
   drives the counter through the publication-aware gate; a resumed stream re-establishes through
   ``session_resumed`` (``session_start`` does not fire), the logical stream's epoch is allocated per
   fresh establishment and retained across resumption, and a refused establishment discards the
-  resumption state so it cannot be re-resumed into the same refusal. A resumed stream re-runs SASL
-  on its new transport before the resume round (the library registers its mechanisms feature at
-  order 100 and the SM resume at 9000) and resets its authentication fact on every new connection
-  (the ``connected`` event fires from ``connection_made``), so the wrapper's per-stream
-  authentication enforcement covers resumed establishments with the same ``authenticated`` check as
-  fresh ones.
+  resumption state so it cannot be re-resumed into the same refusal; every stream-error close
+  discards it as well, including the library's framing-violation close through the wrapper's close
+  latch, so a condemned stream never attempts resumption (docs/20, Inbound XML Admission). The
+  resume round itself is withheld from a transport that cannot pass the establishment guards
+  (transport TLS when configured, the per-stream authentication fact): the plugin evaluates them
+  before the stock feature handler sends ``<resume>`` and ends the stream with the condemned-stream
+  close, so the resumption identity never crosses the refused transport and the recovery that
+  follows is refused like any other unencrypted or unauthenticated stream; SASL re-runs on the new
+  transport before the resume round
+  (the library registers its mechanisms feature at order 100 and the SM resume at 9000) and resets
+  its authentication fact on every new connection (the ``connected`` event fires from
+  ``connection_made``), so the wrapper's per-stream authentication enforcement covers resumed
+  establishments with the same ``authenticated`` check as fresh ones.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.

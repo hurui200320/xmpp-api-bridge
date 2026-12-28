@@ -54,10 +54,14 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   and drops every entry of the dead stream — including the entries a condemned stream's final drain
   left unresolved: the drain seam completes entries only while the inbound direction is negotiated
   on the current stream, so no drain of the replacement stream completes them before the reset, and
-  the ``h`` of a subsequent ``<resume>`` reports only the prefix that was durable before the loss
-  (verified); a successful ``<resumed>`` drops the pre-loss pending entries (the server redelivers
-  everything after the ``h`` the client reported in ``<resume>``, and the redelivered stanzas
-  enqueue fresh entries) while the cumulative counter continues; the ``session_end`` a failed
+  a condemned stream never resumes anyway (its stream-error close discards the resumption state, see
+  the client subclass's ``data_received`` seam below). A successful ``<resumed>`` drops the pre-loss
+  pending entries (the server redelivers everything after the ``h`` the client reported in
+  ``<resume>``, and the redelivered stanzas enqueue fresh entries) and resyncs the cumulative counter
+  to the ``h`` the ``<resume>`` actually reported: a ``commit`` landing after the resume request was
+  sent has already advanced the counter past it, and the server redelivers exactly the stanzas past
+  that ``h``, so the redelivered copies re-earn the count instead of the stale credit pre-acking
+  stanzas the server has not sent yet (XEP-0198 sequence accounting); the ``session_end`` a failed
   resumption fires resets everything. Old pending
   work is never migrated into a replacement stream, and a late ``commit`` for a dropped entry is a
   typed ``False`` that never advances the replacement's counter. The same holds across replacement
@@ -67,12 +71,17 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
 
 Resumption and the logical stream: the library keeps ``sm_id`` and the counters across a transport
 loss (``end_session_on_disconnect`` is False once SM is enabled, so ``session_end`` does not fire),
-which is what makes the wrapper's same-client recovery (keepalive.py) able to resume. Two wrapper
+which is what makes the wrapper's same-client recovery (keepalive.py) able to resume. Three wrapper
 decisions bound that state: an admission-owned or inconsistent-acknowledgement stream error discards
 the resumption state (docs/20, Inbound XML Admission: a condemned stream does not attempt
-resumption), and a refused re-establishment discards it as well so a rejected stream cannot be
-re-resumed into the same refusal in a loop. slixmpp's stock framing close has no wrapper seam and
-keeps the state; the server answers a stale ``<resume>`` with ``<failed>`` (docs/99-TODO.md).
+resumption; the stock framing-violation close is covered too, through the client subclass's
+``data_received`` seam), the resume round itself is pre-empted on a transport that cannot pass the
+establishment guards (transport TLS when configured, the per-stream authentication fact) so the
+security-sensitive ``<resume previd=...>`` token and the unacknowledged-queue resend it triggers
+never reach a transport the wrapper would refuse, and a refused establishment discards the state as
+well so a rejected stream cannot be re-resumed into the same refusal in a loop. A clean
+server-initiated end of stream involves no stream error, keeps the state, and the server answers the
+recovery's ``<resume>`` with ``<failed>`` before the fresh enable (docs/10-XMPP-Roadmap.md, Phase 0).
 
 Verified slixmpp 1.18 behavior this module relies on (probed by tests/unit/test_xmpp_stream_management.py
 and the integration suite):
@@ -109,13 +118,14 @@ from slixmpp import ClientXMPP
 from slixmpp.plugins import base as plugin_base
 from slixmpp.plugins.xep_0198 import stanza as sm_stanza
 from slixmpp.plugins.xep_0198.stream_management import MAX_SEQ, XEP_0198
-from slixmpp.stanza import Iq, Message, Presence
+from slixmpp.stanza import Iq, Message, Presence, StreamFeatures
 from slixmpp.xmlstream import StanzaBase
 
 from xmpp_api_bridge.xmpp.admission import (
   REJECTED_ELEMENT_TAG,
   AdmissionClientXMPP,
 )
+from xmpp_api_bridge.xmpp.stream_facts import stream_is_encrypted
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken
 
 _LOGGER = logging.getLogger(__name__)
@@ -146,6 +156,11 @@ class PublicationAwareStreamManagement(XEP_0198):
   name = "xep_0198"
   description = "XEP-0198: Stream Management (wrapper-adapted: publication-aware handled gate)"
 
+  # The stock configuration fields plus the wrapper's resume-round guard switch (client.py passes it
+  # from the configured tls_mode): BasePlugin's attribute access resolves config fields through
+  # ``default_config``, so the key must be declared here for ``self.resume_requires_tls`` to read it.
+  default_config = {**XEP_0198.default_config, "resume_requires_tls": False}
+
   def plugin_init(self) -> None:
     super().plugin_init()
     # The gate instance's identity (values.py, InboundStanzaToken): one per slixmpp client, so a
@@ -165,6 +180,11 @@ class PublicationAwareStreamManagement(XEP_0198):
     # complete at their own drain's end, so this stays empty between drains and the drain seam never
     # scans the whole queue.
     self._gate_unsettled: deque[_GateEntry] = deque()
+    # The h the in-flight ``<resume/>`` actually reported (the resumption window; module docstring):
+    # a commit landing after the resume request was sent has already advanced the counter past it,
+    # and the server redelivers exactly the stanzas past that h, so ``_handle_resumed`` resyncs the
+    # counter to this snapshot and the redelivered copies re-earn the count.
+    self._resume_sent_h: int | None = None
 
   def _handle_incoming(self, stanza: StanzaBase) -> StanzaBase:
     """Replace the stock filter: no automatic advancement, only gate enqueue (module docstring).
@@ -232,9 +252,13 @@ class PublicationAwareStreamManagement(XEP_0198):
     the identity check is what keeps a late completion from ever resolving there). The same refusal
     applies while the stream's error close has run: nothing may follow a stream error on the wire
     (docs/20, Inbound XML Admission), so a commit landing inside a condemned stream's close window
-    is a typed no-op that never advances the dead counter. A ``False`` result never touches the live
-    counter, so a late completion callback cannot acknowledge into a replacement stream or client
-    (docs/10-XMPP-Roadmap.md, Phase 0).
+    is a typed no-op that never advances the dead counter. A commit landing inside the resumption
+    window (after the ``<resume>`` request was sent, before its answer) advances the counter past
+    the request's h, and the ``<resumed>`` answer resyncs the counter to that h: the server
+    redelivers the covered stanzas and their fresh entries re-earn the count, so the credit can
+    never pre-ack stanzas the server has not sent yet (module docstring, the resumption window). A
+    ``False`` result never touches the live counter, so a late completion callback cannot
+    acknowledge into a replacement stream or client (docs/10-XMPP-Roadmap.md, Phase 0).
     """
     if token.gate_id != self._gate_id or cast("StreamManagementClientXMPP", self.xmpp).stream_close_latched:
       return False
@@ -263,9 +287,11 @@ class PublicationAwareStreamManagement(XEP_0198):
 
     The pending entries and the counters are left to the library's own transition handling: the
     stream is being condemned, its ``disconnected`` event disables the counted directions, and the
-    establishment that follows resets whatever the dead stream left.
+    establishment that follows resets whatever the dead stream left. The resumption window's
+    snapshot dies with the state: no ``<resumed>`` can answer a request that was never sent.
     """
     self.sm_id = None
+    self._resume_sent_h = None
 
   def _advance_prefix(self) -> None:
     """Advance the counter to the longest completed prefix and report the move (module docstring)."""
@@ -314,15 +340,17 @@ class PublicationAwareStreamManagement(XEP_0198):
 
   def _handle_enabled(self, stanza: sm_stanza.Enabled) -> None:
     # The gate resets before the library announces the transition, so every observer of
-    # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring).
+    # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring). A fresh
+    # enable also retires the resumption window's snapshot: no ``<resumed>`` can answer a request
+    # this stream never sent.
     self._gate_reset()
+    self._resume_sent_h = None
     super()._handle_enabled(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def _handle_resumed(self, stanza: sm_stanza.Resumed) -> None:
     # Same rule as _handle_enabled (module docstring): the pre-loss pending entries belong to
     # stanza objects the resumed transport no longer carries; the server redelivers everything
-    # after the h of the <resume> and the redelivered stanzas enqueue fresh entries. The counter
-    # continues — the library's _handle_resumed does not reset it.
+    # after the h of the <resume> and the redelivered stanzas enqueue fresh entries.
     self._gate_reset()
     # The peer's h is validated before the stock handler runs: the stock _handle_resumed resends
     # the unacknowledged queue and fires session_resumed unconditionally, so an unusable or
@@ -332,15 +360,25 @@ class PublicationAwareStreamManagement(XEP_0198):
     if verdict is not None:
       cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(verdict)
       return
+    # The counter resyncs to the h the <resume/> actually reported (module docstring, the
+    # resumption window): a commit that landed after the request was sent has already advanced the
+    # counter past it, and the server redelivers exactly the stanzas past that h — the redelivered
+    # copies re-earn the count, so the stale credit cannot pre-ack stanzas the server has not sent
+    # yet (a server that validates acknowledgements closes the stream on the mismatch instead).
+    sent_h = self._resume_sent_h
+    self._resume_sent_h = None
+    if sent_h is not None and sent_h != self.handled:
+      self.handled = sent_h
     super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def session_end(self, event: object) -> None:
     # The library's plugin methods are untyped (slixmpp 1.18); targeted ignores at the seam.
     super().session_end(event)  # pyright: ignore[reportUnknownMemberType]
     # The library reset the counters (a failed resumption fires session_end itself); the queue
-    # follows. No reset-before-super rule here: no bridge observer hangs on this event
-    # (module docstring).
+    # follows, and the resumption window's snapshot dies with the session it belonged to. No
+    # reset-before-super rule here: no bridge observer hangs on this event (module docstring).
     self._gate_reset()
+    self._resume_sent_h = None
 
   def _handle_outgoing(self, stanza: StanzaBase) -> StanzaBase:
     """Reset the outbound SM session state when a fresh enable starts (module docstring).
@@ -359,6 +397,11 @@ class PublicationAwareStreamManagement(XEP_0198):
       self.last_ack = 0
       self.seq = 0
       self.window_counter = self.window
+    if isinstance(stanza, sm_stanza.Resume):
+      # Snapshot the h this request actually reports (module docstring, the resumption window): the
+      # attribute was fixed when the stock feature handler built the stanza, so a commit landing
+      # between the build and this filter run cannot inflate what the server was told.
+      self._resume_sent_h = cast("int", stanza["h"])
     return cast("StanzaBase", super()._handle_outgoing(stanza))  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def _handle_ack(self, ack: sm_stanza.Ack) -> None:
@@ -375,6 +418,46 @@ class PublicationAwareStreamManagement(XEP_0198):
       return
     super()._handle_ack(ack)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
+  async def _handle_sm_feature(self, features: StreamFeatures) -> bool:
+    """Pre-empt the resume round on a transport the establishment guards would refuse (module docstring).
+
+    The stock feature handler sends ``<resume previd=... h=...>`` during feature negotiation, before
+    any wrapper establishment guard runs (client.py checks transport TLS and authentication only on
+    the established session): on a downgraded transport the security-sensitive resumption identity,
+    and the unacknowledged-queue resend ``_handle_resumed`` triggers, would reach the wire first.
+    This override evaluates the same guards before the stock resume branch and ends the stream with
+    the condemned-stream close instead of falling through to bind and enable: the round stops here
+    (the handler returns without registering the stock answer waiter), so no stale feature waiter
+    survives into the replacement stream's negotiation, and the establishment that follows is
+    refused like any other unauthenticated or unencrypted stream (the resume branch's precondition
+    mirrors the stock handler's own condition, which is the authority for when a resume is
+    attempted).
+    """
+    client = cast("StreamManagementClientXMPP", self.xmpp)
+    if (
+      self.sm_id
+      and self.allow_resume
+      and "bind" not in client.features
+      and not self._resume_transport_acceptable(client)
+    ):
+      _LOGGER.info("withholding the XEP-0198 resume request: the transport does not satisfy the establishment guards")
+      client.refuse_resumption_transport("the resumed stream's transport does not satisfy the establishment guards")
+      return True
+    return await super()._handle_sm_feature(features)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+  def _resume_transport_acceptable(self, client: StreamManagementClientXMPP) -> bool:
+    """Whether the current transport may carry the resume round (client.py, establishment guards).
+
+    The facts are the same ones the wrapper's establishment enforcement reads (``stream_facts``
+    transport encryption, the client's per-connection authentication fact, which slixmpp resets on
+    every new connection and re-runs SASL for before the resume round): a transport that fails them
+    would have its resumed session refused after the fact, so the resume round is withheld here
+    instead of leaking the resumption identity onto it first.
+    """
+    if self.resume_requires_tls and not stream_is_encrypted(client):
+      return False
+    return bool(client.authenticated)
+
   def _peer_ack_verdict(self, ack: StanzaBase) -> str | None:
     """Return the close detail for an unusable or inconsistent peer acknowledgement, else ``None``.
 
@@ -384,7 +467,11 @@ class PublicationAwareStreamManagement(XEP_0198):
     non-integer one, and a value at or beyond ``MAX_SEQ`` (whose modular arithmetic would silently
     alias it onto a smaller sequence) are the same class of unusable bookkeeping; the raw check
     rejects the ``"1_0"``, signed, whitespace, and Unicode-digit variants a bare ``int()`` would
-    still parse. The attribute is read from the raw element instead of the library's ``get_h``: the
+    still parse, and the decimal-length bound rejects padded or oversized digit strings before
+    ``int()`` runs: a plain ``int()`` on a digit string beyond the interpreter's integer-string
+    limit raises inside the stream handler, where slixmpp's ``recv_stanza`` swallows it into a
+    no-op ``stanza.exception`` — exactly the silent-ignore failure this validation exists to
+    prevent. The attribute is read from the raw element instead of the library's ``get_h``: the
     library parses it with a bare ``int()`` whose ``ValueError`` (and whose ``None`` for a missing
     attribute) escapes inside the stream handler,
     where slixmpp's ``recv_stanza`` swallows it into a no-op ``stanza.exception`` — a malformed
@@ -396,9 +483,16 @@ class PublicationAwareStreamManagement(XEP_0198):
       return "the peer's acknowledgement element carries no h value"
     if not raw.isascii() or not raw.isdigit():
       return "the peer's acknowledgement element carries a non-integer h value"
-    reported = int(raw)
+    # Leading zeros are a legal spelling of a legal value; the bound compares the significant
+    # digits against the longest legal sequence (MAX_SEQ - 1, 4294967295, ten digits). The message
+    # carries the digit count instead of the raw attribute: an oversized value is attacker-shaped
+    # input and must not be echoed into the logs at full width.
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > 10:
+      return f"the peer's acknowledgement element carries an out-of-range h value ({len(raw)} digits)"
+    reported = int(digits)
     if reported >= MAX_SEQ:
-      return f"the peer's acknowledgement element carries an out-of-range h value: {raw}"
+      return f"the peer's acknowledgement element carries an out-of-range h value: {digits}"
     # The plugin's unacknowledged queue is untyped (slixmpp 1.18); the queue is pinned with an
     # explicit cast like the other library-boundary reads of this module.
     unacked_queue = cast(
@@ -417,20 +511,30 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
   ``_build_client`` (client.py) always constructs this class: the gate is inert until the server
   negotiates stream management, so the extension changes nothing for a server that never offers the
   feature. The drain seam completes the internally settled entries of each ``data_received`` drain
-  (module docstring), and the stream-error close of a condemned stream discards the resumption
-  state (docs/20, Inbound XML Admission: a condemned stream does not attempt resumption).
+  (module docstring), and every stream-error close discards the resumption state: the wrapper's own
+  closes through ``close_stream_with_error``, and the stock framing-violation close through the
+  close latch this subclass observes after the admission layer sets it (docs/20, Inbound XML
+  Admission: a condemned stream does not attempt resumption).
   """
 
   def data_received(self, data: bytes | str) -> None:
     super().data_received(data)
-    if not self.stream_close_latched:
-      # The drain's internally settled handling is settled: the admission replies (if any) are
-      # issued or dropped, and protocol replies issued inside the drain are on their way. Replies
-      # the library issues through scheduled coroutines are only initiated at this point, which the
-      # drain seam's blanket completion accepts (complete_internally_settled; docs/99-TODO.md).
-      # After a stream-error close nothing may follow it on the wire, so the drain's entries stay
+    gate = stream_management_gate(self)
+    if self.stream_close_latched:
+      # The latch covers every stream-error close of this stream: the wrapper's own closes already
+      # discarded the resumption state in close_stream_with_error (idempotent here), and the stock
+      # framing-violation close — which the admission layer surfaces through the same latch without
+      # a close of its own — gets the discard now, so a condemned stream never attempts a
+      # resumption whose session the server destroyed with the stream error (docs/20, Inbound XML
+      # Admission). Nothing may follow the stream error on the wire, so the drain's entries stay
       # unresolved and the establishment that follows resets the gate (module docstring).
-      stream_management_gate(self).complete_internally_settled()
+      gate.discard_resumption_state()
+      return
+    # The drain's internally settled handling is settled: the admission replies (if any) are
+    # issued or dropped, and protocol replies issued inside the drain are on their way. Replies
+    # the library issues through scheduled coroutines are only initiated at this point, which the
+    # drain seam's blanket completion accepts (complete_internally_settled; docs/99-TODO.md).
+    gate.complete_internally_settled()
 
   def close_stream_with_error(self, condition: str, detail: str) -> None:
     # Discard before the close so the condemned stream's resumption identity is gone regardless of
@@ -443,6 +547,17 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
 
     The condition names a local-policy violation: the peer's acknowledgement bookkeeping contradicts
     what this client actually has outstanding.
+    """
+    self.close_stream_with_error("policy-violation", detail)
+
+  def refuse_resumption_transport(self, detail: str) -> None:
+    """End the stream whose transport cannot carry the resume round (module docstring).
+
+    The wrapper's establishment guards (client.py) would refuse the resumed session after the fact;
+    refusing before the resume round keeps the security-sensitive resumption identity and the
+    unacknowledged-queue resend off the refused transport. The close discards the resumption state
+    (close_stream_with_error), so the recovery re-establishes a fresh stream instead of re-resuming
+    into the same refusal (docs/20, Inbound XML Admission).
     """
     self.close_stream_with_error("policy-violation", detail)
 
