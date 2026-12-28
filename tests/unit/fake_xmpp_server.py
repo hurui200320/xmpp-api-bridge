@@ -30,8 +30,9 @@ import re
 import shutil
 import ssl
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
+from typing import Any
 from xml.sax.saxutils import escape, quoteattr
 
 from cryptography import x509
@@ -254,9 +255,12 @@ class FakeXmppServer:
     stream_management: bool = False,
     stream_management_resume: bool = True,
     resume_failed_after_first: bool = False,
+    unauthenticated_second_session: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
-    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+    # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
+    # its own task (asyncio.create_task requires a coroutine object).
+    post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -288,6 +292,10 @@ class FakeXmppServer:
     # offers bind without any SASL round, so the wrapper's authentication guard must refuse the
     # re-established stream instead of silently accepting it.
     self.unauthenticated_after_first = unauthenticated_after_first
+    # The single-session variant: only the second connection omits the SASL round, so a refused
+    # re-establishment converges on the third session (which authenticates normally) instead of
+    # looping the refusal forever.
+    self.unauthenticated_second_session = unauthenticated_second_session
     # Observation counters for the keepalive scenarios: how many c2s sessions were accepted (the
     # recovery scenarios expect a second one without any owner-driven connect) and how many ping
     # gets were answered with a result or an error reply.
@@ -443,7 +451,9 @@ class FakeXmppServer:
       # before bind; slixmpp's resume branch requires 'bind' not in the negotiated features).
       features = _BIND_SM_FEATURE if self.stream_management else _BIND_FEATURE
       advertise = self.advertise_mechanisms and not (
-        downgraded or (self.unauthenticated_after_first and self.connections > 1)
+        downgraded
+        or (self.unauthenticated_after_first and self.connections > 1)
+        or (self.unauthenticated_second_session and self.connections == 2)
       )
       if advertise:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
@@ -597,9 +607,9 @@ class FakeXmppServer:
         self.sm_server_inbound += 1
         if self.post_bind is not None and b"<bind" in block:
           await self._answer_iq(peer, block, run_post_bind=False)
-          # The declared phase type is an awaitable callable; the task keeps the test-server
-          # lifecycle's no-abandoned-task rule (close() cancels and joins it).
-          phase: asyncio.Task[None] = asyncio.create_task(self.post_bind(peer), name="fake-sm-post-bind")  # type: ignore[arg-type]
+          # The phase is a coroutine function by type (the constructor comment); the task keeps the
+          # test-server lifecycle's no-abandoned-task rule (close() cancels and joins it).
+          phase = asyncio.create_task(self.post_bind(peer), name="fake-sm-post-bind")
           self._tasks.add(phase)
           phase.add_done_callback(self._tasks.discard)
         else:

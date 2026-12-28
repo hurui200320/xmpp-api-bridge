@@ -21,7 +21,10 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   the ``data_received`` drain that carried it. Message and presence stanzas are publication-backed:
   only the future event-production path completes them, through ``XmppClient.mark_stanza_handled``
   after the event's ``PubAck``. Until then they stay pending and unacknowledged, which is exactly
-  the durability posture of docs/20.
+  the durability posture of docs/20. The drain seam's blanket IQ completion accepts one bounded gap:
+  a reply the library issues through a scheduled coroutine (XEP-0030 disco) is not yet written when
+  the seam runs (docs/99-TODO.md, "Publication-Aware Gate Completes Coroutine-Answered IQs Before
+  Their Reply Is Queued").
 - Inconsistent input closes instead of corrupting: a server acknowledgement claiming more outstanding
   stanzas than the client has in flight (or moving the cumulative sequence backward, which the
   modular arithmetic surfaces as the same impossibility) ends the stream with a ``policy-violation``
@@ -33,7 +36,10 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   reported in ``<resume>``, and the redelivered stanzas enqueue fresh entries) while the cumulative
   counter continues; the ``session_end`` a failed resumption fires resets everything. Old pending
   work is never migrated into a replacement stream, and a late ``commit`` for a dropped entry is a
-  typed ``False`` that never advances the replacement's counter.
+  typed ``False`` that never advances the replacement's counter. The same holds across replacement
+  wrapper clients: every connect builds a fresh gate whose sequences restart at zero, so each token
+  carries its gate instance's identity (``InboundStanzaToken.gate_id``) and a commit against another
+  gate is refused before the sequence is ever looked up.
 
 Resumption and the logical stream: the library keeps ``sm_id`` and the counters across a transport
 loss (``end_session_on_disconnect`` is False once SM is enabled, so ``session_end`` does not fire),
@@ -70,6 +76,7 @@ Package-internal API: ``PublicationAwareStreamManagement``, ``StreamManagementCl
 """
 
 import logging
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import cast
@@ -117,11 +124,23 @@ class PublicationAwareStreamManagement(XEP_0198):
 
   def plugin_init(self) -> None:
     super().plugin_init()
+    # The gate instance's identity (values.py, InboundStanzaToken): one per slixmpp client, so a
+    # token of a dead client's gate can never resolve against a replacement client's entries whose
+    # sequences restarted at zero.
+    self._gate_id = str(uuid.uuid4())
     # The ordered pending entries of the enabled inbound direction. ``handled`` itself stays the
     # library's attribute: the gate advances it, the stock send_ack reads it, and the library's own
     # resets (a fresh <enabled>, session_end) keep it in step with the server.
     self._gate_queue: deque[_GateEntry] = deque()
+    # The sequence-keyed index of the same entries (commit's O(1) lookup; the queue scan would be
+    # quadratic while a blocked prefix accumulates unpublished work). Both structures hold exactly
+    # the pending entries and reset together (_gate_reset).
+    self._gate_entries: dict[int, _GateEntry] = {}
     self._gate_next_sequence = 0
+    # The internally settled entries that are not completed yet (the drain seam's work list): they
+    # complete at their own drain's end, so this stays empty between drains and the drain seam never
+    # scans the whole queue.
+    self._gate_unsettled: deque[_GateEntry] = deque()
 
   def _handle_incoming(self, stanza: StanzaBase) -> StanzaBase:
     """Replace the stock filter: no automatic advancement, only gate enqueue (module docstring).
@@ -144,39 +163,55 @@ class PublicationAwareStreamManagement(XEP_0198):
     return stanza
 
   def _gate_enqueue(self, *, publication_backed: bool) -> None:
-    self._gate_queue.append(_GateEntry(sequence=self._gate_next_sequence, publication_backed=publication_backed))
+    entry = _GateEntry(sequence=self._gate_next_sequence, publication_backed=publication_backed)
     self._gate_next_sequence += 1
+    self._gate_queue.append(entry)
+    self._gate_entries[entry.sequence] = entry
+    if not publication_backed:
+      self._gate_unsettled.append(entry)
+
+  def _gate_reset(self) -> None:
+    """Drop every pending entry with the stream transition that owns the reset (module docstring)."""
+    self._gate_queue.clear()
+    self._gate_entries.clear()
+    self._gate_unsettled.clear()
 
   def complete_internally_settled(self) -> None:
     """Complete every non-publication-backed entry still pending (the drain seam; module docstring).
 
     ``StreamManagementClientXMPP.data_received`` calls this at the end of each drain, after the
-    admission replies are issued and the drain's stanzas dispatched: protocol IQ handling is
-    complete inside the XMPP layer by then, and a rejected stanza's reply has been issued or
-    explicitly dropped. The prefix advance emits the cumulative acknowledgement when it moved.
+    admission replies are issued and the drain's stanzas dispatched. A rejected stanza's reply has
+    been issued or explicitly dropped by then, and a protocol IQ whose reply was issued inside the
+    drain (XEP-0199) is settled. Replies the library issues through scheduled coroutines (XEP-0030
+    disco) are only initiated at this point; the drain seam's blanket completion accepts that
+    bounded gap and its consequences (docs/99-TODO.md, "Publication-Aware Gate Completes
+    Coroutine-Answered IQs Before Their Reply Is Queued"). The prefix advance emits the cumulative
+    acknowledgement when it moved.
     """
-    for entry in self._gate_queue:
-      if not entry.publication_backed:
-        entry.completed = True
+    while self._gate_unsettled:
+      self._gate_unsettled.popleft().completed = True
     self._advance_prefix()
 
   def commit(self, token: InboundStanzaToken) -> bool:
     """Mark one entry completed through its token; the typed mark-handled operation (issue #16).
 
-    ``True`` when the token's entry is still in the queue (completed by this call or already marked
-    by an earlier one); ``False`` when the entry is gone — the prefix advance already claimed it, or
-    its stream ended and the establishment that followed dropped it. A ``False`` result never
-    touches the live counter, so a late completion callback cannot acknowledge into a replacement
-    stream (docs/10-XMPP-Roadmap.md, Phase 0).
+    ``True`` when the token's entry is still pending in this gate (completed by this call or already
+    marked by an earlier one); ``False`` when it is not — its sequence was already claimed by the
+    prefix advance, its stream ended, or the token belongs to another gate instance (a previous
+    wrapper client's gate: every connect builds a fresh client whose sequences restarted at zero, so
+    the identity check is what keeps a late completion from ever resolving there). A ``False``
+    result never touches the live counter, so a late completion callback cannot acknowledge into a
+    replacement stream or client (docs/10-XMPP-Roadmap.md, Phase 0).
     """
-    for entry in self._gate_queue:
-      if entry.sequence == token.sequence:
-        already_completed = entry.completed
-        entry.completed = True
-        if not already_completed:
-          self._advance_prefix()
-        return True
-    return False
+    if token.gate_id != self._gate_id:
+      return False
+    entry = self._gate_entries.get(token.sequence)
+    if entry is None:
+      return False
+    if not entry.completed:
+      entry.completed = True
+      self._advance_prefix()
+    return True
 
   def pending_tokens(self) -> tuple[InboundStanzaToken, ...]:
     """Tokens of every still-uncompleted publication-backed entry (the observation seam).
@@ -185,7 +220,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     inspection surface exists for the tests and diagnostics of the gate itself.
     """
     return tuple(
-      InboundStanzaToken(sequence=entry.sequence)
+      InboundStanzaToken(gate_id=self._gate_id, sequence=entry.sequence)
       for entry in self._gate_queue
       if entry.publication_backed and not entry.completed
     )
@@ -203,7 +238,8 @@ class PublicationAwareStreamManagement(XEP_0198):
     """Advance the counter to the longest completed prefix and report the move (module docstring)."""
     advanced = False
     while self._gate_queue and self._gate_queue[0].completed:
-      self._gate_queue.popleft()
+      entry = self._gate_queue.popleft()
+      del self._gate_entries[entry.sequence]
       self.handled = (self.handled + 1) % MAX_SEQ
       advanced = True
     if advanced:
@@ -216,7 +252,7 @@ class PublicationAwareStreamManagement(XEP_0198):
   def _handle_enabled(self, stanza: sm_stanza.Enabled) -> None:
     # The gate resets before the library announces the transition, so every observer of
     # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring).
-    self._gate_queue.clear()
+    self._gate_reset()
     super()._handle_enabled(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def _handle_resumed(self, stanza: sm_stanza.Resumed) -> None:
@@ -224,7 +260,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # stanza objects the resumed transport no longer carries; the server redelivers everything
     # after the h of the <resume> and the redelivered stanzas enqueue fresh entries. The counter
     # continues — the library's _handle_resumed does not reset it.
-    self._gate_queue.clear()
+    self._gate_reset()
     super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def session_end(self, event: object) -> None:
@@ -233,7 +269,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # The library reset the counters (a failed resumption fires session_end itself); the queue
     # follows. No reset-before-super rule here: no bridge observer hangs on this event
     # (module docstring).
-    self._gate_queue.clear()
+    self._gate_reset()
 
   def _handle_ack(self, ack: sm_stanza.Ack) -> None:
     """Validate the server's acknowledgement before the stock bookkeeping runs (module docstring).
@@ -279,10 +315,12 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
   def data_received(self, data: bytes | str) -> None:
     super().data_received(data)
     if not self.stream_close_latched:
-      # The drain's internally settled handling is complete: protocol replies are queued and the
-      # admission replies (if any) are issued or dropped. After a stream-error close nothing may
-      # follow it on the wire, so the drain's entries stay unresolved and the establishment that
-      # follows resets the gate (module docstring).
+      # The drain's internally settled handling is settled: the admission replies (if any) are
+      # issued or dropped, and protocol replies issued inside the drain are on their way. Replies
+      # the library issues through scheduled coroutines are only initiated at this point, which the
+      # drain seam's blanket completion accepts (complete_internally_settled; docs/99-TODO.md).
+      # After a stream-error close nothing may follow it on the wire, so the drain's entries stay
+      # unresolved and the establishment that follows resets the gate (module docstring).
       stream_management_gate(self).complete_internally_settled()
 
   def close_stream_with_error(self, condition: str, detail: str) -> None:

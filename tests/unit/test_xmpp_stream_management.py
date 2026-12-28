@@ -14,8 +14,8 @@ The white-box seam reaches the wrapper's private slixmpp client for the gate plu
 import asyncio
 import unittest
 from collections import deque
-from collections.abc import Awaitable, Callable
-from typing import cast
+from collections.abc import Callable, Coroutine
+from typing import Any, cast
 
 from pydantic import SecretStr
 from slixmpp.xmlstream import StanzaBase
@@ -59,7 +59,8 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     resume_failed_after_first: bool = False,
     downgrade_second_session: bool = False,
     unauthenticated_after_first: bool = False,
-    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+    unauthenticated_second_session: bool = False,
+    post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
       tls=tls,
@@ -68,6 +69,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       stream_management_resume=stream_management_resume,
       resume_failed_after_first=resume_failed_after_first,
       unauthenticated_after_first=unauthenticated_after_first,
+      unauthenticated_second_session=unauthenticated_second_session,
       post_bind=post_bind,
     )
     await server.start()
@@ -215,6 +217,8 @@ class PublicationGateTest(StreamManagementTestCase):
     tokens = self.gate().pending_tokens()
     self.assertEqual(len(tokens), 2)
     # The later message's completion cannot advance the prefix past the blocked head.
+    self.assertTrue(client.mark_stanza_handled(tokens[1]))
+    # Re-committing the same still-pending entry is idempotent and emits nothing further.
     self.assertTrue(client.mark_stanza_handled(tokens[1]))
     await asyncio.sleep(0.05)
     self.assertEqual(self.scripted_server().sm_client_acks, [0])
@@ -431,9 +435,43 @@ class ResumptionTest(StreamManagementTestCase):
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
 
+  async def test_resumed_stream_without_authentication_is_refused(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      await self.wait_enabled()
+      peer.writer.close()
+
+    server = await self.start_server(
+      tls="starttls",
+      unauthenticated_second_session=True,
+      post_bind=scripted,
+    )
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    await client.connect()
+    # The recovery's resume finds the hibernated SM session and the handshake completes, but the
+    # second transport never authenticated (no mechanisms were advertised on it): the establishment
+    # guard refuses the resumed session exactly like a fresh unauthenticated one (client.py), and
+    # the refusal discards the resumption identity so the retry converges on the next, valid
+    # session instead of re-resuming into the same refusal.
+    await self.wait_until(lambda: len(server.sm_resume_requests) > 0, message="the recovery never attempted the resume")
+    await self.wait_until(
+      lambda: self.transitions[-1].state is ConnectionState.RECONNECTED_FRESH,
+      message="the refused resumption never converged on a fresh stream",
+    )
+    # Exactly one resume was ever attempted: the refusal discarded the identity, and the converged
+    # session authenticated normally, so no later recovery re-resumes.
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertEqual(self.transitions[0].state, ConnectionState.DISCONNECTED)
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    converged = self.transitions[-1]
+    assert converged.session is not None
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
 
 class DisconnectedCommitTest(StreamManagementTestCase):
-  """A commit after the wrapper tore down resolves without a client (issue #16)."""
+  """A commit after the wrapper tore down or replaced its client resolves without effect (issue #16)."""
 
   async def test_commit_after_disconnect_is_a_typed_no_op(self) -> None:
     async def scripted(peer: _ScriptedPeer) -> None:
@@ -447,3 +485,45 @@ class DisconnectedCommitTest(StreamManagementTestCase):
     token = self.gate().pending_tokens()[0]
     await client.disconnect()
     self.assertFalse(client.mark_stanza_handled(token))
+
+  async def test_commit_from_a_replaced_client_is_a_typed_no_op(self) -> None:
+    # Every wrapper connect builds a fresh slixmpp client and gate whose sequences restart at zero,
+    # so a token of the previous client carries the same sequence number as the new gate's first
+    # counted stanza. The token's gate identity is the only defense against aliasing: without it a
+    # late commit would mark an unpublished stanza of the replacement stream as handled and the
+    # server would never redeliver it (docs/10-XMPP-Roadmap.md, Phase 0).
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections == 1:
+        await self.wait_enabled()
+        await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+        return
+      # The second session waits for its own enable round: the shared enable event was already
+      # consumed by the first session, and the enable count only grows after the wire answer.
+      await self.wait_until(
+        lambda: self.scripted_server().sm_enable_count >= 2,
+        message="the second session never enabled stream management",
+      )
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>two</body></message>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    stale_token = self.gate().pending_tokens()[0]
+    await client.disconnect()
+    await client.connect()
+    await self.wait_until(
+      lambda: len(self.gate().pending_tokens()) == 1,
+      message="the replacement client's message entry never enqueued",
+    )
+    fresh_token = self.gate().pending_tokens()[0]
+    # The aliasing precondition holds: both gates issued sequence zero for their first stanza.
+    self.assertEqual(fresh_token.sequence, stale_token.sequence)
+    self.assertNotEqual(fresh_token.gate_id, stale_token.gate_id)
+    # The stale commit is refused before the sequence lookup and never touches the live counter.
+    self.assertFalse(client.mark_stanza_handled(stale_token))
+    self.assertEqual(self.gate().handled, 0)
+    self.assertEqual(len(self.gate().pending_tokens()), 1)
+    # The replacement gate's own token resolves normally.
+    self.assertTrue(client.mark_stanza_handled(fresh_token))
+    self.assertEqual(self.gate().handled, 1)

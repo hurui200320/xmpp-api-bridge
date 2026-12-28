@@ -74,7 +74,12 @@ probed):
   drives the counter through the publication-aware gate; a resumed stream re-establishes through
   ``session_resumed`` (``session_start`` does not fire), the logical stream's epoch is allocated per
   fresh establishment and retained across resumption, and a refused establishment discards the
-  resumption state so it cannot be re-resumed into the same refusal.
+  resumption state so it cannot be re-resumed into the same refusal. A resumed stream re-runs SASL
+  on its new transport before the resume round (the library registers its mechanisms feature at
+  order 100 and the SM resume at 9000) and resets its authentication fact on every new connection
+  (the ``connected`` event fires from ``connection_made``), so the wrapper's per-stream
+  authentication enforcement covers resumed establishments with the same ``authenticated`` check as
+  fresh ones.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.

@@ -92,9 +92,12 @@ Establishes a resilient C2S connection before handling chat traffic.
   outbound state closes the stream instead of clamping counters. Successful resumption retains the logical stream's
   `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated
   into its replacement — a late completion for dropped work is a typed no-op that never advances the replacement
-  stream's counter. A resumed stream must still satisfy the configured transport-TLS mode and is refused like any
-  other establishment otherwise; SASL is not re-run on resumption by design, because resumption restores the
-  authenticated session the server already holds.
+  stream's counter; the token's gate identity (`InboundStanzaToken.gate_id`) extends the same rule across replacement
+  wrapper clients, whose fresh gates restart their sequences at zero. A resumed stream must still satisfy the
+  configured transport-TLS mode and the per-stream authentication fact, and is refused like any other establishment
+  otherwise. SASL runs again on the resumed stream's new transport (the library negotiates its mechanisms feature
+  before its resume round) and the library resets the authentication fact on every new connection, so the wrapper
+  enforces the same authentication refusal for resumed establishments as for fresh ones.
 
 **Excluded**: RFC 7395 (XMPP over WebSocket) is out of scope because the bridge use TCP+TLS directly.
 

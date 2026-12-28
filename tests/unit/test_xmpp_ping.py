@@ -14,8 +14,8 @@ per-test ``disconnect`` also proves the recovery bookkeeping tears down cleanly 
 import asyncio
 import math
 import unittest
-from collections.abc import Awaitable, Callable
-from typing import cast
+from collections.abc import Callable, Coroutine
+from typing import Any, cast
 from unittest import mock
 
 from pydantic import SecretStr
@@ -70,7 +70,7 @@ class KeepaliveTestCase(unittest.IsolatedAsyncioTestCase):
     drop_transport_on_first_iq: int = 0,
     unauthenticated_after_first: bool = False,
     resource_per_session: list[str] | None = None,
-    post_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
+    post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
       tls=tls,

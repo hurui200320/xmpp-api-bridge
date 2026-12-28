@@ -121,7 +121,10 @@ jobs:
       # the threshold stays at 58.3 (the ratchet never moves down); the review
       # fixes for the stop() join and the refusal-abort guard measured 58.48. The
       # stream-management driver (Phase 0.3.5, issue #16, measured 60.82 with the
-      # new xmpp/stream_management.py module at 91.60) raised it to 60.8. OMEMO
+      # new xmpp/stream_management.py module at 91.60) raised it to 60.8; the
+      # review fixes for the gate's token identity and the resumed-stream
+      # authentication guard measured 61.00 (stream_management.py at 92.42),
+      # raised to 60.9. OMEMO
       # storage and the probe listener still read 0% until their suites land.
       # The ratchet rule lives in docs/99-TODO.md ("Integration Coverage
       # Threshold Ratchet"): raise --fail-under to the newly measured total
@@ -140,7 +143,7 @@ jobs:
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=60.8 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=60.9 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"

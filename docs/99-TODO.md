@@ -206,6 +206,9 @@ stream-management driver — negotiation with a resumption grant, both acknowled
 publication-aware handled gate, resumption after an abrupt transport loss with retained epoch and bound
 resource, and failed resumption after the server-side SM state expired — raising the measured total to
 60.82% (the new `xmpp/stream_management.py` module measures 91.60% on its own) and the threshold to 60.8%.
+The phase's review fixes (the gate's token identity across replacement clients, the resumed-stream
+authentication guard, and a cross-client commit integration scenario) measured 61.00% with
+`xmpp/stream_management.py` at 92.42%, raising the threshold to 60.9%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
@@ -296,6 +299,22 @@ destroyed together with the stream error and receives `<failed>` before enabling
 bounded round trip through the documented failed-resumption flow, and the server refuses a resumption whose session
 no longer exists, so nothing is corrupted. Worth revisiting on the next slixmpp upgrade: if the library grows a
 post-close hook that wrappers can use, discard the state there as well and drop this record.
+
+## Publication-Aware Gate Completes Coroutine-Answered IQs Before Their Reply Is Queued
+
+The wrapper's handled gate (`xmpp/stream_management.py`) completes every protocol IQ entry at the end of the
+`data_received` drain that carried it, on the premise that the drain's protocol replies are settled by then. The
+premise holds for replies issued inside the drain (XEP-0199 answers through a synchronous handler) but not for the
+library's coroutine-answered plugins: XEP-0030 registers its disco handlers as `CoroutineCallback`, whose coroutines
+are only scheduled during the drain (`CoroutineCallback.run` uses `ensure_future`) and write their reply after it.
+A crash or transport loss between the drain's cumulative acknowledgement and the coroutine's write therefore loses
+that IQ exchange: the acknowledgement claimed a stanza whose required outcome never reached the wire, and XEP-0198
+redelivery will not bring it back. The window is one scheduling turn plus the coroutine's internal awaits per
+query, disco queries are retryable by their peers, and no wrapper seam exists today to learn when a coroutine reply
+was actually written, so this is recorded rather than fixed now. The durable fix is the Phase 1 IQ correlation
+registry (30-NATS-RPC.md, IQ Handling), which knows exactly when a reply was transmitted and can own the completion
+of every internally settled IQ entry instead of the drain seam's blanket rule. Revisit when that slice lands: hand
+it the completion seam and drop this record.
 
 ## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
 

@@ -276,3 +276,35 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # The recovered session works end to end.
     rtt = await client.ping()
     self.assertTrue(rtt >= 0.0)
+
+  async def test_commit_from_a_replaced_client_is_a_typed_no_op(self) -> None:
+    server = get_test_server()
+    bridge_user, bridge_password = await server.register_ephemeral_account()
+    peer_user, peer_password = await server.register_ephemeral_account()
+    client = self.connect_bridge(bridge_user, bridge_password)
+    session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    await settle_server_caps_verification(client)
+    gate = self.gate()
+    peer = await self.connect_peer(peer_user, peer_password)
+    target = session.bound_jid
+    before = {token.sequence for token in gate.pending_tokens()}
+    peer.send_raw(f"<message to='{target}' type='chat'><body>one</body></message>")
+    stale_token = await self.wait_for_new_pending_token(gate, before)
+    # A fresh connect replaces the slixmpp client and its gate: the new gate's sequences restart at
+    # zero, so a late commit for the old client's work must be refused by the token's gate identity
+    # instead of aliasing the replacement's entries (docs/10-XMPP-Roadmap.md, Phase 0).
+    await client.disconnect()
+    session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
+    await settle_server_caps_verification(client)
+    gate = self.gate()
+    target = session.bound_jid
+    before = {token.sequence for token in gate.pending_tokens()}
+    peer.send_raw(f"<message to='{target}' type='chat'><body>two</body></message>")
+    fresh_token = await self.wait_for_new_pending_token(gate, before)
+    self.assertNotEqual(fresh_token.gate_id, stale_token.gate_id)
+    # The stale commit is refused and the replacement's unpublished entry stays pending.
+    self.assertFalse(client.mark_stanza_handled(stale_token))
+    self.assertEqual(len(gate.pending_tokens()), 1)
+    # The replacement gate's own token resolves normally against the real server.
+    self.assertTrue(client.mark_stanza_handled(fresh_token))
+    self.assertEqual(len(gate.pending_tokens()), 0)

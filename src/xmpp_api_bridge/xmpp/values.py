@@ -69,9 +69,12 @@ class InboundStanzaToken:
   ``XmppClient.mark_stanza_handled`` resolves it once the stanza's required outcome is durable — a
   JetStream ``PubAck`` for a stanza-backed event (docs/20-NATS-Producer.md, Unified Ingestion), or
   nothing at all for handling the XMPP layer completed itself (the gate auto-completes those at
-  their drain). The sequence is unique per wrapper client, so a token of a dead stream can never be
-  confused with a replacement stream's entries; committing one is a typed ``False`` no-op that never
-  advances the replacement's counter (docs/10-XMPP-Roadmap.md, Phase 0).
+  their drain). ``gate_id`` names the gate instance that issued the token: every wrapper connect
+  builds a fresh slixmpp client and gate whose sequences restart at zero, so the identity is what
+  keeps a token of a dead client from ever being confused with a replacement client's entries —
+  committing one is a typed ``False`` no-op that never advances the replacement's counter
+  (docs/10-XMPP-Roadmap.md, Phase 0).
   """
 
+  gate_id: str
   sequence: int
