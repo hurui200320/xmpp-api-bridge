@@ -221,9 +221,12 @@ bound) measured 61.39% with `xmpp/stream_management.py` at 82.88% — the pre-re
 and the oversized-`h` branches have no real-server driver and stay unit-covered — raising the
 threshold to 61.3%. The condemned-stream review fix (the gate's `_condemned` flag replacing the
 admission-latch reads, so a peer-sent `<stream:error>` and a refused establishment write no
-acknowledgement either) re-measured 61.54% with `xmpp/stream_management.py` at 83.55% — the
-condemned-drain and refused-establishment branches still have no real-server driver and stay
-unit-covered — raising the threshold to 61.5%.
+acknowledgement either) re-measured between 61.45% (CI) and 61.54% (local): which branch of the
+disconnect-reason classification (`stream_facts.py`, `reason_text`) fires depends on whether the
+wrapper's half-open teardown or the transport loss wins the race, so one statement and one branch
+flip between runs and the threshold stays at 61.3% (the last CI-verified value; the same
+environment-dependent-branch reasoning held the threshold at 58.3% while the measured total settled
+at 58.45%).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.
