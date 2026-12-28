@@ -212,7 +212,10 @@ authentication guard, and a cross-client commit integration scenario) measured 6
 review findings (the fresh-enable full SM session reset, the `send_ack` negotiation guard and
 send-queue ordering, and the resumed-`h` pre-validation) measured 61.14% with
 `xmpp/stream_management.py` at 87.13% — the new condemned-stream and malformed-input branches have no
-real-server driver and stay unit-covered — raising the threshold to 61.1%.
+real-server driver and stay unit-covered — raising the threshold to 61.1%. The follow-up review fixes
+(the close-window commit/ack latch guard, the drain-seam isolation of a condemned stream's unresolved
+entries, and the strict peer-`h` validation) measured 61.23% with `xmpp/stream_management.py` at
+86.74%, raising the threshold to 61.2%.
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
 instead of letting untested layers hide behind a stale number.

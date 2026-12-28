@@ -246,11 +246,13 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     assert first_sm_id is not None
     # The recovery must not land while the server's hibernated session is alive: the relay's
     # accepting socket pauses BEFORE the transport loss (the recovery's connect attempts fail at
-    # TCP level and back off), and stays paused for longer than the stack's configured hibernation
-    # window, so the session state expires server-side.
+    # TCP level and back off), and stays paused for twice the stack's smacks_hibernation_time (5s
+    # in tests/xmpp_server/prosody.cfg.lua), so the expiry is decided by the server's timer and not
+    # by scheduling slack: a Prosody that processes the EOF late must not find the hibernated
+    # session alive when the recovery's resume lands.
     relay.pause_accepting()
     relay.abort_sessions()
-    await asyncio.sleep(6.0)
+    await asyncio.sleep(10.0)
     await relay.resume_accepting()
     # The recovery's resume request now finds no session and Prosody answers <failed/>: the
     # wrapper re-establishes a fresh stream (a new bound resource, a new epoch, clean gate state).

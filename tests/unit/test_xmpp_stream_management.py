@@ -26,6 +26,7 @@ from xmpp_api_bridge.events import ConnectionState
 from xmpp_api_bridge.xmpp import InboundStanzaToken, XmppClient
 from xmpp_api_bridge.xmpp.stream_management import (
   PublicationAwareStreamManagement,
+  StreamManagementClientXMPP,
   stream_management_gate,
 )
 from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
@@ -61,6 +62,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     unauthenticated_after_first: bool = False,
     unauthenticated_second_session: bool = False,
     resume_answer_h: int | str | None = None,
+    hold_after_footer: bool = False,
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
     server = FakeXmppServer(
@@ -72,6 +74,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       unauthenticated_after_first=unauthenticated_after_first,
       unauthenticated_second_session=unauthenticated_second_session,
       resume_answer_h=resume_answer_h,
+      hold_after_footer=hold_after_footer,
       post_bind=post_bind,
     )
     await server.start()
@@ -99,13 +102,19 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     )
     return self._client
 
-  def gate(self) -> PublicationAwareStreamManagement:
-    """White-box access to the live gate plugin (AGENTS.md, "Underscore means internal")."""
+  def inner_client(self) -> StreamManagementClientXMPP:
+    """White-box access to the live slixmpp client (AGENTS.md, "Underscore means internal")."""
     wrapper = self._client
     assert wrapper is not None
     inner = wrapper._client  # pyright: ignore[reportPrivateUsage]
     assert inner is not None
-    return stream_management_gate(inner)
+    # The wrapper's field is declared with the library's client type; the factory seam
+    # (client.py, _build_client) always constructs the wrapper's subclass.
+    return cast("StreamManagementClientXMPP", inner)
+
+  def gate(self) -> PublicationAwareStreamManagement:
+    """White-box access to the live gate plugin (AGENTS.md, "Underscore means internal")."""
+    return stream_management_gate(self.inner_client())
 
   def scripted_server(self) -> FakeXmppServer:
     """The server a scripted phase runs against: the phase fires only after ``start_server`` set it."""
@@ -414,6 +423,95 @@ class CondemnedDrainResidueTest(StreamManagementTestCase):
     self.assertGreaterEqual(rtt, 0.0)
 
 
+class CondemnedStreamCommitTest(StreamManagementTestCase):
+  """A commit landing inside a condemned stream's close window is a typed no-op (issue #16)."""
+
+  async def test_commit_after_the_stream_error_writes_no_acknowledgement(self) -> None:
+    peers: list[_ScriptedPeer] = []
+    window_open = asyncio.Event()
+    token_box: list[InboundStanzaToken] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections > 1:
+        return
+      peers.append(peer)
+      await self.wait_enabled()
+      await peer.send(
+        "<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>one</body></message>"
+      )
+      await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+      token_box.append(self.gate().pending_tokens()[0])
+      # One transport chunk: the unterminated over-allowance stanza triggers the fatal close, whose
+      # latch ends the drain before the gate's seam runs.
+      await peer.send(f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 2000}")
+      await self.wait_until(lambda: self.inner_client().stream_close_latched, message="the fatal close never latched")
+      window_open.set()
+
+    server = await self.start_server(post_bind=scripted, hold_after_footer=True)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=500))
+    await client.connect()
+    await asyncio.wait_for(window_open.wait(), 5.0)
+    # Inside the close window the transport is still up and the latch is set: the commit is a typed
+    # no-op, because nothing may follow the stream error on the wire (docs/20).
+    self.assertFalse(client.mark_stanza_handled(token_box[0]))
+    await self.wait_until(
+      lambda: b"</stream:stream>" in bytes(peers[0].raw_received),
+      message="the client never wrote its stream footer",
+    )
+    await asyncio.sleep(0.3)  # a window in which an unsuppressed write would have reached the wire
+    raw = bytes(peers[0].raw_received)
+    error_at = raw.find(b"<stream:error")
+    self.assertGreaterEqual(error_at, 0)
+    self.assertEqual(raw.find(b"<a xmlns", error_at), -1)
+    # The close still converges on a healthy replacement stream.
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the allowance close never produced the close-and-recover pair",
+      timeout_seconds=10.0,
+    )
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class CondemnedDrainResumptionTest(StreamManagementTestCase):
+  """A condemned drain's internally settled entry stays unresolved across the reconnect (verified:
+  the recovery's ``<resume>`` reported the entry the close latch had suppressed)."""
+
+  async def test_resume_after_a_parse_error_close_reports_the_true_durable_prefix(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # One transport chunk: a complete inbound ping (internally settled at a healthy drain's end)
+      # followed by malformed framing. The stock ParseError close latches the stream and keeps the
+      # resumption state (docs/99-TODO.md), so the recovery attempts a resume — and the suppressed
+      # entry must stay unresolved: the resume reports only the durable prefix.
+      await peer.send(
+        "<iq id='p1' type='get'><ping xmlns='urn:xmpp:ping'/></iq>"
+        "<message type='chat'><body>&undefined;</body></message>"
+      )
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(server.sm_resume_requests) == 1, message="the recovery never resumed")
+    # The latch suppressed the ping's completion in its own drain, and no drain of the replacement
+    # stream may complete it either: the h of the <resume> names only the durable prefix.
+    self.assertIn('h="0"', server.sm_resume_requests[0])
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions] == [ConnectionState.DISCONNECTED, ConnectionState.RESUMED]
+      ),
+      message="the recovery never resumed the stream",
+    )
+    self.assertEqual(self.gate().handled, 0)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
 class ResumedPeerAckTest(StreamManagementTestCase):
   """The <resumed> h is validated before the stock handler resends or reports (verified)."""
 
@@ -476,6 +574,62 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     )
     self.assertIn("policy-violation", self.transitions[1].reason or "")
     self.assertEqual(len(server.sm_resume_requests), 1)
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_out_of_range_resumed_h_closes_instead_of_aliasing_zero(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      peer.writer.close()
+
+    server = await self.start_server(post_bind=scripted, resume_answer_h=_MAX_SEQ)
+    client = self.client(server)
+    await client.connect()
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+      await self.wait_until(
+        lambda: (
+          [transition.state for transition in self.transitions]
+          == [ConnectionState.DISCONNECTED, ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+        ),
+        message="the out-of-range resumed acknowledgement never converged on a fresh stream",
+      )
+    # h is a 0..2^32-1 sequence: 2^32 itself is unusable input, not a modular zero, and the stock
+    # bookkeeping would have silently accepted it as an empty acknowledgement (verified).
+    self.assertIn("policy-violation", self.transitions[1].reason or "")
+    self.assertTrue(any("out-of-range h value" in line for line in logs.output))
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_non_canonical_resumed_h_closes_instead_of_int_parsing_it(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      peer.writer.close()
+
+    server = await self.start_server(post_bind=scripted, resume_answer_h="1_0")
+    client = self.client(server)
+    await client.connect()
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+      await self.wait_until(
+        lambda: (
+          [transition.state for transition in self.transitions]
+          == [ConnectionState.DISCONNECTED, ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+        ),
+        message="the non-canonical resumed acknowledgement never converged on a fresh stream",
+      )
+    # A bare int() would parse "1_0" as 10; the raw-attribute check rejects it as the same class of
+    # unusable bookkeeping instead of letting the modular arithmetic interpret it.
+    self.assertIn("policy-violation", self.transitions[1].reason or "")
+    self.assertTrue(any("non-integer h value" in line for line in logs.output))
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
     await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)

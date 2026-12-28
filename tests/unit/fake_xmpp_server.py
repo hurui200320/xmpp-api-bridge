@@ -43,6 +43,10 @@ from cryptography.x509.oid import NameOID
 _DOMAIN = "srv.unit.test"
 _READ_TIMEOUT_SECONDS = 10.0
 _XML_DECL = "<?xml version='1.0'?>"
+# The close-window hold (``hold_after_footer``): how long a footer-closed managed stream keeps its
+# TCP connection open. The window must outlast the scenario's commit-and-observe beats but stay
+# clearly inside the client's two-second disconnect wait.
+_HOLD_AFTER_FOOTER_SECONDS = 1.5
 
 _STREAM_HEADER = (
   "<?xml version='1.0'?>"
@@ -262,6 +266,12 @@ class FakeXmppServer:
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
     # its own task (asyncio.create_task requires a coroutine object).
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
+    # When the client closes the managed stream with a footer, hold the TCP connection open for a
+    # bounded window instead of closing (the close-window commit scenario): the client's
+    # disconnect flow waits for the peer's close for up to two seconds, and the scenario asserts on
+    # the bytes that arrive inside that window. Everything received is appended to the peer's
+    # ``raw_received`` like any other read.
+    hold_after_footer: bool = False,
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -354,6 +364,7 @@ class FakeXmppServer:
     # A one-shot scripted phase running right after the bind answer; the scenario owns the peer until
     # it returns, then the ordinary bind/ping serving loop resumes.
     self.post_bind = post_bind
+    self.hold_after_footer = hold_after_footer
     self.domain = _DOMAIN
     self.host = "127.0.0.1"
     self.port = 0
@@ -610,54 +621,73 @@ class FakeXmppServer:
     own inbound count answers ``<r/>`` and ``<resumed/>``: every received IQ is one handled stanza,
     and the SM protocol elements are not stanzas (XEP-0198). The scripted phase runs as its own task
     (unlike the inline admission phases): it waits on the enable event this loop sets, and a phase
-    that blocked this loop could never let the loop produce the event it waits for.
+    that blocked this loop could never let the loop produce the event it waits for. With
+    ``hold_after_footer``, a footer-closed stream keeps the TCP connection open for a bounded window
+    and keeps recording (the constructor comment).
     """
     names = (b"iq", b"enable", b"resume", b"a", b"r")
-    while True:
-      name, block = await peer.take_element(names)
-      if name == b"iq":
-        self.sm_server_inbound += 1
-        if self.post_bind is not None and b"<bind" in block:
-          await self._answer_iq(peer, block, run_post_bind=False)
-          # The phase is a coroutine function by type (the constructor comment); the task keeps the
-          # test-server lifecycle's no-abandoned-task rule (close() cancels and joins it).
-          phase = asyncio.create_task(self.post_bind(peer), name="fake-sm-post-bind")
-          self._tasks.add(phase)
-          phase.add_done_callback(self._tasks.discard)
-        else:
-          await self._answer_iq(peer, block)
-      elif name == b"enable":
-        self.enable_elements_seen += 1
-        # A fresh <enabled> starts both sides at zero (the counters of a new SM session). The wire
-        # answer goes out and the phase event is set before the counters flip, so a scripted phase
-        # waiting on the event cannot overtake the <enabled> on the wire with traffic the client
-        # must count post-enable.
-        self.sm_server_inbound = 0
-        if self.stream_management_resume:
-          self._sm_session_id += 1
-          await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}' id='fake-sm-{self._sm_session_id}' resume='true'/>")
-        else:
-          await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}'/>")
-        self.sm_enabled.set()
-        self.sm_enable_count += 1
-      elif name == b"a":
-        h_value = _extract_attribute(block, b"h")
-        self.sm_client_acks.append(int(h_value) if h_value else 0)
-      elif name == b"r":
-        self.sm_client_requests += 1
-        await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
-      elif name == b"resume":
-        self.sm_resume_requests.append(block.decode())
-        if self.resume_failed_after_first:
-          # The scripted failure ends the old SM session; the fresh enable after the client's bind
-          # starts a new SM session with zeroed counters (the <enable> branch resets them).
-          await peer.send(f"<failed xmlns='{_SM_NAMESPACE}'/>")
+    try:
+      while True:
+        name, block = await peer.take_element(names)
+        if name == b"iq":
+          self.sm_server_inbound += 1
+          if self.post_bind is not None and b"<bind" in block:
+            await self._answer_iq(peer, block, run_post_bind=False)
+            # The phase is a coroutine function by type (the constructor comment); the task keeps the
+            # test-server lifecycle's no-abandoned-task rule (close() cancels and joins it).
+            phase = asyncio.create_task(self.post_bind(peer), name="fake-sm-post-bind")
+            self._tasks.add(phase)
+            phase.add_done_callback(self._tasks.discard)
+          else:
+            await self._answer_iq(peer, block)
+        elif name == b"enable":
+          self.enable_elements_seen += 1
+          # A fresh <enabled> starts both sides at zero (the counters of a new SM session). The wire
+          # answer goes out and the phase event is set before the counters flip, so a scripted phase
+          # waiting on the event cannot overtake the <enabled> on the wire with traffic the client
+          # must count post-enable.
           self.sm_server_inbound = 0
+          if self.stream_management_resume:
+            self._sm_session_id += 1
+            await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}' id='fake-sm-{self._sm_session_id}' resume='true'/>")
+          else:
+            await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}'/>")
+          self.sm_enabled.set()
+          self.sm_enable_count += 1
+        elif name == b"a":
+          h_value = _extract_attribute(block, b"h")
+          self.sm_client_acks.append(int(h_value) if h_value else 0)
+        elif name == b"r":
+          self.sm_client_requests += 1
+          await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
+        elif name == b"resume":
+          self.sm_resume_requests.append(block.decode())
+          if self.resume_failed_after_first:
+            # The scripted failure ends the old SM session; the fresh enable after the client's bind
+            # starts a new SM session with zeroed counters (the <enable> branch resets them).
+            await peer.send(f"<failed xmlns='{_SM_NAMESPACE}'/>")
+            self.sm_server_inbound = 0
+          else:
+            # Resumption continues the logical stream: the counters carry over (XEP-0198). A scripted
+            # literal (constructor docstring) overrides the counter for the malformed/inconsistent
+            # resumed-answer scenarios.
+            h = self.resume_answer_h if self.resume_answer_h is not None else self.sm_server_inbound
+            await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{h}'/>")
         else:
-          # Resumption continues the logical stream: the counters carry over (XEP-0198). A scripted
-          # literal (constructor docstring) overrides the counter for the malformed/inconsistent
-          # resumed-answer scenarios.
-          h = self.resume_answer_h if self.resume_answer_h is not None else self.sm_server_inbound
-          await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='{h}'/>")
-      else:
-        raise AssertionError(f"fake server read an unexpected element {name!r}")
+          raise AssertionError(f"fake server read an unexpected element {name!r}")
+    except ConnectionError as exc:
+      if not (self.hold_after_footer and "footer" in str(exc)):
+        raise
+      # The close-window hold (constructor comment): the client sent its stream error and footer and
+      # is waiting for the peer's close, so reads continue and everything that arrives inside the
+      # window lands in raw_received for the scenario's assertions.
+      loop = asyncio.get_running_loop()
+      deadline = loop.time() + _HOLD_AFTER_FOOTER_SECONDS
+      while loop.time() < deadline:
+        try:
+          chunk = await asyncio.wait_for(peer.reader.read(4096), timeout=0.2)
+        except TimeoutError:
+          continue
+        if not chunk:
+          return
+        peer.raw_received += chunk

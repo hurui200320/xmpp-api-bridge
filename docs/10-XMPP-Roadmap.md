@@ -89,16 +89,21 @@ Establishes a resilient C2S connection before handling chat traffic.
   error reply has been issued or dropped) completes at its own point in the same order. An inbound `<r/>` is answered
   with the current durable prefix — never past work still blocked on publication — and a completion that unblocks the
   prefix later emits exactly one cumulative acknowledgement; the acknowledgement is written only while stream management
-  is negotiated on the current stream, and it is queued through the client's send path so it reaches the wire after the
+  is negotiated on the current stream and the stream's error close has not run (nothing may follow a stream error on
+  the wire, 20-NATS-Producer.md, Inbound XML Admission; a completion landing inside that close window is a typed no-op),
+  and it is queued through the client's send path so it reaches the wire after the
   replies whose settlement it reports. A server acknowledgement inconsistent with the bridge's outbound state, or one
-  carrying no usable `h` sequence, closes the stream instead of clamping counters; the validation runs before the
+  carrying no usable `h` sequence (missing, non-integer, or outside the 0..2^32-1 sequence range), closes the stream
+  instead of clamping counters; the validation runs before the
   library's resumption handler, so a bad `<resumed>` can neither report a resumed session nor resend stanzas onto the
   stream being closed. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
   only its unacknowledged queue), so a replacement stream is never closed by the previous session's stale counters.
   Successful resumption retains the logical stream's
   `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated
   into its replacement — a late completion for dropped work is a typed no-op that never advances the replacement
-  stream's counter; the token's gate identity (`InboundStanzaToken.gate_id`) extends the same rule across replacement
+  stream's counter, and the entries a condemned stream's final drain left unresolved stay unresolved across the
+  reconnect (no later drain completes them), so a following `<resume>` reports only the prefix that was durable before
+  the loss; the token's gate identity (`InboundStanzaToken.gate_id`) extends the same rule across replacement
   wrapper clients, whose fresh gates restart their sequences at zero. A resumed stream must still satisfy the
   configured transport-TLS mode and the per-stream authentication fact, and is refused like any other establishment
   otherwise. SASL runs again on the resumed stream's new transport (the library negotiates its mechanisms feature

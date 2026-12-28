@@ -371,8 +371,9 @@ class XmppClient:
     inside the XMPP layer never needs this call (the gate auto-completes it, ``stream_management.py``).
     The gate advances the cumulative XEP-0198 counter to the longest completed prefix and emits the
     cumulative acknowledgement when it moved. ``False`` means the token resolves to nothing — the
-    entry was already claimed, its stream ended and the establishment that followed dropped it, or
-    the token belongs to a replaced wrapper client's gate — and the call never advances a
+    entry was already claimed, its stream ended, its stream was condemned and closed (no
+    acknowledgement follows a stream error, docs/20; a commit inside the close window is a typed
+    no-op), or the token belongs to a replaced wrapper client's gate — and the call never advances a
     replacement stream's or client's counter (docs/10-XMPP-Roadmap.md, Phase 0; the identity rule
     lives in ``InboundStanzaToken``).
     """

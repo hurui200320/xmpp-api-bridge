@@ -14,10 +14,12 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   longest completed prefix, so blocked work is never overtaken: an inbound ``<r/>`` is answered with
   the current durable prefix (the wrapper's ``send_ack`` reads the gate-advanced counter), and a
   completion that unblocks the prefix later emits exactly one cumulative acknowledgement. The
-  acknowledgement is written only while the inbound direction is negotiated on the current stream —
-  a dead stream's counter must never reach a replacement transport during its feature negotiation —
-  and it is queued through the client's send path, so it reaches the wire after the rejection and
-  protocol replies whose settlement it reports (docs/20, Inbound XML Admission).
+  acknowledgement is written only while the inbound direction is negotiated on the current stream
+  and the stream's error close has not run — a dead stream's counter must never reach a replacement
+  transport during its feature negotiation, and nothing may follow a stream error on the wire
+  (docs/20, Inbound XML Admission), so a completion landing inside a condemned stream's close window
+  is a typed ``False`` no-op — and the acknowledgement is queued through the client's send path, so
+  it reaches the wire after the rejection and protocol replies whose settlement it reports.
 - Completion is classified at enqueue time. Handling that completes inside the XMPP layer — protocol
   IQ answers (30-NATS-RPC.md, IQ Handling: internal exchanges never produce NATS events) and rejected
   stanzas (docs/20, Inbound XML Admission: counted as handled only after the rejection reply is
@@ -31,25 +33,32 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   Their Reply Is Queued").
 - Inconsistent input closes instead of corrupting: a server acknowledgement claiming more outstanding
   stanzas than the client has in flight, moving the cumulative sequence backward (the modular
-  arithmetic surfaces both as the same impossibility), or carrying no usable ``h`` value (missing or
-  non-integer) ends the stream with a ``policy-violation`` stream error. The validation reads the raw
-  attribute instead of the library's ``get_h``, whose bare ``int()`` raises inside the stream handler
-  where slixmpp's ``recv_stanza`` swallows it into a no-op ``stanza.exception`` — a malformed ``<a>``
-  was silently ignored, and a malformed ``<resumed>`` resolved the handshake waiter without ever
-  firing ``session_resumed``, wedging the recovery. The validation also runs before the stock
-  ``<resumed>`` handler, whose unconditional resend-and-``session_resumed`` path would otherwise
-  report a resumed session the bridge had just closed. The stock acknowledgement bookkeeping clamps
-  and continues, which would silently replace the bridge's counters with the peer's.
+  arithmetic surfaces both as the same impossibility), or carrying no usable ``h`` value (missing,
+  non-integer, or outside the 0..2^32-1 sequence range) ends the stream with a ``policy-violation``
+  stream error. The validation reads the raw attribute instead of the library's ``get_h``, whose
+  bare ``int()`` raises inside the stream handler where slixmpp's ``recv_stanza`` swallows it into a
+  no-op ``stanza.exception`` — a malformed ``<a>`` was silently ignored, and a malformed
+  ``<resumed>`` resolved the handshake waiter without ever firing ``session_resumed``, wedging the
+  recovery; the same bare ``int()`` also accepts ``"1_0"``, whitespace, Unicode digits, and values
+  at or beyond ``2^32``, whose modular arithmetic silently aliases them onto smaller sequences.
+  The validation also runs before the stock ``<resumed>`` handler, whose unconditional
+  resend-and-``session_resumed`` path would otherwise report a resumed session the bridge had just
+  closed. The stock acknowledgement bookkeeping clamps and continues, which would silently replace
+  the bridge's counters with the peer's.
 - Stream transitions reset the gate and the SM session state with the library's own changes. A fresh
   ``<enable>`` starts a new SM session on both sides (XEP-0198), so the wrapper resets ``last_ack``,
   ``seq``, and the request window when the stock outbound filter sees the enable: the stock
   implementation clears only the unacknowledged queue, and a replacement stream's first server
   acknowledgement would otherwise be read against the dead session's ``last_ack``, closing every
   recovery after a condemned stream (verified). A fresh ``<enabled>`` then starts both sides at zero
-  and drops every entry of the dead stream; a successful ``<resumed>`` drops the pre-loss pending
-  entries (the server redelivers everything after the ``h`` the client reported in ``<resume>``, and
-  the redelivered stanzas enqueue fresh entries) while the cumulative counter continues; the
-  ``session_end`` a failed resumption fires resets everything. Old pending
+  and drops every entry of the dead stream — including the entries a condemned stream's final drain
+  left unresolved: the drain seam completes entries only while the inbound direction is negotiated
+  on the current stream, so no drain of the replacement stream completes them before the reset, and
+  the ``h`` of a subsequent ``<resume>`` reports only the prefix that was durable before the loss
+  (verified); a successful ``<resumed>`` drops the pre-loss pending entries (the server redelivers
+  everything after the ``h`` the client reported in ``<resume>``, and the redelivered stanzas
+  enqueue fresh entries) while the cumulative counter continues; the ``session_end`` a failed
+  resumption fires resets everything. Old pending
   work is never migrated into a replacement stream, and a late ``commit`` for a dropped entry is a
   typed ``False`` that never advances the replacement's counter. The same holds across replacement
   wrapper clients: every connect builds a fresh gate whose sequences restart at zero, so each token
@@ -201,8 +210,14 @@ class PublicationAwareStreamManagement(XEP_0198):
     disco) are only initiated at this point; the drain seam's blanket completion accepts that
     bounded gap and its consequences (docs/99-TODO.md, "Publication-Aware Gate Completes
     Coroutine-Answered IQs Before Their Reply Is Queued"). The prefix advance emits the cumulative
-    acknowledgement when it moved.
+    acknowledgement when it moved. The seam only completes entries while the inbound direction is
+    negotiated on the current stream: the drains of a replacement stream before its
+    ``<enabled>``/``<resumed>`` leave a condemned stream's unresolved entries alone, so the
+    establishment's gate reset drops them instead of a later drain completing them into the dead
+    session's counter (module docstring, stream transitions).
     """
+    if not self.enabled_in:
+      return
     while self._gate_unsettled:
       self._gate_unsettled.popleft().completed = True
     self._advance_prefix()
@@ -214,11 +229,14 @@ class PublicationAwareStreamManagement(XEP_0198):
     marked by an earlier one); ``False`` when it is not — its sequence was already claimed by the
     prefix advance, its stream ended, or the token belongs to another gate instance (a previous
     wrapper client's gate: every connect builds a fresh client whose sequences restarted at zero, so
-    the identity check is what keeps a late completion from ever resolving there). A ``False``
-    result never touches the live counter, so a late completion callback cannot acknowledge into a
-    replacement stream or client (docs/10-XMPP-Roadmap.md, Phase 0).
+    the identity check is what keeps a late completion from ever resolving there). The same refusal
+    applies while the stream's error close has run: nothing may follow a stream error on the wire
+    (docs/20, Inbound XML Admission), so a commit landing inside a condemned stream's close window
+    is a typed no-op that never advances the dead counter. A ``False`` result never touches the live
+    counter, so a late completion callback cannot acknowledge into a replacement stream or client
+    (docs/10-XMPP-Roadmap.md, Phase 0).
     """
-    if token.gate_id != self._gate_id:
+    if token.gate_id != self._gate_id or cast("StreamManagementClientXMPP", self.xmpp).stream_close_latched:
       return False
     entry = self._gate_entries.get(token.sequence)
     if entry is None:
@@ -265,19 +283,24 @@ class PublicationAwareStreamManagement(XEP_0198):
       self.send_ack()
 
   def send_ack(self) -> None:
-    """Answer an acknowledgement request with the durable prefix, under the wrapper's two rules.
+    """Answer an acknowledgement request with the durable prefix, under the wrapper's three rules.
 
     The stock method writes whenever a transport exists; the wrapper only answers while the inbound
     direction is negotiated on the current stream (``enabled_in``): between a transport loss and the
     next ``<enabled>``/``<resumed>`` the gate still holds the dead stream's counter, and the stock
     write would put its acknowledgement onto a replacement transport during feature negotiation —
-    before authentication, on a stream that has not negotiated SM at all (verified). The
-    acknowledgement is also queued through the client's send path instead of the stock raw write:
+    before authentication, on a stream that has not negotiated SM at all (verified). The same
+    suppression applies after the stream's error close (``stream_close_latched``): nothing may
+    follow a stream error on the wire (docs/20, Inbound XML Admission), so neither the drain seam's
+    prefix advance nor a commit inside the close window may write an acknowledgement onto the
+    condemned transport. The acknowledgement is also queued through the client's send path instead
+    of the stock raw write:
     the send queue orders it after the rejection and protocol replies whose settlement it reports,
     where ``send_raw`` let a crash between the two writes lose the reply while the server had
     already stopped redelivering the stanza (docs/20, Inbound XML Admission).
     """
-    if not self.enabled_in:
+    client = cast("StreamManagementClientXMPP", self.xmpp)
+    if not self.enabled_in or client.stream_close_latched:
       return
     if not self.xmpp.transport:  # pyright: ignore[reportUnknownMemberType] — the stock guard, on the untyped client seam
       return
@@ -357,10 +380,13 @@ class PublicationAwareStreamManagement(XEP_0198):
 
     ``h`` counts our outbound stanzas the server received. A value that would release more entries
     than the client has outstanding — or, through the same modular arithmetic, one that moves
-    backward — means the peer's SM state and ours have diverged beyond repair. A missing or
-    non-integer ``h`` is the same class of unusable bookkeeping. The attribute is read from the raw
-    element instead of the library's ``get_h``: the library parses it with a bare ``int()`` whose
-    ``ValueError`` (and whose ``None`` for a missing attribute) escapes inside the stream handler,
+    backward — means the peer's SM state and ours have diverged beyond repair. A missing value, a
+    non-integer one, and a value at or beyond ``MAX_SEQ`` (whose modular arithmetic would silently
+    alias it onto a smaller sequence) are the same class of unusable bookkeeping; the raw check
+    rejects the ``"1_0"``, signed, whitespace, and Unicode-digit variants a bare ``int()`` would
+    still parse. The attribute is read from the raw element instead of the library's ``get_h``: the
+    library parses it with a bare ``int()`` whose ``ValueError`` (and whose ``None`` for a missing
+    attribute) escapes inside the stream handler,
     where slixmpp's ``recv_stanza`` swallows it into a no-op ``stanza.exception`` — a malformed
     ``<a>`` was silently ignored, and a malformed ``<resumed>`` resolved the handshake waiter
     without ever firing ``session_resumed``, wedging the recovery (verified against slixmpp 1.18).
@@ -368,10 +394,11 @@ class PublicationAwareStreamManagement(XEP_0198):
     raw = ack.xml.get("h")
     if raw is None:
       return "the peer's acknowledgement element carries no h value"
-    try:
-      reported = int(raw)
-    except ValueError:
+    if not raw.isascii() or not raw.isdigit():
       return "the peer's acknowledgement element carries a non-integer h value"
+    reported = int(raw)
+    if reported >= MAX_SEQ:
+      return f"the peer's acknowledgement element carries an out-of-range h value: {raw}"
     # The plugin's unacknowledged queue is untyped (slixmpp 1.18); the queue is pinned with an
     # explicit cast like the other library-boundary reads of this module.
     unacked_queue = cast(
