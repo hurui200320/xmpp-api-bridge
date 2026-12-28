@@ -229,7 +229,15 @@ environment-dependent-branch reasoning held the threshold at 58.3% while the mea
 at 58.45%).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
-instead of letting untested layers hide behind a stale number.
+instead of letting untested layers hide behind a stale number. The issue #16 review fixes (the raw-spelling
+`h` bound closing the zero-padded and oversized server acknowledgements, the rejected-element
+classification gating the handled counter, the clean-stream-end acknowledgement latch, and the
+wrapper-owned resume/enable rounds) measured 62.48% with `xmpp/stream_management.py` at 84.01% — the
+zero-padded and oversized-`h` closes, the rejected non-stanza and rejected `<stream:error>` paths, the
+clean-footer latch, and the mid-round transport-loss recovery have no real-server driver and stay
+unit-covered — raising the threshold to 62.3% (the same environment-dependent disconnect-reason
+classification in `stream_facts.py` flips one statement and one branch between runs, so the threshold
+holds the measured total minus the observed run-to-run gap).
 
 ## Upstream slixmpp Stream-Error Serializer Defect
 
@@ -304,6 +312,25 @@ handler and is silently ignored (`Iq.unhandled` answers feature-not-implemented 
 for an unmatched result), and the dead request itself was already settled by its own deadline. Worth
 re-verifying on the next slixmpp upgrade: if the library starts clearing the queue on stream teardown, the
 stale-flush window disappears and this record can be dropped.
+
+## Upstream slixmpp XEP-0198 Feature-Round Waiters Survive a Mid-Round Transport Loss
+
+slixmpp 1.18's `XEP_0198._handle_sm_feature` registers its resume and enable answer waiters under the fixed
+names `resumed_or_failed` and `enabled_or_failed`, and nothing removes them when the transport dies mid-round
+(the waiters match by element, not by name, so they stay registered until a matching element arrives or the
+30-second `Waiter.wait` default expires). Three consequences, all verified against 1.18: the next connection's
+round dies on `register_handler`'s same-name collision, which kills the feature task before bind can run — no
+session, and the wrapper's recovery wedges because `_recovery_armed` suppresses every further request until a
+session comes back; a stale round woken by a later stream's answer element fires `session_end`
+unconditionally, resetting the replacement stream's live SM counters; and a stale round returning normally lets
+its feature task continue onto the replacement transport, where the stock loop runs the next feature (bind) and
+establishes a second session on a stream the server had already resumed. The wrapper works around all three by
+owning both rounds (`src/xmpp_api_bridge/xmpp/stream_management.py`, `_run_resume_round`, `_run_enable_round`,
+`_await_round_answer`): a unique per-round waiter removed with the round, a wait bounded at the library's own
+response timeout and woken by the stream-end future, and a stale round that halts its feature task instead of
+letting the stock loop continue it. Worth re-verifying on the next slixmpp upgrade: if the library removes its
+round waiters on stream teardown or names them uniquely, the wrapper's rounds can shrink back to the stock
+branches and this record can be dropped.
 
 ## Publication-Aware Gate Completes Coroutine-Answered IQs Before Their Reply Is Queued
 

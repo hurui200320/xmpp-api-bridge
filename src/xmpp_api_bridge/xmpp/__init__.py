@@ -76,7 +76,13 @@ probed):
   fresh establishment and retained across resumption, and a refused establishment discards the
   resumption state so it cannot be re-resumed into the same refusal; every stream-error close
   discards it as well, including the library's framing-violation close through the wrapper's close
-  latch, so a condemned stream never attempts resumption (docs/20, Inbound XML Admission). The
+  latch, so a condemned stream never attempts resumption (docs/20, Inbound XML Admission). A
+  cleanly ended stream — the wrapper's teardown footer, or the peer's closing footer — keeps the
+  state but latches the gate's write paths, because nothing may follow the closing tag on the wire
+  (docs/20). The resume round is the wrapper's own (the stock round's fixed-name answer waiter
+  survives a mid-round transport loss and would collide with the next attempt): it carries a unique
+  waiter, a bounded wait, and a guard that keeps a round whose transport died from touching the
+  replacement stream's state. The
   resume round itself is withheld from a transport that cannot pass the establishment guards
   (transport TLS when configured, the per-stream authentication fact): the plugin evaluates them
   before the stock feature handler sends ``<resume>`` and ends the stream with the condemned-stream

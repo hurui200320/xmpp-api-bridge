@@ -373,7 +373,9 @@ class XmppClient:
     cumulative acknowledgement when it moved. ``False`` means the token resolves to nothing — the
     entry was already claimed, its stream ended, its stream was condemned and closed (no
     acknowledgement follows a stream error, docs/20; a commit inside the close window is a typed
-    no-op), or the token belongs to a replaced wrapper client's gate — and the call never advances a
+    no-op), or its stream ended cleanly (nothing may follow the closing tag on the wire, docs/20; a
+    commit after the footer is the same typed no-op), or the token belongs to a replaced wrapper
+    client's gate — and the call never advances a
     replacement stream's or client's counter (docs/10-XMPP-Roadmap.md, Phase 0; the identity rule
     lives in ``InboundStanzaToken``).
     """

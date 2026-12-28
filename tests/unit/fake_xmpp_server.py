@@ -290,6 +290,12 @@ class FakeXmppServer:
     # wire, and the scenario asserts on ``raw_received`` like the footer hold. Without the flag the
     # element simply ends the scripted session.
     hold_after_stream_error: bool = False,
+    # The mid-round connection-loss scenarios (issue #16 review fixes): the serving loop drops the
+    # connection instead of answering the first N ``<resume>``/``<enable>`` elements it reads, so a
+    # round loses its transport while its answer is pending. The counter makes the drop one-shot:
+    # the retry's round must be answered, or the scenario would loop by construction.
+    drop_connection_on_resume: int = 0,
+    drop_connection_on_enable: int = 0,
   ) -> None:
     self.tls = tls
     self.advertise_mechanisms = advertise_mechanisms
@@ -356,6 +362,9 @@ class FakeXmppServer:
     self.resume_gate = resume_gate
     self.resume_read = asyncio.Event()
     self.release_resume = asyncio.Event()
+    # The remaining one-shot connection drops of the mid-round scenarios (constructor comment).
+    self.drop_connection_on_resume = drop_connection_on_resume
+    self.drop_connection_on_enable = drop_connection_on_enable
     self.unsolicited_resumed_before_auth = unsolicited_resumed_before_auth
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
@@ -694,6 +703,12 @@ class FakeXmppServer:
             await self._answer_iq(peer, block)
         elif name == b"enable":
           self.enable_elements_seen += 1
+          if self.drop_connection_on_enable > 0:
+            # The mid-round drop (constructor comment): the enable round loses its transport while
+            # its answer is pending; the retry's round is answered (the counter is one-shot).
+            self.drop_connection_on_enable -= 1
+            peer.writer.close()
+            raise ConnectionError("fake server dropped the connection on the enable round as scripted")
           # A fresh <enabled> starts both sides at zero (the counters of a new SM session): the
           # inbound counter resets here, before the wire answer goes out, and the phase event is
           # set after the answer, so a scripted phase waiting on the event cannot overtake the
@@ -714,6 +729,12 @@ class FakeXmppServer:
           await peer.send(f"<a xmlns='{_SM_NAMESPACE}' h='{self.sm_server_inbound}'/>")
         elif name == b"resume":
           self.sm_resume_requests.append(block.decode())
+          if self.drop_connection_on_resume > 0:
+            # The mid-round drop (constructor comment): the resume round loses its transport while
+            # its answer is pending; the retry's round is answered (the counter is one-shot).
+            self.drop_connection_on_resume -= 1
+            peer.writer.close()
+            raise ConnectionError("fake server dropped the connection on the resume round as scripted")
           if self.resume_failed_after_first:
             # The scripted failure ends the old SM session; the fresh enable after the client's bind
             # starts a new SM session with zeroed counters (the <enable> branch resets them).

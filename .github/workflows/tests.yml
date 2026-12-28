@@ -164,7 +164,7 @@ jobs:
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=61.3 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=62.3 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"

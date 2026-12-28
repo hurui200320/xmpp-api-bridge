@@ -90,9 +90,10 @@ Establishes a resilient C2S connection before handling chat traffic.
   error reply has been issued or dropped) completes at its own point in the same order. An inbound `<r/>` is answered
   with the current durable prefix — never past work still blocked on publication — and a completion that unblocks the
   prefix later emits exactly one cumulative acknowledgement; the acknowledgement is written only while stream management
-  is negotiated on the current stream and the stream's error close has not run (nothing may follow a stream error on
-  the wire, 20-NATS-Producer.md, Inbound XML Admission; a completion landing inside that close window is a typed no-op),
-  and it is queued through the client's send path so it reaches the wire after the
+  is negotiated on the current stream and neither the stream's error close nor its clean end has run (nothing may
+  follow the end of the stream on the wire, 20-NATS-Producer.md, Inbound XML Admission; a completion landing inside
+  either window is a typed no-op, and the cleanly ended stream keeps its resumption state), and it is queued through
+  the client's send path so it reaches the wire after the
   replies whose settlement it reports. A server acknowledgement inconsistent with the bridge's outbound state, or one
   carrying no usable `h` sequence (missing, non-integer, or outside the 0..2^32-1 sequence range, padded or oversized
   digit strings included), closes the stream
@@ -109,7 +110,11 @@ Establishes a resilient C2S connection before handling chat traffic.
   inside the resumption window is resynced onto the `h` the `<resume>` request actually carried, so the server's
   redelivery and the client's counter stay aligned; the token's gate identity (`InboundStanzaToken.gate_id`) extends
   the same rule across replacement
-  wrapper clients, whose fresh gates restart their sequences at zero. A resumed stream must still satisfy the
+  wrapper clients, whose fresh gates restart their sequences at zero. The resume and enable rounds are the wrapper's
+  own: the library's fixed-name answer waiters survive a mid-round transport loss and would collide with the next
+  attempt, so each wrapper round carries a unique waiter, bounds its wait at the library's response timeout, wakes when
+  the round's stream ends, and halts a stale round's feature negotiation instead of letting it run the next feature on
+  the replacement transport. A resumed stream must still satisfy the
   configured transport-TLS mode and the per-stream authentication fact: the wrapper withholds the `<resume>` request
   itself from a transport that cannot satisfy those guards (the plugin ends the stream with the condemned-stream close
   before the resume round) and refuses the establishment like any other fresh stream. SASL runs again on the resumed
