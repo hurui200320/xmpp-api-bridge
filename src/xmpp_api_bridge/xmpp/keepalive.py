@@ -2,10 +2,10 @@
 docs/10-XMPP-Roadmap.md, Phase 0).
 
 ``StreamSupervisor`` owns the wrapper's stream-liveness state machine: the periodic XEP-0199
-probe loop, the same-client recovery of a lost or half-open stream, and the typed
-``StreamTransition`` reports to the session owner. It is constructed and driven by
-``XmppClient`` (``client.py``), which supplies every collaborator at construction time and
-keeps ownership of the connect lifecycle itself; the supervisor never reaches into the
+probe loop, the same-client recovery of a lost or half-open stream, the logical-stream epoch
+(issue #16), and the typed ``StreamTransition`` reports to the session owner. It is constructed
+and driven by ``XmppClient`` (``client.py``), which supplies every collaborator at construction
+time and keeps ownership of the connect lifecycle itself; the supervisor never reaches into the
 client's state. The recovery re-establishes the stream on the same slixmpp client object so
 plugin state and — from issue #16 — XEP-0198 resumption state survive, and it deliberately
 avoids slixmpp's ``XMLStream.reconnect`` (its disposable event handler is neither owned nor
@@ -24,6 +24,7 @@ Package-internal API: ``StreamSupervisor``.
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 
 from slixmpp import ClientXMPP
@@ -97,6 +98,23 @@ class StreamSupervisor:
     # resulting stream end, and a transport loss can race, and a probe deadline miss must not
     # stack a second request onto the recovery the disconnected handler already started).
     self._recovery_armed = False
+    # The logical XMPP stream's identity (docs/20-NATS-Producer.md, Event Envelope and Identity;
+    # issue #16). A placeholder until the first attempt begins — never reported, because every
+    # establishment path allocates or retains a real value before any session facts are built:
+    # ``begin_attempt`` allocates for a connect, a fresh re-establishment re-allocates, and a
+    # resumed re-establishment retains the attempt's allocation.
+    self._stream_epoch = str(uuid.uuid4())
+
+  def begin_attempt(self) -> str:
+    """Allocate the logical-stream epoch of a fresh connect attempt (module docstring).
+
+    Called by ``connect`` before the client is built: a new slixmpp client is a new logical
+    stream, so every connect cycle gets a fresh epoch regardless of what the previous one held.
+    The supervisor keeps the value for the session's lifetime — a resumed re-establishment
+    retains it, only a fresh one replaces it (``on_stream_reestablished``).
+    """
+    self._stream_epoch = str(uuid.uuid4())
+    return self._stream_epoch
 
   def start_session(self, client: ClientXMPP) -> None:
     """Begin supervising a newly established session: reset the bookkeeping and arm the probe
@@ -195,7 +213,9 @@ class StreamSupervisor:
     The recovery bookkeeping clears first so a subsequent stream end reports
     ``recovery_scheduled`` accurately, and the session epoch advances immediately: a probe
     deadline that outlives the stream it probed must not count against this one (see
-    ``_watch_keepalive``). A resumed stream keeps its bound JID, so its facts are reported
+    ``_watch_keepalive``). A successful resumption retains the logical stream's epoch (docs/20,
+    Event Envelope and Identity); a fresh re-establishment allocates a new one, because the old
+    logical stream is dead. A resumed stream keeps its bound JID, so its facts are reported
     directly; a fresh stream is reported only after the discovery re-preparation completes
     (``_reprepare_and_report``), so the owner's fresh-stream bootstrap sees a fully prepared
     session. The preparation task captures this session's epoch and reports only while the
@@ -205,7 +225,9 @@ class StreamSupervisor:
     # The session the probes were issued on is gone: stale deadline misses from the previous
     # stream must not trigger a recovery against this one (see _watch_keepalive).
     self._session_epoch += 1
-    session = session_info(client)
+    if not resumed:
+      self._stream_epoch = str(uuid.uuid4())
+    session = session_info(client, self._stream_epoch)
     if resumed:
       self._report_transition(ConnectionState.RESUMED, session=session)
       return
@@ -348,9 +370,16 @@ class StreamSupervisor:
     comes back (``on_stream_reestablished``), when a refusal or a machinery failure makes the
     current request void (``on_refused_stream`` and the guard below), and when the next session
     starts (``start_session``), so the keepalive timeout, the resulting stream end, and a racing
-    transport loss produce exactly one recovery. The zero close wait aborts a half-open stream
-    immediately after attempting the stream footer (docs/10-XMPP-Roadmap.md, Phase 0); with no
-    transport left the library fires ``disconnected`` directly and the handler takes over.
+    transport loss produce exactly one recovery. The half-open stream is aborted without the
+    closing stream tag (docs/10-XMPP-Roadmap.md, Phase 0): a graceful close revokes the server's
+    XEP-0198 resumption token (XEP-0198; the server treats the closing tag as a clean end and
+    destroys the hibernated session), so writing one would turn every keepalive-detected loss
+    into a fresh stream and forfeit the redelivery the resumption exists to provide; ``abort``
+    ends the transport directly and the server keeps the session resumable for the recovery's
+    ``<resume/>``. The reason rides on the client's ``disconnect_reason``: ``abort`` bypasses
+    ``disconnect``'s reason parameter, and ``connection_lost`` reports
+    ``disconnect_reason or exception``. With no transport left the library fires ``disconnected``
+    directly and the handler takes over.
     slixmpp's own ``XMLStream.reconnect`` is deliberately not used: it registers a disposable
     event handler the wrapper neither owns nor can cancel, so a teardown racing the recovery
     could let a fresh, unowned connection attempt start after ``disconnect()`` returned
@@ -361,8 +390,16 @@ class StreamSupervisor:
     self._recovery_armed = True
     _LOGGER.warning("requesting XMPP reconnection for %s: %s", self._owner_jid, reason)
     try:
-      # slixmpp 1.18 leaves XMLStream.disconnect's return untyped; the call is fire-and-forget here.
-      client.disconnect(0.0, reason)  # pyright: ignore[reportUnknownMemberType]
+      if client.transport is None:
+        # No transport left: disconnect() takes its no-transport branch, which fires `disconnected`
+        # directly and writes nothing — exactly the handover the handler below needs.
+        client.disconnect(0.0, reason)  # pyright: ignore[reportUnknownMemberType]
+      else:
+        # A live half-open transport: end it without the closing stream tag (docstring above), and
+        # carry the reason on the attribute `connection_lost` reports. slixmpp 1.18's abort() only
+        # schedules teardown work; the call is fire-and-forget here.
+        client.disconnect_reason = reason
+        client.abort()  # pyright: ignore[reportUnknownMemberType]
     except Exception:
       # A synchronous teardown failure is a bug escape like the connect-start failure in
       # on_stream_lost: it must not wedge the wrapper silently. The flag goes back down so the

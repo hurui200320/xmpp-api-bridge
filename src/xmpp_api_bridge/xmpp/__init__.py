@@ -6,9 +6,10 @@ or slixmpp error types. This package owns the client factory, the bounded connec
 the transport-TLS enforcement, XEP-0199 ping requests, the keepalive probe loop with same-client recovery
 and the typed stream-transition reporting (issue #15, see ``ping.py`` for the request mapping), the
 secure inbound XML admission (issue #13, see the ``admission`` module for its contract and for why
-slixmpp's ``safer-xml-parsing`` extra is not used), and the XEP-0030/XEP-0115 discovery and capabilities
-advertisement (issue #14); stanza projection, stream resumption, and RPC handling arrive with their own
-slices.
+slixmpp's ``safer-xml-parsing`` extra is not used), the XEP-0030/XEP-0115 discovery and capabilities
+advertisement (issue #14), and the XEP-0198 stream management with its publication-aware handled gate and
+stream-epoch allocation (issue #16, see the ``stream_management`` gate, round, and client modules); stanza
+projection and RPC handling arrive with their own slices.
 
 Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
 tests/unit/test_xmpp_disco.py, and tests/unit/test_xmpp_ping.py, except the address-selection bullet,
@@ -46,8 +47,10 @@ probed):
   loss fires ``session_end`` and ``disconnected`` and nothing retries, and the xep_0199 keepalive would
   both disable itself on that event and, for a ping timeout, call ``reconnect`` outside the wrapper's
   lifecycle. The wrapper therefore owns the probe loop (``ping.py`` request mapping, ``keepalive.py``
-  supervisor) and every reconnection: a half-open stream is ended by the wrapper itself
-  (``disconnect(0.0)``), and the ``disconnected`` handler starts the fresh connection on the same
+  supervisor) and every reconnection: a half-open stream is ended by the wrapper itself — the
+  transport is aborted without the closing stream tag when one is live (a graceful close revokes the
+  server's XEP-0198 resumption token, XEP-0198), and the no-transport ``disconnect`` branch fires the
+  event directly — and the ``disconnected`` handler starts the fresh connection on the same
   client object through the wrapper's own ``connect`` seam. slixmpp's ``XMLStream.reconnect`` is
   deliberately not used (its disposable event handler is neither owned nor cancellable, so a teardown
   racing the recovery could start an unowned attempt). slixmpp delivers ``disconnected`` exactly once
@@ -65,6 +68,25 @@ probed):
   cancelled mid-probe leaves slixmpp's deadline housekeeping to clean the registered handler up; the
   library's timeout callback guards already-done futures, so no late exception escapes a cancelled
   probe.
+- Stream management and resumption (issue #16): the library negotiates XEP-0198 on every stream with
+  resumption requested, and once enabled it keeps ``sm_id`` and the counters across a transport loss
+  (``end_session_on_disconnect`` is False, so ``session_end`` does not fire), which is what lets the
+  wrapper's same-client recovery resume instead of re-binding; a resumed stream re-establishes
+  through ``session_resumed`` (``session_start`` does not fire). The gate's rules — the
+  publication-aware handled counter, the unusable-input closes, the resumption and condemned-stream
+  rules, and the write latch — live in the ``stream_management`` module docstring, the wrapper's own
+  resume/enable rounds in ``stream_management_rounds.py``, and the client-side seams in
+  ``stream_management_client.py`` (docs/10-XMPP-Roadmap.md, Phase 0; docs/20-NATS-Producer.md,
+  Inbound XML Admission). The registry override (``stream_management.py``) instantiates the
+  wrapper's plugin subclass under the stock name, and the logical stream's epoch is allocated per
+  fresh establishment and retained across resumption (values.py, ``SessionInfo.stream_epoch``;
+  keepalive.py, ``begin_attempt``). SASL re-runs on a re-established stream's new transport before
+  the resume round (the library registers its mechanisms feature at order 100 and the SM resume at
+  9000) and resets the authentication fact on every new connection (the ``connected`` event fires
+  from ``connection_made``), so the establishment guards cover resumed streams with the same checks
+  as fresh ones: the resume round is withheld from a transport that cannot pass them
+  (stream_management_rounds.py, ``_resume_transport_acceptable``) and the post-establishment check
+  in ``client.py`` (``on_session_resumed``) is the guards' owner and fail-loud backstop.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.
@@ -75,9 +97,9 @@ probed):
   disco#info query without caching or assignment, and a verification string that does not match the
   recomputed hash is rejected, so caps never fabricate support the bridge does not have.
 
-Package-public names: ``XmppClient``, ``SessionInfo``, ``StreamTransition``, ``XmppClientError``,
-``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``, and
-``XmppPingError``. The other modules are package-internal: cross-package callers import only from
+Package-public names: ``XmppClient``, ``SessionInfo``, ``StreamTransition``, ``InboundStanzaToken``,
+``XmppClientError``, ``XmppTimeoutError``, ``XmppConnectionError``, ``XmppTlsError``, ``XmppAuthenticationError``,
+and ``XmppPingError``. The other modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.xmpp``; the white-box tests of this package may import the modules directly
 (AGENTS.md, "Underscore means internal").
 """
@@ -91,12 +113,13 @@ from xmpp_api_bridge.xmpp.errors import (
   XmppTimeoutError,
   XmppTlsError,
 )
-from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
+from xmpp_api_bridge.xmpp.values import InboundStanzaToken, SessionInfo, StreamTransition
 
 __all__ = [
   "XmppClient",
   "SessionInfo",
   "StreamTransition",
+  "InboundStanzaToken",
   "XmppAuthenticationError",
   "XmppClientError",
   "XmppConnectionError",

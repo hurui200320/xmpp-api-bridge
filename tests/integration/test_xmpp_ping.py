@@ -177,6 +177,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # transition callback re-enables forwarding the moment the loss is reported — synchronously
     # before slixmpp's reconnect handler establishes the new session — so the recovered stream's
     # handshake flows normally and Prosody's answers arrive again.
+    # Stream management (issue #16): the half-open teardown aborts the transport without the
+    # closing stream tag (keepalive.py), so mod_smacks keeps the session hibernated and the
+    # recovery's <resume> succeeds — the reported state is RESUMED, like the abrupt-loss class.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -201,16 +204,18 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(lost.reason)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound identity Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random resource, and so is the
+    # logical stream's epoch.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
+      self.assertEqual(back.session.stream_epoch, session.stream_epoch)
     # The recovery re-ran the discovery preparation for the server-assigned resource: the caps
     # verification string is assigned to the new bound JID again.
     self.assertIsNotNone(await caps_verstring_for_current_jid(client))
@@ -222,6 +227,8 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # An abrupt relay-side close with no stream footer is the connection-loss class; the recovery
     # must re-establish through the same relay (the listener never closes) and report both
     # transitions. The default keepalive cadence keeps probing and never fires during this test.
+    # Stream management (issue #16): the abrupt EOF hibernates the SM session server-side and the
+    # recovery resumes it, so the reported state is RESUMED, not a fresh re-establishment.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -236,22 +243,24 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random one.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
   async def test_relayed_transport_loss_recovers_with_keepalive_disabled(self) -> None:
     # docs/00-Intro.md: disabling keepalive leaves transport-loss recovery in place. The relay's
     # abrupt close is the connection-loss class; the disconnected handler re-establishes on the same
-    # client with no probe loop involved, and the recovered session answers pings again.
+    # client with no probe loop involved, and the recovered session answers pings again. With
+    # stream management (issue #16) the abrupt EOF hibernates the SM session server-side, so the
+    # recovery resumes it instead of re-establishing a fresh stream.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -272,15 +281,15 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random one.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 
@@ -310,9 +319,11 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
       await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
     self.assertTrue(any("stream transition receiver failed" in line for line in logs.output))
     self.assertTrue(client.is_connected)
+    # The half-open teardown aborts without the closing stream tag (keepalive.py), so the
+    # server-side SM session survives and the recovery resumes (issue #16).
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
@@ -322,7 +333,12 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # attempt loop in its rescheduled backoff with no transport at all: the probe loop keeps its
     # cadence, every probe finds no stream, and no recovery request is stacked onto the one the
     # disconnected handler already started. Reopening the listener lets the pending backoff land
-    # the re-established session, which answers probes again.
+    # the resumed session, which answers probes again. The pause stays well under slixmpp's first
+    # backoff step (3s: the first attempt raises the wait counter to 1 and the reschedule computes
+    # 1*2+1), so the recovery's landing attempt comes ~3s after the loss — inside the stack's
+    # hibernation window (smacks_hibernation_seconds(), read from tests/xmpp_server/prosody.cfg.lua)
+    # — where the server-side SM session is still alive and the resumption succeeds (issue #16). A
+    # longer pause would push the landing attempt onto the later backoff steps, against the hibernation deadline.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -346,21 +362,30 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
         lambda: any(transition.state is ConnectionState.DISCONNECTED for transition in self.transitions),
         message="the loss transition",
       )
-      await asyncio.sleep(1.0)
+      # A probe cadence (0.1s) of pause still logs several no-stream probes while the recovery's
+      # connection attempts back off.
+      await asyncio.sleep(0.3)
     self.assertTrue(any("found no stream" in line for line in logs.output))
     await relay.resume_accepting()
     await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
     self.assertGreaterEqual(relay.accepted, 2)
     self.assertTrue(client.is_connected)
-    self.assertEqual(
-      [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+    # The landing attempt targets the hibernation window (see the pause above), but under load it
+    # can land past the server-side SM session's expiry, where the recovery re-establishes a fresh
+    # stream instead of resuming. Both outcomes are correct recovery behavior (docs/10), so the
+    # assertion accepts either and pins the retained-resource rule only on the resumed one.
+    self.assertIn(
+      self.transitions[1].state,
+      (ConnectionState.RESUMED, ConnectionState.RECONNECTED_FRESH),
+      msg="the recovery neither resumed nor re-established",
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(back.session)
-    if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+    if back.state is ConnectionState.RESUMED and back.session is not None:
+      # The resumed stream is the same logical stream: the bound resource Prosody assigned on the
+      # first establishment is retained, not replaced with a fresh random one.
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
 

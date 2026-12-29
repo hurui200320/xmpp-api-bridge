@@ -38,12 +38,18 @@ def stream_is_encrypted(client: ClientXMPP) -> bool:
   return "starttls" in client.features or isinstance(client.socket, (ssl.SSLSocket, ssl.SSLObject))
 
 
-def session_info(client: ClientXMPP) -> SessionInfo:
-  """Build the session facts value object from the client's current bound state."""
+def session_info(client: ClientXMPP, stream_epoch: str) -> SessionInfo:
+  """Build the session facts value object from the client's current bound state.
+
+  ``stream_epoch`` is the logical stream's identity the caller holds (the supervisor owns the
+  allocation; issue #16): every establishment path passes the epoch it allocated or retained, so a
+  session can never report an epoch the stream was not assigned.
+  """
   return SessionInfo(
     bound_jid=str(client.boundjid),
     resource=client.boundjid.resource,
     tls_version=_tls_version(client),
+    stream_epoch=stream_epoch,
   )
 
 

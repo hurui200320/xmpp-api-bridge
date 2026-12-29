@@ -52,6 +52,12 @@ http_external_url = "https://127.0.0.1:5281/"
 -- No rate limits: the limits module is omitted so deterministic tests are
 -- never throttled.
 
+-- XEP-0198 stream management (issue #16): the hibernation window must comfortably outlast a
+-- same-client recovery reconnect (seconds) so the successful-resumption test is not flaky, yet
+-- stay short enough that the failed-resumption test can pause the relay's accepting socket and
+-- wait the hibernated state out deterministically instead of restarting the container.
+smacks_hibernation_time = "5s"
+
 modules_enabled = {
   "roster";
   "saslauth";

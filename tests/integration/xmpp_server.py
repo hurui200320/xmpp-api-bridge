@@ -6,13 +6,15 @@ compose_stack.py. This module adds the XMPP-specific readiness probe and
 account provisioning.
 
 Public API: ACCOUNTS_FILE, CA_CERT_PATH, DOMAIN, HOST, STARTTLS_PORT,
-DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, load_accounts, build_ssl_context,
-connect_client, disconnect_and_wait, settle_server_caps_verification,
-caps_verstring_for_current_jid, probe_login, TestXmppServer, get_test_server.
+DIRECT_TLS_PORT, LOGIN_TIMEOUT_SECONDS, smacks_hibernation_seconds,
+load_accounts, build_ssl_context, connect_client, disconnect_and_wait,
+settle_server_caps_verification, caps_verstring_for_current_jid, probe_login,
+TestXmppServer, get_test_server.
 """
 
 import asyncio
 import contextlib
+import re
 import secrets
 import ssl
 import time
@@ -31,6 +33,23 @@ DOMAIN = "xmpp.test"
 HOST = "127.0.0.1"
 STARTTLS_PORT = 5222
 DIRECT_TLS_PORT = 5223
+
+_SMACKS_HIBERNATION_PATTERN = re.compile(r'^smacks_hibernation_time\s*=\s*"(\d+(?:\.\d+)?)s"', re.MULTILINE)
+
+
+def smacks_hibernation_seconds() -> float:
+  """The XEP-0198 hibernation window the shared stack configures (tests/xmpp_server/prosody.cfg.lua).
+
+  The Lua config the server actually runs is the single source (AGENTS.md, "Single Source of
+  Truth"): failed-resumption scenarios wait the hibernated session out, and the recovery scenarios
+  must land their ``<resume>`` inside the window, so the tests read the value from the file instead
+  of mirroring it in a constant that could drift.
+  """
+  match = _SMACKS_HIBERNATION_PATTERN.search((STACK_DIR / "prosody.cfg.lua").read_text(encoding="utf-8"))
+  if match is None:
+    raise RuntimeError("tests/xmpp_server/prosody.cfg.lua no longer configures smacks_hibernation_time")
+  return float(match.group(1))
+
 
 LOGIN_TIMEOUT_SECONDS = 30.0
 _DISCONNECT_TIMEOUT_SECONDS = 5.0

@@ -63,7 +63,9 @@ Establishes a resilient C2S connection before handling chat traffic.
   After session establishment the wrapper runs one server probe at a time, waiting the configured `[xmpp.keepalive]`
   interval before the first and each subsequent probe; a correlated IQ error answer still demonstrates that the stream
   is responsive. The wrapper owns reconnection: when a keepalive reply misses its deadline, or an established stream
-  ends for any other reason the wrapper did not cause, it ends a half-open stream itself and re-establishes the stream
+  ends for any other reason the wrapper did not cause, it ends a half-open stream itself — aborting the transport
+  without the closing stream tag, because a graceful close revokes the server's XEP-0198 resumption token (XEP-0198) —
+  and re-establishes the stream
   on the same slixmpp client through its own connect seam, which keeps XEP-0198 stream resumption (below) possible for
   a recovered stream. A re-establishment attempt that fails before its session is established (a rejected
   authentication round, a mid-negotiation stream error) is a stream end of its own and re-enters the same path, so the
@@ -79,7 +81,57 @@ Establishes a resilient C2S connection before handling chat traffic.
   until the library's deadline housekeeping settles it). Liveness and readiness never change because of ordinary
   XMPP loss or recovery (40-Health-Probe.md).
 - **XEP-0198 (Stream Management)**: Tracks inbound/outbound stanza counts with ACKs and enables Stream Resumption to
-  prevent message loss across transient disconnects.
+  prevent message loss across transient disconnects. The wrapper registers the library's stream-management plugin with
+  resumption requested and adapts it inside the `xmpp/` package (issue #16): the library's stock inbound filter counts
+  every stanza as handled the moment it parses, which would claim a stanza before the publication contract of
+  20-NATS-Producer.md completes, so the wrapper suppresses that automatic advancement and owns the cumulative handled
+  counter through a publication-aware gate. The gate records every counted stanza — admitted or admission-rejected —
+  in arrival order and advances the
+  counter only to the longest completed prefix: a stanza-backed event is marked handled only after its JetStream
+  `PubAck`, while handling that completes inside the XMPP layer (protocol IQ answers, rejected stanzas once their
+  error reply has been issued or dropped) completes at its own point in the same order. An inbound `<r/>` is answered
+  with the current durable prefix — never past work still blocked on publication — and a completion that unblocks the
+  prefix later emits exactly one cumulative acknowledgement; the acknowledgement is written only while stream management
+  is negotiated on the current stream and neither the stream's error close nor its clean end has run (nothing may
+  follow the end of the stream on the wire, 20-NATS-Producer.md, Inbound XML Admission; a completion landing inside
+  either window is a typed no-op, and the cleanly ended stream keeps its resumption state), and it is queued through
+  the client's send path so it reaches the wire after the
+  replies whose settlement it reports. A server acknowledgement inconsistent with the bridge's outbound state, or one
+  carrying no usable `h` sequence (missing, non-integer, or outside the 0..2^32-1 sequence range, padded or oversized
+  digit strings included), closes the stream
+  instead of clamping counters; the validation runs before the
+  library's resumption handler, so a bad `<resumed>` can neither report a resumed session nor resend stanzas onto the
+  stream being closed. A `<resumed/>` with no outstanding `<resume/>` request is the same class of unusable input in
+  every negotiation window and closes the stream the same way: accepting one would mark stream management negotiated
+  without an enable round, leaving the bridge counting inbound stanzas the server does not track while `<enable>` is
+  never sent; the outstanding-request snapshot dies with the stream that sent the request, so a request whose transport
+  was lost mid-round cannot vouch for a later window either. The same rule covers the other two answer elements: an
+  `<enabled/>` that no outstanding `<enable/>` round requested would mark stream management negotiated without an
+  enable round, reset the counters and the pending entries, and let the bridge acknowledge stanzas the server does not
+  track, and a `<failed/>` that no outstanding `<enable/>` or `<resume/>` round requested would drop the outbound
+  queue while the counters and the resumption identity survive — both close the stream the same way, and the
+  outstanding-round marker dies with the stream that sent the request. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
+  only its unacknowledged queue), so a replacement stream is never closed by the previous session's stale counters.
+  Successful resumption retains the logical stream's
+  `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated
+  into its replacement — a late completion for dropped work is a typed no-op that never advances the replacement
+  stream's counter, a condemned stream never resumes at all (every stream-error close discards the resumption state,
+  including the library's own framing-violation close through the wrapper's close latch and a peer-sent `<stream:error>`,
+  whose session the server destroys together with the stream), and a completion landing
+  inside the resumption window is resynced onto the `h` the `<resume>` request actually carried, so the server's
+  redelivery and the client's counter stay aligned; the token's gate identity (`InboundStanzaToken.gate_id`) extends
+  the same rule across replacement
+  wrapper clients, whose fresh gates restart their sequences at zero. The resume and enable rounds are the wrapper's
+  own: the library's fixed-name answer waiters survive a mid-round transport loss and would collide with the next
+  attempt, so each wrapper round carries a unique waiter, bounds its wait at the library's response timeout, wakes when
+  the round's stream ends, and halts a stale round's feature negotiation instead of letting it run the next feature on
+  the replacement transport. A resumed stream must still satisfy the
+  configured transport-TLS mode and the per-stream authentication fact: the wrapper withholds the `<resume>` request
+  itself from a transport that cannot satisfy those guards (the plugin ends the stream with the condemned-stream close
+  before the resume round) and refuses the establishment like any other fresh stream. SASL runs again on the resumed
+  stream's new transport (the library negotiates its mechanisms feature
+  before its resume round) and the library resets the authentication fact on every new connection, so the wrapper
+  enforces the same authentication refusal for resumed establishments as for fresh ones.
 
 **Excluded**: RFC 7395 (XMPP over WebSocket) is out of scope because the bridge use TCP+TLS directly.
 

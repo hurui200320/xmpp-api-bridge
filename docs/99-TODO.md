@@ -201,10 +201,81 @@ white-box tests instead — so the measured total settled at 58.45% and the thre
 ratchet never moves down; `omemo_storage` and the
 `probe` listener still read 0% until their stack-level suites exist: OMEMO storage waits for the `xmpp/` wrapper
 to register the slixmpp-omemo plugin, and the probe listener for its own suite). The same phase's review
-fixes for the stop() join and the refusal-abort guard measured 58.48%.
+fixes for the stop() join and the refusal-abort guard measured 58.48%. Phase 0.3.5 (issue #16) added the
+stream-management driver — negotiation with a resumption grant, both acknowledgement directions, the
+publication-aware handled gate, resumption after an abrupt transport loss with retained epoch and bound
+resource, and failed resumption after the server-side SM state expired — raising the measured total to
+60.82% (the new `xmpp/stream_management.py` module measures 91.60% on its own) and the threshold to 60.8%.
+The phase's review fixes (the gate's token identity across replacement clients, the resumed-stream
+authentication guard, and a cross-client commit integration scenario) measured 61.00% with
+`xmpp/stream_management.py` at 92.42%, raising the threshold to 60.9%. The recovery fixes for the
+review findings (the fresh-enable full SM session reset, the `send_ack` negotiation guard and
+send-queue ordering, and the resumed-`h` pre-validation) measured 61.14% with
+`xmpp/stream_management.py` at 87.13% — the new condemned-stream and malformed-input branches have no
+real-server driver and stay unit-covered — raising the threshold to 61.1%. The follow-up review fixes
+(the close-window commit/ack latch guard, the drain-seam isolation of a condemned stream's unresolved
+entries, and the strict peer-`h` validation) measured 61.23% with `xmpp/stream_management.py` at
+86.74%, raising the threshold to 61.2%. The resumption-hardening review fixes (the withheld resume
+round on refused transports, the resumption-window counter resync, and the peer-`h` decimal-length
+bound) measured 61.39% with `xmpp/stream_management.py` at 82.88% — the pre-resume guard, the resync
+and the oversized-`h` branches have no real-server driver and stay unit-covered — raising the
+threshold to 61.3%. The condemned-stream review fix (the gate's `_condemned` flag replacing the
+admission-latch reads, so a peer-sent `<stream:error>` and a refused establishment write no
+acknowledgement either) re-measured between 61.45% (CI) and 61.54% (local): which branch of the
+disconnect-reason classification (`stream_facts.py`, `reason_text`) fires depends on whether the
+wrapper's half-open teardown or the transport loss wins the race, so one statement and one branch
+flip between runs and the threshold stays at 61.3% (the last CI-verified value; the same
+environment-dependent-branch reasoning held the threshold at 58.3% while the measured total settled
+at 58.45%).
 Each new driver raises the `--fail-under` value in the `Enforce integration coverage threshold` step of
 `.github/workflows/tests.yml` to the newly measured total, so the gate tightens with every counted module
-instead of letting untested layers hide behind a stale number.
+instead of letting untested layers hide behind a stale number. The issue #16 review fixes (the raw-spelling
+`h` bound closing the zero-padded and oversized server acknowledgements, the rejected-element
+classification gating the handled counter, the clean-stream-end acknowledgement latch, and the
+wrapper-owned resume/enable rounds) measured 62.48% with `xmpp/stream_management.py` at 84.01% — the
+zero-padded and oversized-`h` closes, the rejected non-stanza and rejected `<stream:error>` paths, the
+clean-footer latch, and the mid-round transport-loss recovery have no real-server driver and stay
+unit-covered — raising the threshold to 62.3% (the same environment-dependent disconnect-reason
+classification in `stream_facts.py` flips one statement and one branch between runs, so the threshold
+holds the measured total minus the observed run-to-run gap).
+The issue #16 review also split the pre-split `xmpp/stream_management.py` module into the gate
+(`stream_management.py`), the wrapper's resume/enable rounds (`stream_management_rounds.py`), and the
+client subclass (`stream_management_client.py`) for the 800-line file budget; the move relocates
+counted statements without removing any, so the history's per-file percentages refer to the pre-split
+module. The split together with the strengthened redelivery proof re-measured 62.61% (the gate module
+at 86.30%, the rounds at 81.40%, the client subclass at 74.07%) and the threshold stays at 62.3% (the
+same environment-dependent disconnect-reason reasoning: the threshold holds the measured total minus
+the observed run-to-run gap). The second review round (the reconnection-window rejected-stream-error
+discard, the established-stream unsolicited-`<resumed/>` close, the footer-less half-open teardown,
+and the hibernation-window single source) re-measured 62.62% (the gate module at 85.78%, the rounds
+at 81.40%, the client subclass at 74.07%, keepalive at 74.57%) and the threshold stays at 62.3% (the
+same environment-dependent disconnect-reason reasoning). The third review round (the
+negotiation-window unsolicited-`<resumed/>` close extended to every window with the resume-snapshot
+invalidation on stream end, the post-close feature-negotiation latch, and the reviewed
+documentation gaps) re-measured 62.67% and the threshold stays at 62.3% (the same
+environment-dependent disconnect-reason reasoning). The fourth review round (the outstanding-round
+rule closing unsolicited `<enabled/>`/`<failed/>` answers, the teardown write latch moved to the
+`disconnect` call itself, the snapshot-invalidation behavioral scenario, and the reviewed
+test-comment fixes) re-measured 62.87% — the disconnect override is exercised by every teardown in
+the suite, so the measurement rose with the newly covered lines — and the threshold stays at 62.3%
+(the same environment-dependent disconnect-reason reasoning).
+
+## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
+
+slixmpp 1.18's send loop (`xmlstream.py`, `run_filters`) catches every exception from a queued write and
+logs `log.error('Exception raised in send queue:', exc_info=True)`. The wrapper's cumulative XEP-0198
+acknowledgement is queued through `xmpp.send` rather than written raw (`xmpp/stream_management.py`,
+`send_ack` — the send queue orders it after the rejection and protocol replies whose settlement it
+reports, docs/20-NATS-Producer.md, Inbound XML Admission), so a transport that dies between the
+acknowledgement's enqueue and the send loop's next turn makes `send_raw` raise `NotConnectedError`
+inside that loop and produces an ERROR traceback that does not correspond to any bridge defect: the
+acknowledgement is cumulative, the covered stanzas stay covered, and the next `<resume h=...>` or fresh
+`<enable>` re-reports the prefix. The same window applies to any queued stanza that races a teardown,
+so an ERROR line with this traceback during a stream end is expected slixmpp noise, not a regression.
+Recorded rather than fixed: the wrapper cannot intercept the library's loop logging without abandoning
+the send-queue ordering it depends on. Re-verify on the next slixmpp upgrade: if `run_filters` starts
+treating `NotConnectedError` as an expected teardown outcome (debug instead of error), this record can
+be dropped.
 
 ## Upstream slixmpp Stream-Error Serializer Defect
 
@@ -212,7 +283,7 @@ slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix
 top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
 prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
 serializer for its own stream-error closes by writing the RFC 6120 element raw
-(`src/xmpp_api_bridge/xmpp/admission.py`, `_close_stream_with_error`); slixmpp's stock parse-error close still
+(`src/xmpp_api_bridge/xmpp/admission.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
 goes through the broken serializer.
 
 Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
@@ -223,7 +294,7 @@ bridge's own admission closes bypass the serializer and stay well-formed. The de
 an upstream issue and only tracked here.
 
 Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
-in `_close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
+in `close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
 
 ## Upstream slixmpp XEP-0199 Keepalive Scheduling Defects
@@ -280,6 +351,53 @@ for an unmatched result), and the dead request itself was already settled by its
 re-verifying on the next slixmpp upgrade: if the library starts clearing the queue on stream teardown, the
 stale-flush window disappears and this record can be dropped.
 
+## Upstream slixmpp XEP-0198 Feature-Round Waiters Survive a Mid-Round Transport Loss
+
+slixmpp 1.18's `XEP_0198._handle_sm_feature` registers its resume and enable answer waiters under the fixed
+names `resumed_or_failed` and `enabled_or_failed`, and nothing removes them when the transport dies mid-round
+(the waiters match by element, not by name, so they stay registered until a matching element arrives or the
+30-second `Waiter.wait` default expires). Three consequences, all verified against 1.18: the next connection's
+round dies on `register_handler`'s same-name collision, which kills the feature task before bind can run — no
+session, and the wrapper's recovery wedges because `_recovery_armed` suppresses every further request until a
+session comes back; a stale round woken by a later stream's answer element fires `session_end`
+unconditionally, resetting the replacement stream's live SM counters; and a stale round returning normally lets
+its feature task continue onto the replacement transport, where the stock loop runs the next feature (bind) and
+establishes a second session on a stream the server had already resumed. The wrapper works around all three by
+owning both rounds (`src/xmpp_api_bridge/xmpp/stream_management_rounds.py`, `_run_resume_round`, `_run_enable_round`,
+`_await_round_answer`): a unique per-round waiter removed with the round, a wait bounded at the library's own
+response timeout and woken by the stream-end future, and a stale round that halts its feature task instead of
+letting the stock loop continue it. Worth re-verifying on the next slixmpp upgrade: if the library removes its
+round waiters on stream teardown or names them uniquely, the wrapper's rounds can shrink back to the stock
+branches and this record can be dropped.
+
+## Publication-Aware Gate Completes Coroutine-Answered IQs Before Their Reply Is Queued
+
+The wrapper's handled gate (`xmpp/stream_management.py`) completes every protocol IQ entry at the end of the
+`data_received` drain that carried it, on the premise that the drain's protocol replies are settled by then. The
+premise holds for replies issued inside the drain (XEP-0199 answers through a synchronous handler) but not for the
+library's coroutine-answered plugins: XEP-0030 registers its disco handlers as `CoroutineCallback`, whose coroutines
+are only scheduled during the drain (`CoroutineCallback.run` uses `ensure_future`) and write their reply after it.
+A crash or transport loss between the drain's cumulative acknowledgement and the coroutine's write therefore loses
+that IQ exchange: the acknowledgement claimed a stanza whose required outcome never reached the wire, and XEP-0198
+redelivery will not bring it back. The window is one scheduling turn plus the coroutine's internal awaits per
+query, disco queries are retryable by their peers, and no wrapper seam exists today to learn when a coroutine reply
+was actually written, so this is recorded rather than fixed now. The durable fix is the Phase 1 IQ correlation
+registry (30-NATS-RPC.md, IQ Handling), which knows exactly when a reply was transmitted and can own the completion
+of every internally settled IQ entry instead of the drain seam's blanket rule. Revisit when that slice lands: hand
+it the completion seam and drop this record.
+
+## Phase 1 Owes Every Publication-Backed Gate Entry a Commit
+
+The handled gate (`xmpp/stream_management.py`) enqueues one entry per counted stanza and never drops one on its own:
+publication-backed entries (message and presence) wait for the Phase 1 event path to commit them through
+`XmppClient.mark_stanza_handled` (docs/20, Unified Ingestion and Publication Order, step 5). No such caller exists
+yet, so until Phase 1 lands every inbound message or presence accumulates in the gate's queue for the lifetime of
+its stream — bounded only by stream transitions — and the cumulative counter stops advancing at the first
+unpublished stanza, which widens the server's redelivery window after a resumption. This is the intended fail-safe
+posture, not a leak to patch in the gate. Revisit when the Phase 1 delivery seam lands: it must hand each stanza its
+token and commit only after the event's `PubAck`, and a definitive publication failure leaves the entry uncommitted
+under the `INGESTION_DELIVERY_FAILURE` latch (docs/20). This record can then be dropped.
+
 ## Upstream slixmpp IqError Rejects a Missing or Unknown Error Condition
 
 slixmpp 1.18's `IqError.__init__` (`slixmpp/exceptions.py`) forwards the reply's error condition into
@@ -333,8 +451,9 @@ The wrapper's one-fresh-client-per-connect lifecycle gives the same exposure a s
 wrapper-level `connect` discards the library's in-memory peer-caps cache (`MemoryCache`), so after such a reconnect
 each peer's next caps presence re-issues its verification-string query. Keepalive-driven recovery (Phase 0.3.4)
 re-establishes the stream on the same client object, so the cache survives those recoveries and only a fresh
-`connect` clears it; retention beyond the client lifetime remains a decision for the XEP-0198 slice, whose
-resumption keeps one client alive across further transitions.
+`connect` clears it. The XEP-0198 slice (issue #16) settled the retention question: resumption keeps the same
+client object and therefore the same cache, and a fresh `connect` still discards both, so the cache lifetime
+remains the client object's lifetime with no additional retention.
 
 Worth revisiting when the rejection-flood governance work lands or on the next slixmpp upgrade: if the library grows
 a caps-processing rate limit or a per-peer cooldown, adopt it instead of building a second path around it.
@@ -349,10 +468,12 @@ verification-string entry per attempt for the lifetime of the client object. Eac
 abnormal condition, so this is recorded rather than fixed: cleanup would mean purging store entries for JIDs other
 than the current bound JID, which is library-internal state the wrapper deliberately does not reach into.
 
-Worth revisiting in the XEP-0198 slice, which keeps one client alive across further transitions and must decide the
-store's retention story anyway: if slixmpp grows per-JID store eviction or the resumption design settles the store's
-lifetime, adopt that; otherwise measure whether the accumulation matters for a long-lived bridge before adding a
-wrapper-side purge.
+The XEP-0198 slice (issue #16) settled the store's retention story: resumption retains the bound JID and adds no
+entries, and only a fresh re-establishment inside one client's recovery loop adds one small disco node and one
+verification-string entry — an abnormal retry condition bounded by the client object's lifetime, since every
+wrapper-level `connect` discards the client together with its stores. The wrapper keeps the library's stores
+untouched; no purge was added, and a future revisit only makes sense if slixmpp grows per-JID store eviction or
+long-run measurement shows the accumulation matters.
 
 ## Rejection Reply and Log Volume Under Violation Floods
 
