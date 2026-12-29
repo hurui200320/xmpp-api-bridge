@@ -29,7 +29,11 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   ``<stream:features>``, a non-stanza top-level element) would claim a stanza the server never sent
   and desync the sequence for the rest of the SM session (verified) — and a rejected
   ``<stream:error>`` reaches the gate's peer-stream-error rule through the same tag, because the
-  library's handler never sees the vetoed substitute.
+  library's handler never sees the vetoed substitute. That rule runs in every negotiation window,
+  not only while the inbound direction is negotiated: the resumption identity (``sm_id``) survives
+  a transport loss exactly while ``enabled_in`` is False, and a stream error the peer sends during
+  the reconnection negotiation destroys that session with the stream (XEP-0198), so gating the
+  discard behind ``enabled_in`` would resume a session the server already destroyed (verified).
 - Completion is classified at enqueue time. Handling that completes inside the XMPP layer — protocol
   IQ answers (30-NATS-RPC.md, IQ Handling: internal exchanges never produce NATS events) and rejected
   stanzas (docs/20, Inbound XML Admission: counted as handled only after the rejection reply is
@@ -55,7 +59,11 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   at or beyond ``2^32``, whose modular arithmetic silently aliases them onto smaller sequences.
   The validation also runs before the stock ``<resumed>`` handler, whose unconditional
   resend-and-``session_resumed`` path would otherwise report a resumed session the bridge had just
-  closed. The stock acknowledgement bookkeeping clamps and continues, which would silently replace
+  closed. A ``<resumed/>`` with no outstanding request on an already negotiated stream is the same
+  class of unusable input — the stock path would reset the gate's pending entries and report a
+  second resumed session — so it closes with the same stream error, while the negotiation-window
+  variant (``enabled_in`` False) stays with the establishment guards (client.py, ``on_session_resumed``).
+  The stock acknowledgement bookkeeping clamps and continues, which would silently replace
   the bridge's counters with the peer's.
 
 Stream transitions reset the gate and the SM session state with the library's own changes. A fresh
@@ -115,10 +123,12 @@ Without it, a drain whose stanza completions landed in the same chunk as the foo
 cumulative acknowledgement behind the closing tag, where the write is either dropped or reaches the
 wire as a protocol violation (verified). The wrapper's own teardowns latch through the client
 subclass's ``_end_stream_wait`` override (stream_management_client.py) — the one library seam every
-footer-writing teardown funnels through, covering both the lifecycle ``disconnect`` and the keepalive
-half-open close — and the peer's footer through the drain seam's footer branch (admission.py
+footer-writing teardown funnels through, which the lifecycle ``disconnect`` uses — and the peer's
+footer through the drain seam's footer branch (admission.py
 ``stream_footer_seen``); the closing-transport guard in ``send_ack`` bounds the sub-window a latch
-cannot see (a commit landing between the footer write and the transport's close).
+cannot see (a commit landing between the footer write and the transport's close). The keepalive
+half-open teardown writes no footer at all: it aborts the transport without the closing tag
+(keepalive.py, ``_request_recovery``), so the server keeps the hibernated session resumable.
 
 The resume and enable rounds are the wrapper's own, not the stock branches; their rationale and the
 verified library defects they work around are documented in ``stream_management_rounds.py``.
@@ -255,8 +265,13 @@ class PublicationAwareStreamManagement(XEP_0198):
 
     The stock implementation increments ``handled`` here for every parsed stanza; this override
     deliberately does not call it. Counted stanzas enqueue one entry each; the counter moves only
-    when a completed prefix unblocks (``_advance_prefix``).
+    when a completed prefix unblocks (``_advance_prefix``). The rejected-``<stream:error>`` rule
+    runs before the ``enabled_in`` gate (module docstring, "Counted stanza"): the resumption
+    identity lives exactly in the windows where the inbound direction is not negotiated.
     """
+    if stanza.xml.tag == REJECTED_ELEMENT_TAG and stanza.xml.get("original-tag") == _STREAM_ERROR_TAG:
+      self._on_peer_stream_error(stanza)
+      return stanza
     if not self.enabled_in:
       return stanza
     if isinstance(stanza, (Message, Presence, Iq)):
@@ -268,15 +283,12 @@ class PublicationAwareStreamManagement(XEP_0198):
       # server itself counts — a message, presence, or iq in the client namespace — may enqueue a
       # handled entry, because the sequence would otherwise claim a stanza the server never sent
       # and desync against its count for the rest of the SM session (verified). A rejected
-      # ``<stream:error>`` is not a counted stanza, but the library's handler never sees the vetoed
-      # substitute, so the condemned-stream rule would be silently skipped; the same discard runs
-      # here. Its rejection reply is issued or dropped before the drain ends, so the drain seam is
+      # ``<stream:error>`` took the peer-stream-error rule above, before this gate. The rejection
+      # reply of a counted stanza is issued or dropped before the drain ends, so the drain seam is
       # the completion point (docs/20, Inbound XML Admission).
       original_tag = stanza.xml.get("original-tag")
       if original_tag in _COUNTED_STANZA_TAGS:
         self._gate_enqueue(publication_backed=False)
-      elif original_tag == _STREAM_ERROR_TAG:
-        self._on_peer_stream_error(stanza)
     return stanza
 
   def _gate_enqueue(self, *, publication_backed: bool) -> None:
@@ -401,17 +413,19 @@ class PublicationAwareStreamManagement(XEP_0198):
     """Latch the clean end of the current stream; nothing may follow its closing tag (module docstring).
 
     Two callers own a cleanly ended stream: the client subclass's ``_end_stream_wait`` override (the
-    wrapper's own teardowns — the lifecycle ``disconnect`` and the keepalive half-open close — write
-    the closing footer through exactly this library seam) and the drain seam's footer branch (the
-    peer's ``</stream:stream>`` arrived, admission.py ``stream_footer_seen``). While the latch holds,
+    wrapper's lifecycle ``disconnect`` writes the closing footer through exactly this library seam)
+    and the drain seam's footer branch (the peer's ``</stream:stream>`` arrived, admission.py
+    ``stream_footer_seen``). While the latch holds,
     the gate's write paths are suppressed exactly as under the condemnation flag — the drain seam
     completes nothing, a commit is a typed ``False``, and an acknowledgement request is not answered
     (docs/20, Inbound XML Admission: when the stream is closed, no further acknowledgement is sent) —
     but the resumption state is kept (docs/10: the recovery's ``<resume>`` is answered with
     ``<failed/>`` and the fresh establishment that follows resets the gate). A write that races the
     teardown's last scheduling turns — a commit landing between the footer write and the transport's
-    close — is covered by the closing-transport guard in ``send_ack``; the zero-wait half-open close
-    of the keepalive recovery leaves only that bounded window uncovered.
+    close — is covered by the closing-transport guard in ``send_ack``. The keepalive half-open
+    teardown does not pass through this seam at all: it aborts the transport without the closing
+    tag (keepalive.py, ``_request_recovery``), and the gate's write paths are suppressed there by
+    the closing transport and the ``disconnected`` event instead.
     """
     self._stream_ended = True
 
@@ -420,10 +434,12 @@ class PublicationAwareStreamManagement(XEP_0198):
 
     The library fires ``stream_error`` for a peer-sent ``<stream:error>`` element (slixmpp 1.18,
     basexmpp ``_handle_stream_error``) and touches the xep_0198 state nowhere else on that path, so
-    this is the one close seam the plugin owns itself. XEP-0198: a stream terminated by a stream
-    error is not resumable, and the same rule as ``close_stream_with_error`` (module docstring,
-    Resumption and the logical stream) applies — including the condemnation, so the drain that
-    carried the error and any commit landing before the transport dies write nothing.
+    this is the one close seam the plugin owns itself. A rejected (admission-vetoed) element never
+    reaches that handler; ``_handle_incoming`` routes it here in every negotiation window (module
+    docstring, "Counted stanza"). XEP-0198: a stream terminated by a stream error is not resumable,
+    and the same rule as ``close_stream_with_error`` (module docstring, Resumption and the logical
+    stream) applies — including the condemnation, so the drain that carried the error and any commit
+    landing before the transport dies write nothing.
     """
     _LOGGER.info("discarding XEP-0198 resumption state after the peer's stream error")
     self.discard_resumption_state()
@@ -503,7 +519,17 @@ class PublicationAwareStreamManagement(XEP_0198):
     # The peer's h is validated before the stock handler runs: the stock _handle_resumed resends
     # the unacknowledged queue and fires session_resumed unconditionally, so an unusable or
     # inconsistent h would otherwise resend stanzas onto the stream the bridge is closing and
-    # report a resumed session for it (verified).
+    # report a resumed session for it (verified). An element with no outstanding request is the
+    # same class of unusable input on a negotiated stream: XEP-0198 defines <resumed/> only as the
+    # answer to a <resume/>, and the stock path would reset the gate's pending entries and report
+    # a second resumed session for the same stream. The negotiation-window variant (enabled_in
+    # False) stays with the establishment guards (client.py, on_session_resumed), the documented
+    # fail-loud backstop for a resumed session on a refused transport.
+    if self.enabled_in and self._resume_sent_h is None:
+      cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(
+        "the peer sent a <resumed/> with no outstanding <resume/> request"
+      )
+      return
     verdict = self._peer_ack_verdict(stanza)
     if verdict is not None:
       cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(verdict)

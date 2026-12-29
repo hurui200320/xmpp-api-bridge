@@ -74,6 +74,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     hold_after_stream_error: bool = False,
     drop_connection_on_resume: int = 0,
     drop_connection_on_enable: int = 0,
+    pre_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
     post_bind: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
     post_resume: Callable[[_ScriptedPeer], Coroutine[Any, Any, None]] | None = None,
   ) -> FakeXmppServer:
@@ -93,6 +94,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       hold_after_stream_error=hold_after_stream_error,
       drop_connection_on_resume=drop_connection_on_resume,
       drop_connection_on_enable=drop_connection_on_enable,
+      pre_bind=pre_bind,
       post_bind=post_bind,
       post_resume=post_resume,
     )
@@ -1251,6 +1253,43 @@ class UnsolicitedResumedTest(StreamManagementTestCase):
       await client.connect(timeout_seconds=5.0)
     self.assertFalse(client.is_connected)
 
+  async def test_unsolicited_resumed_on_an_established_stream_closes_with_policy_violation(self) -> None:
+    first_peer: list[_ScriptedPeer] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      first_peer.append(peer)
+      await self.wait_enabled()
+      # No <resume/> was ever sent on this negotiated stream: XEP-0198 defines <resumed/> only as
+      # the answer to a request, and the stock handler would reset the gate's pending entries and
+      # report a second resumed session, so the gate ends the stream instead (stream_management.py,
+      # _handle_resumed). The establishment guards (client.py) cannot catch this variant: the
+      # transport is already encrypted and authenticated.
+      await peer.send(f"<resumed xmlns='{_SM_NAMESPACE}' h='0' />")
+
+    server = await self.start_server(post_bind=scripted, hold_after_stream_error=True)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the unsolicited resumed never produced the close-and-recover pair",
+      timeout_seconds=10.0,
+    )
+    self.assertIn("policy-violation", self.transitions[0].reason or "")
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    # Nothing followed the stream error on the wire, and the close discards the resumption state:
+    # the recovery re-enabled a fresh stream instead of resuming the destroyed session.
+    await asyncio.sleep(0.3)
+    self.assertNotIn(b"<a xmlns", bytes(first_peer[0].raw_received))
+    self.assertEqual(server.sm_resume_requests, [])
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
 
 class TransportlessPrefixAdvanceTest(StreamManagementTestCase):
   """A durable-prefix move without a transport writes nothing and raises nothing (issue #16)."""
@@ -1497,6 +1536,56 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
 
+  async def test_rejected_stream_error_in_the_reconnection_window_discards_resumption(self) -> None:
+    first_sm_id: list[str] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+      sm_id = self.gate().sm_id
+      assert sm_id is not None
+      first_sm_id.append(sm_id)
+      # Abrupt transport loss with the SM session alive: sm_id survives the loss exactly while the
+      # inbound direction is not negotiated (enabled_in False), which is the window the next
+      # phase's element lands in.
+      peer.writer.close()
+
+    async def pre_bind(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 2:
+        return
+      # An oversized <stream:error> in the reconnection negotiation, before SM is negotiated again:
+      # the admission layer vetoes it, the library's handler never sees it, and the filter's
+      # stream-error rule is the only path that can discard the resumption state here. Without the
+      # rule, the recovery sent <resume previd='...'> for the session this error destroyed
+      # (verified) instead of re-enabling a fresh one.
+      await peer.send(
+        "<stream:error><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'>" + "x" * 500 + "</text></stream:error>"
+      )
+
+    server = await self.start_server(pre_bind=pre_bind, post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the rejected stream error in the reconnection window never converged on a fresh stream",
+      timeout_seconds=10.0,
+    )
+    # The condemned stream never resumed: no <resume> carries the destroyed session's identity.
+    self.assertEqual(server.sm_resume_requests, [])
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    gate = self.gate()
+    self.assertIsNotNone(gate.sm_id)
+    self.assertNotEqual(gate.sm_id, first_sm_id[0])
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
 
 class CleanStreamEndTest(StreamManagementTestCase):
   """Nothing may follow the stream's closing tag on the wire (issue #16 review fixes).
@@ -1504,8 +1593,10 @@ class CleanStreamEndTest(StreamManagementTestCase):
   The drain that carries the peer's closing footer must latch the gate instead of completing its
   entries: the settled ping's cumulative acknowledgement used to be queued behind the closing tag,
   where the write either landed as a protocol violation or died in the send queue with a
-  ``NotConnectedError`` traceback (verified). The ordinary ping reply is not the gate's write and
-  stays the library's own pre-existing behavior, so only the acknowledgement is asserted here.
+  ``NotConnectedError`` traceback (verified). The serving loop keeps reading the peer after the
+  phase returns and records every ``<a/>`` it reads in ``sm_client_acks``, so the assertions see
+  both failure shapes deterministically; a phase must never read ``peer.reader`` itself, because
+  the managed loop owns that stream reader (fake_xmpp_server, ``_serve_managed_session``).
   """
 
   async def test_the_closing_footer_writes_no_acknowledgement(self) -> None:
@@ -1516,18 +1607,6 @@ class CleanStreamEndTest(StreamManagementTestCase):
       await self.wait_enabled()
       # One chunk: an internally settled ping and the closing footer.
       await peer.send("<iq id='p1' type='get'><ping xmlns='urn:xmpp:ping'/></iq></stream:stream>")
-      # A bounded read window while the serving loop is suspended in this phase: whatever the
-      # client writes after the footer lands in raw_received for the assertion.
-      loop = asyncio.get_running_loop()
-      deadline = loop.time() + 0.5
-      while loop.time() < deadline:
-        try:
-          chunk = await asyncio.wait_for(peer.reader.read(4096), timeout=0.1)
-        except TimeoutError:
-          continue
-        if not chunk:
-          return
-        peer.raw_received += chunk
 
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
@@ -1541,8 +1620,12 @@ class CleanStreamEndTest(StreamManagementTestCase):
       message="the clean stream end never recovered",
       timeout_seconds=10.0,
     )
-    raw = bytes(peers[0].raw_received)
-    self.assertNotIn(b"<a xmlns", raw)
+    # A settle window in which a leaked post-footer acknowledgement would have been read and
+    # recorded: the serving loop owns the peer's reader and appends every <a/> it sees to
+    # sm_client_acks, so both failure shapes (wire violation, send-queue drop) show up here.
+    await asyncio.sleep(0.3)
+    self.assertEqual(server.sm_client_acks, [])
+    self.assertNotIn(b"<a xmlns", bytes(peers[0].raw_received))
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
 

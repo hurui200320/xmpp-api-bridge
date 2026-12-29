@@ -177,10 +177,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # transition callback re-enables forwarding the moment the loss is reported — synchronously
     # before slixmpp's reconnect handler establishes the new session — so the recovered stream's
     # handshake flows normally and Prosody's answers arrive again.
-    # Unlike the abrupt-loss scenarios, this recovery ends RECONNECTED_FRESH, not RESUMED: the
-    # deadline miss ends the half-open stream with a graceful zero-wait close (keepalive.py), and
-    # a graceful close revokes the server's resumption token (mod_smacks pre-session-close), so
-    # the recovery's resume request finds nothing and a fresh stream is re-established.
+    # Stream management (issue #16): the half-open teardown aborts the transport without the
+    # closing stream tag (keepalive.py), so mod_smacks keeps the session hibernated and the
+    # recovery's <resume> succeeds — the reported state is RESUMED, like the abrupt-loss class.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()
@@ -205,16 +204,18 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(client.is_connected)
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     lost, back = self.transitions
     self.assertTrue(lost.recovery_scheduled)
     self.assertIsNotNone(lost.reason)
     self.assertIsNotNone(back.session)
-    # Prosody assigns a fresh random resource to the re-established session; the account identity
-    # is what the recovery preserves.
+    # The resumed stream is the same logical stream: the bound identity Prosody assigned on the
+    # first establishment is retained, not replaced with a fresh random resource, and so is the
+    # logical stream's epoch.
     if back.session is not None:
-      self.assertEqual(back.session.bound_jid.partition("/")[0], session.bound_jid.partition("/")[0])
+      self.assertEqual(back.session.bound_jid, session.bound_jid)
+      self.assertEqual(back.session.stream_epoch, session.stream_epoch)
     # The recovery re-ran the discovery preparation for the server-assigned resource: the caps
     # verification string is assigned to the new bound JID again.
     self.assertIsNotNone(await caps_verstring_for_current_jid(client))
@@ -318,9 +319,11 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
       await self.wait_until(lambda: len(self.transitions) >= 2, message="the recovery transition pair")
     self.assertTrue(any("stream transition receiver failed" in line for line in logs.output))
     self.assertTrue(client.is_connected)
+    # The half-open teardown aborts without the closing stream tag (keepalive.py), so the
+    # server-side SM session survives and the recovery resumes (issue #16).
     self.assertEqual(
       [transition.state for transition in self.transitions],
-      [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH],
+      [ConnectionState.DISCONNECTED, ConnectionState.RESUMED],
     )
     rtt = await client.ping()
     self.assertTrue(math.isfinite(rtt))
@@ -332,9 +335,9 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # disconnected handler already started. Reopening the listener lets the pending backoff land
     # the resumed session, which answers probes again. The pause stays well under the first backoff
     # step (1s), so the recovery's second attempt lands ~1s after the loss — inside the stack's
-    # hibernation window (SMACKS_HIBERNATION_SECONDS, tests/xmpp_server/prosody.cfg.lua) — where the
-    # server-side SM session is still alive and the resumption succeeds (issue #16). A longer pause
-    # would push the landing attempt onto the 3s backoff step, against the hibernation deadline.
+    # hibernation window (smacks_hibernation_seconds(), read from tests/xmpp_server/prosody.cfg.lua)
+    # — where the server-side SM session is still alive and the resumption succeeds (issue #16). A
+    # longer pause would push the landing attempt onto the 3s backoff step, against the hibernation deadline.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()

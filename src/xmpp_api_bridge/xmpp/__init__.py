@@ -47,8 +47,10 @@ probed):
   loss fires ``session_end`` and ``disconnected`` and nothing retries, and the xep_0199 keepalive would
   both disable itself on that event and, for a ping timeout, call ``reconnect`` outside the wrapper's
   lifecycle. The wrapper therefore owns the probe loop (``ping.py`` request mapping, ``keepalive.py``
-  supervisor) and every reconnection: a half-open stream is ended by the wrapper itself
-  (``disconnect(0.0)``), and the ``disconnected`` handler starts the fresh connection on the same
+  supervisor) and every reconnection: a half-open stream is ended by the wrapper itself — the
+  transport is aborted without the closing stream tag when one is live (a graceful close revokes the
+  server's XEP-0198 resumption token, XEP-0198), and the no-transport ``disconnect`` branch fires the
+  event directly — and the ``disconnected`` handler starts the fresh connection on the same
   client object through the wrapper's own ``connect`` seam. slixmpp's ``XMLStream.reconnect`` is
   deliberately not used (its disposable event handler is neither owned nor cancellable, so a teardown
   racing the recovery could start an unowned attempt). slixmpp delivers ``disconnected`` exactly once

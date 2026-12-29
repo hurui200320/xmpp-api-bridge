@@ -370,9 +370,16 @@ class StreamSupervisor:
     comes back (``on_stream_reestablished``), when a refusal or a machinery failure makes the
     current request void (``on_refused_stream`` and the guard below), and when the next session
     starts (``start_session``), so the keepalive timeout, the resulting stream end, and a racing
-    transport loss produce exactly one recovery. The zero close wait aborts a half-open stream
-    immediately after attempting the stream footer (docs/10-XMPP-Roadmap.md, Phase 0); with no
-    transport left the library fires ``disconnected`` directly and the handler takes over.
+    transport loss produce exactly one recovery. The half-open stream is aborted without the
+    closing stream tag (docs/10-XMPP-Roadmap.md, Phase 0): a graceful close revokes the server's
+    XEP-0198 resumption token (XEP-0198; the server treats the closing tag as a clean end and
+    destroys the hibernated session), so writing one would turn every keepalive-detected loss
+    into a fresh stream and forfeit the redelivery the resumption exists to provide; ``abort``
+    ends the transport directly and the server keeps the session resumable for the recovery's
+    ``<resume/>``. The reason rides on the client's ``disconnect_reason``: ``abort`` bypasses
+    ``disconnect``'s reason parameter, and ``connection_lost`` reports
+    ``disconnect_reason or exception``. With no transport left the library fires ``disconnected``
+    directly and the handler takes over.
     slixmpp's own ``XMLStream.reconnect`` is deliberately not used: it registers a disposable
     event handler the wrapper neither owns nor can cancel, so a teardown racing the recovery
     could let a fresh, unowned connection attempt start after ``disconnect()`` returned
@@ -383,8 +390,16 @@ class StreamSupervisor:
     self._recovery_armed = True
     _LOGGER.warning("requesting XMPP reconnection for %s: %s", self._owner_jid, reason)
     try:
-      # slixmpp 1.18 leaves XMLStream.disconnect's return untyped; the call is fire-and-forget here.
-      client.disconnect(0.0, reason)  # pyright: ignore[reportUnknownMemberType]
+      if client.transport is None:
+        # No transport left: disconnect() takes its no-transport branch, which fires `disconnected`
+        # directly and writes nothing — exactly the handover the handler below needs.
+        client.disconnect(0.0, reason)  # pyright: ignore[reportUnknownMemberType]
+      else:
+        # A live half-open transport: end it without the closing stream tag (docstring above), and
+        # carry the reason on the attribute `connection_lost` reports. slixmpp 1.18's abort() only
+        # schedules teardown work; the call is fire-and-forget here.
+        client.disconnect_reason = reason
+        client.abort()  # pyright: ignore[reportUnknownMemberType]
     except Exception:
       # A synchronous teardown failure is a bug escape like the connect-start failure in
       # on_stream_lost: it must not wedge the wrapper silently. The flag goes back down so the

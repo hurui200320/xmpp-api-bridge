@@ -768,7 +768,8 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
   async def test_recovery_teardown_failure_retries(self) -> None:
     # The same guard on the teardown side (keepalive.py, _request_recovery): a synchronous failure
     # of the half-stream teardown must not wedge the wrapper silently — the armed flag goes back
-    # down and every later probe re-requests the recovery on the configured cadence.
+    # down and every later probe re-requests the recovery on the configured cadence. The scripted
+    # client has no transport, so the guard's no-transport disconnect branch raises.
     started: list[ClientXMPP] = []
 
     def recording_start(client: ClientXMPP) -> None:
@@ -789,6 +790,43 @@ class StreamSupervisorWhiteBoxTest(KeepaliveTestCase):
     with self.assertLogs("xmpp_api_bridge.xmpp.keepalive", level="ERROR") as logs:
       await self.wait_until(lambda: len(logs.output) >= 2, message="the repeated teardown failures")
     self.assertTrue(any("ending the half-open stream failed" in line for line in logs.output))
+    await supervisor.stop()
+
+  async def test_half_open_teardown_aborts_without_the_closing_stream_tag(self) -> None:
+    # The keepalive-driven half-open teardown must not write the closing stream tag: a graceful
+    # close revokes the server's XEP-0198 resumption token and turns every keepalive-detected loss
+    # into a fresh stream, so keepalive.py aborts the transport instead (issue #16 review fix; the
+    # real-server proof is the integration suite's resumed keepalive recovery). The scripted client
+    # records which teardown seam ran.
+    started: list[ClientXMPP] = []
+
+    def recording_start(client: ClientXMPP) -> None:
+      started.append(client)
+
+    async def no_reprepare(_client: ClientXMPP) -> None:
+      return None
+
+    supervisor = StreamSupervisor(
+      keepalive=KeepaliveConfig(interval_seconds=0.05, timeout_seconds=0.02),
+      owner_jid="probe@srv.unit.test",
+      on_transition=self.transitions.append,
+      start_connect=recording_start,
+      reprepare_discovery=no_reprepare,
+    )
+    client = _HalfOpenClient()
+
+    def forward_disconnected(event: object) -> None:
+      supervisor.on_stream_lost(client, event)
+
+    client.add_event_handler("disconnected", forward_disconnected)
+    supervisor.start_session(client)
+    await self.wait_until(lambda: bool(started), message="the teardown never handed over to the recovery")
+    # The abort branch ran: no zero-wait disconnect (which would write the closing stream tag), and
+    # the deadline-miss reason rode on disconnect_reason for `connection_lost` to report.
+    self.assertEqual(client.abort_calls, 1)
+    self.assertEqual(client.disconnect_calls, [])
+    self.assertIn("no ping answer", client.disconnect_reason or "")
+    self.assertIn("no ping answer", self.transitions[0].reason or "")
     await supervisor.stop()
 
   async def test_refused_stream_abort_failure_is_guarded(self) -> None:
@@ -940,6 +978,40 @@ class _DisconnectFailsClient(ClientXMPP):
 
   def disconnect(self, *args: object, **kwargs: object) -> asyncio.Future[None]:
     raise RuntimeError("disconnect failed as scripted")
+
+
+class _HalfOpenClient(ClientXMPP):
+  """A slixmpp client with a live half-open transport that records which teardown seam ran.
+
+  The keepalive-driven half-open teardown must take the abort branch (keepalive.py,
+  ``_request_recovery``): a graceful zero-wait disconnect writes the closing stream tag, which
+  revokes the server's XEP-0198 resumption token, so the transport is ended without one. The
+  scripted abort mirrors the real teardown's observable contract for this seam — it records the
+  call and fires ``disconnected`` with the recorded reason, exactly what ``connection_lost``
+  reports — so the supervisor's recovery handover runs.
+  """
+
+  def __init__(self) -> None:
+    # slixmpp's ClientXMPP constructor chain is untyped (xmpp wrapper convention: targeted ignores
+    # at the seam); the transport stand-in and the recorded calls are this test's scripted state.
+    super().__init__("probe@srv.unit.test", "pw")  # pyright: ignore[reportUnknownMemberType]
+    # The probe resolves through the xep_0199 plugin (ping.py); the plugin's own keepalive stays
+    # pinned off like the wrapper's registration (client.py).
+    self.register_plugin("xep_0199", {"keepalive": False})  # pyright: ignore[reportUnknownMemberType]
+    # The branch decision reads only the slot's truthiness; the client never connects.
+    self.transport = cast("asyncio.Transport", object())
+    self.disconnect_calls: list[tuple[object, ...]] = []
+    self.abort_calls = 0
+
+  def disconnect(self, *args: object, **kwargs: object) -> asyncio.Future[None]:
+    self.disconnect_calls.append(args)
+    future: asyncio.Future[None] = asyncio.Future()
+    future.set_result(None)
+    return future
+
+  def abort(self) -> None:
+    self.abort_calls += 1
+    self.event("disconnected", self.disconnect_reason)
 
 
 class _AbortFailsClient(ClientXMPP):

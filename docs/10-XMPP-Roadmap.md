@@ -63,7 +63,9 @@ Establishes a resilient C2S connection before handling chat traffic.
   After session establishment the wrapper runs one server probe at a time, waiting the configured `[xmpp.keepalive]`
   interval before the first and each subsequent probe; a correlated IQ error answer still demonstrates that the stream
   is responsive. The wrapper owns reconnection: when a keepalive reply misses its deadline, or an established stream
-  ends for any other reason the wrapper did not cause, it ends a half-open stream itself and re-establishes the stream
+  ends for any other reason the wrapper did not cause, it ends a half-open stream itself — aborting the transport
+  without the closing stream tag, because a graceful close revokes the server's XEP-0198 resumption token (XEP-0198) —
+  and re-establishes the stream
   on the same slixmpp client through its own connect seam, which keeps XEP-0198 stream resumption (below) possible for
   a recovered stream. A re-establishment attempt that fails before its session is established (a rejected
   authentication round, a mid-negotiation stream error) is a stream end of its own and re-enters the same path, so the

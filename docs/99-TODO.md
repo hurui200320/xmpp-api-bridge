@@ -245,7 +245,11 @@ counted statements without removing any, so the history's per-file percentages r
 module. The split together with the strengthened redelivery proof re-measured 62.61% (the gate module
 at 86.30%, the rounds at 81.40%, the client subclass at 74.07%) and the threshold stays at 62.3% (the
 same environment-dependent disconnect-reason reasoning: the threshold holds the measured total minus
-the observed run-to-run gap).
+the observed run-to-run gap). The second review round (the reconnection-window rejected-stream-error
+discard, the established-stream unsolicited-`<resumed/>` close, the footer-less half-open teardown,
+and the hibernation-window single source) re-measured 62.62% (the gate module at 85.78%, the rounds
+at 81.40%, the client subclass at 74.07%, keepalive at 74.57%) and the threshold stays at 62.3% (the
+same environment-dependent disconnect-reason reasoning).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

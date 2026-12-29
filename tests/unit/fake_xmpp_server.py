@@ -678,7 +678,10 @@ class FakeXmppServer:
     own inbound count answers ``<r/>`` and ``<resumed/>``: every received IQ is one handled stanza,
     and the SM protocol elements are not stanzas (XEP-0198). The scripted phase runs as its own task
     (unlike the inline admission phases): it waits on the enable event this loop sets, and a phase
-    that blocked this loop could never let the loop produce the event it waits for. With
+    that blocked this loop could never let the loop produce the event it waits for. A phase
+    consequently must not read ``peer.reader`` — this loop owns that stream reader, and a second
+    concurrent waiter raises ``RuntimeError`` — phases send and synchronize on events only, while
+    the loop keeps reading and recording. With
     ``hold_after_footer``, a footer-closed stream keeps the TCP connection open for a bounded window
     and keeps recording (the constructor comment). The stream:error element is only served as an
     element when the hold flag asks for it: a footer-hold scenario needs the client's own stream

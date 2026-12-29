@@ -37,13 +37,13 @@ from .xmpp_server import (
   DOMAIN,
   HOST,
   LOGIN_TIMEOUT_SECONDS,
-  SMACKS_HIBERNATION_SECONDS,
   STARTTLS_PORT,
   build_ssl_context,
   connect_client,
   disconnect_and_wait,
   get_test_server,
   settle_server_caps_verification,
+  smacks_hibernation_seconds,
 )
 
 
@@ -193,6 +193,12 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     before = {token.sequence for token in gate.pending_tokens()}
     peer.send_raw(f"<message to='{target}' type='chat'><body>hello</body></message>")
     token = await self.wait_for_new_pending_token(gate, before)
+    # Unrelated publication-backed entries may share the queue (the capture helper's docstring):
+    # completing them first pins the assertion to this message's own entry, so the cumulative
+    # counter's move is attributable to the typed commit alone.
+    for other in gate.pending_tokens():
+      if other.sequence != token.sequence:
+        self.assertTrue(client.mark_stanza_handled(other))
     handled_before_commit = gate.handled
     # The typed commit resolves the entry and the cumulative counter advances by exactly one.
     self.assertTrue(client.mark_stanza_handled(token))
@@ -289,13 +295,13 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     assert first_sm_id is not None
     # The recovery must not land while the server's hibernated session is alive: the relay's
     # accepting socket pauses BEFORE the transport loss (the recovery's connect attempts fail at
-    # TCP level and back off), and stays paused for twice the stack's hibernation window
-    # (SMACKS_HIBERNATION_SECONDS, mirroring tests/xmpp_server/prosody.cfg.lua), so the expiry is
+    # TCP level and back off), and stays paused for twice the stack's hibernation window (read
+    # from tests/xmpp_server/prosody.cfg.lua, the server's own configuration), so the expiry is
     # decided by the server's timer and not by scheduling slack: a Prosody that processes the EOF
     # late must not find the hibernated session alive when the recovery's resume lands.
     relay.pause_accepting()
     relay.abort_sessions()
-    await asyncio.sleep(2 * SMACKS_HIBERNATION_SECONDS)
+    await asyncio.sleep(2 * smacks_hibernation_seconds())
     await relay.resume_accepting()
     # The recovery's resume request now finds no session and Prosody answers <failed/>: the
     # wrapper re-establishes a fresh stream (a new bound resource, a new epoch, clean gate state).
