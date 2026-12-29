@@ -1563,8 +1563,8 @@ class PluginLifecycleTest(StreamManagementTestCase):
 class RejectedElementClassificationTest(StreamManagementTestCase):
   """A rejected element counts only when the wire carried a counted stanza (issue #16 review fixes).
 
-  The admission layer's vetoed substitute keeps the original Clark tag in its ``original-tag``
-  attribute (admission.py), and the gate classifies by it: the XEP-0198 sequence may only claim
+  The gate classifies a rejected element through the admission layer's in-process side channel
+  (admission.py, ``take_rejected_original_tag``; issue #33): the XEP-0198 sequence may only claim
   stanzas the server itself counts, and a rejected ``<stream:error>`` must reach the gate's
   condemned-stream rule instead of being silently dropped (verified gaps).
   """
@@ -1599,9 +1599,9 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
       await self.wait_enabled()
       # An oversized <stream:error> followed by the footer: the admission layer vetoes the element,
       # so the library's handler never sees it and the gate's own classification must run the
-      # condemned-stream rule (the vetoed substitute keeps the original tag) — otherwise the
-      # recovery would try to resume a session the server destroyed with the stream error (docs/20,
-      # Inbound XML Admission).
+      # condemned-stream rule (the gate reads the rejection's original tag from the side channel) —
+      # otherwise the recovery would try to resume a session the server destroyed with the stream
+      # error (docs/20, Inbound XML Admission).
       await peer.send(
         "<stream:error><text xmlns='urn:ietf:params:xml:ns:xmpp-streams'>"
         + "x" * 500
@@ -1794,6 +1794,54 @@ class ForgedMarkerInertTest(StreamManagementTestCase):
         f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
       )
       await peer.send(self._FORGED_COUNTED + oversized)
+      await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_for_acks([1, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_attribute_free_forged_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The exact shape a real substitute now carries: no attributes at all. There is nothing on
+      # the element to classify from, so the marker must be inert through the empty side channel.
+      await peer.send("<vetoed xmlns='urn:xmpp-api-bridge:internal:admission'/>")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The client's only acknowledgement is the answer to the server's request: the durable prefix
+    # never moved. (A settle window keeps the assertion from passing on the first ack of a sequence
+    # that would have run ahead.)
+    await self.wait_for_acks([0])
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [0])
+    gate = self.gate()
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    # The stream-error rule never ran either: the enable round's resumption identity is intact.
+    self.assertIsNotNone(gate.sm_id)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_marker_after_a_real_rejection_steals_nothing(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The mirror order of the theft test above: the genuinely oversized message first, then the
+      # forged marker in the same drain. The substitute's own dispatch must already have consumed
+      # the rejection's tag, so the marker pops nothing and the acknowledgement still says exactly
+      # one stanza was handled.
+      oversized = (
+        f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
+      )
+      await peer.send(oversized + self._FORGED_COUNTED)
       await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
       await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
 

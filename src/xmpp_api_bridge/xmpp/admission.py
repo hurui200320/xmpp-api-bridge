@@ -285,10 +285,15 @@ class _SecuredStreamParser:
     self._pending_rejections: deque[StanzaRejection] = deque()
     # The original Clark tag of every vetoed element not consumed by the gate yet (module docstring,
     # "Stream-management seam"): the stream-management gate pops one tag exactly when it receives the
-    # substitute, and slixmpp dispatches an event in the same loop iteration that produced it, so the
-    # channel is empty again at every drain boundary and a fresh stream starts from a fresh parser
-    # (``init_parser``). A vetoed-tag element with nothing to pop was never substituted — the peer sent
-    # the marker shape itself, and it is inert (issue #33).
+    # substitute, and slixmpp dispatches a substitute synchronously inside the same ``data_received``
+    # drain that produced it, so the channel is empty again at every drain boundary and a fresh stream
+    # starts from a fresh parser (``init_parser``). A parser swapped in mid-drain cannot desync the
+    # pairing either: slixmpp's only mid-drain replacement (the SASL success handler, slixmpp 1.18
+    # feature_mechanisms) resets the stream-depth bookkeeping in the same call, so no element of the
+    # swapped-out parser dispatches after the swap — its next root-level end event aborts the drain
+    # instead — and the pending tag dies with the parser (pinned by DrainParserSwapTest). A
+    # vetoed-tag element with nothing to pop was never substituted: the peer sent the marker shape
+    # itself, and it is inert (issue #33).
     self._rejected_original_tags: deque[str] = deque()
     # Set when the stream's closing footer event passed through the parser: the peer ended the
     # stream cleanly, and nothing may follow the closing tag on the wire (docs/20). The

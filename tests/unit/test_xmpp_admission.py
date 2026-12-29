@@ -27,6 +27,8 @@ from xmpp_api_bridge.xmpp.admission import (
   StanzaViolationReason,
   _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
 )
+from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
+from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 
 from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
 
@@ -406,6 +408,64 @@ class AdmissionClientSeamTest(unittest.TestCase):
     # client seam reports an empty channel instead of touching the missing parser.
     client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
     self.assertIsNone(client.take_rejected_original_tag())
+
+
+class DrainParserSwapTest(unittest.TestCase):
+  """The side channel stays balanced across slixmpp's mid-drain parser replacement (issue #33).
+
+  slixmpp's SASL success handler (feature_mechanisms, slixmpp 1.18) is the only caller that
+  replaces the parser while a ``data_received`` drain is dispatching; the balance argument this
+  pins lives on the side channel (admission.py, ``_rejected_original_tags``). The test drives the
+  seam directly: a synchronous inbound filter stands in for the SASL success handler, which needs
+  authenticated SASL state to reach.
+  """
+
+  def test_rejected_element_after_a_mid_drain_parser_swap_never_reaches_the_gate(self) -> None:
+    client = StreamManagementClientXMPP("probe@unit.test", "pw", InboundXmlBudgets(max_stanza_bytes=200))
+    client.register_plugin("xep_0198")  # pyright: ignore[reportUnknownMemberType]
+    gate = stream_management_gate(client)
+    # A resumption identity the swap window must neither destroy nor carry into a later stream.
+    gate.config["sm_id"] = "stale-session"
+
+    swapped: list[bool] = []
+    dispatched: list[str] = []
+
+    def swap_parser_mid_drain(stanza: StanzaBase) -> StanzaBase:
+      # Stands in for slixmpp's SASL success handler: synchronous, mid-drain, at an element's own
+      # dispatch, before the parser is asked for its next event.
+      if stanza.xml.tag == "{urn:unit.test}swap":
+        swapped.append(True)
+        client.init_parser()
+      return stanza
+
+    def record_dispatch(stanza: StanzaBase) -> StanzaBase:
+      dispatched.append(stanza.xml.tag)
+      return stanza
+
+    client.add_filter("in", swap_parser_mid_drain)
+    client.add_filter("in", record_dispatch)
+
+    # connection_made installs the stream's first parser; without a transport the test installs it
+    # itself (slixmpp's data_received drops bytes while self.parser is None).
+    client.init_parser()
+    client.data_received(
+      b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+    )
+    # One drain: the marker swaps the parser, then the oversized <stream:error> is condemned by the
+    # swapped-OUT parser. Its substitute must never dispatch — the reset depth bookkeeping aborts
+    # the drain at its own end event — so the gate never consults the replacement's empty channel,
+    # and the pending tag dies with the parser instead of being misread later.
+    client.data_received(
+      b"<swap xmlns='urn:unit.test'/>"
+      b"<stream:error><text xmlns='urn:ietf:params:xml:ns:xmpp-streams'>" + b"x" * 200 + b"</text></stream:error>"
+    )
+
+    self.assertEqual(swapped, [True])
+    # The substitute never reached slixmpp's stanza pipeline (slixmpp's reset bookkeeping dispatches
+    # only the condemned element's children at the shifted root boundary, never its root).
+    self.assertNotIn(REJECTED_ELEMENT_TAG, dispatched)
+    self.assertEqual(gate.sm_id, "stale-session")
+    self.assertFalse(gate._condemned)  # pyright: ignore[reportPrivateUsage]
 
 
 class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
