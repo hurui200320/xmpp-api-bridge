@@ -71,30 +71,22 @@ probed):
 - Stream management and resumption (issue #16): the library negotiates XEP-0198 on every stream with
   resumption requested, and once enabled it keeps ``sm_id`` and the counters across a transport loss
   (``end_session_on_disconnect`` is False, so ``session_end`` does not fire), which is what lets the
-  wrapper's same-client recovery resume instead of re-binding. The wrapper's plugin subclass
-  (``stream_management.py``) suppresses the library's immediate inbound ``handled`` advancement and
-  drives the counter through the publication-aware gate; a resumed stream re-establishes through
-  ``session_resumed`` (``session_start`` does not fire), the logical stream's epoch is allocated per
-  fresh establishment and retained across resumption, and a refused establishment discards the
-  resumption state so it cannot be re-resumed into the same refusal; every stream-error close
-  discards it as well, including the library's framing-violation close through the wrapper's close
-  latch, so a condemned stream never attempts resumption (docs/20, Inbound XML Admission). A
-  cleanly ended stream — the wrapper's teardown footer, or the peer's closing footer — keeps the
-  state but latches the gate's write paths, because nothing may follow the closing tag on the wire
-  (docs/20). The resume round is the wrapper's own (the stock round's fixed-name answer waiter
-  survives a mid-round transport loss and would collide with the next attempt): it carries a unique
-  waiter, a bounded wait, and a guard that keeps a round whose transport died from touching the
-  replacement stream's state. The
-  resume round itself is withheld from a transport that cannot pass the establishment guards
-  (transport TLS when configured, the per-stream authentication fact): the plugin evaluates them
-  before the stock feature handler sends ``<resume>`` and ends the stream with the condemned-stream
-  close, so the resumption identity never crosses the refused transport and the recovery that
-  follows is refused like any other unencrypted or unauthenticated stream; SASL re-runs on the new
-  transport before the resume round
-  (the library registers its mechanisms feature at order 100 and the SM resume at 9000) and resets
-  its authentication fact on every new connection (the ``connected`` event fires from
-  ``connection_made``), so the wrapper's per-stream authentication enforcement covers resumed
-  establishments with the same ``authenticated`` check as fresh ones.
+  wrapper's same-client recovery resume instead of re-binding; a resumed stream re-establishes
+  through ``session_resumed`` (``session_start`` does not fire). The gate's rules — the
+  publication-aware handled counter, the unusable-input closes, the resumption and condemned-stream
+  rules, and the write latch — live in the ``stream_management`` module docstring, the wrapper's own
+  resume/enable rounds in ``stream_management_rounds.py``, and the client-side seams in
+  ``stream_management_client.py`` (docs/10-XMPP-Roadmap.md, Phase 0; docs/20-NATS-Producer.md,
+  Inbound XML Admission). The registry override (``stream_management.py``) instantiates the
+  wrapper's plugin subclass under the stock name, and the logical stream's epoch is allocated per
+  fresh establishment and retained across resumption (values.py, ``SessionInfo.stream_epoch``;
+  keepalive.py, ``begin_attempt``). SASL re-runs on a re-established stream's new transport before
+  the resume round (the library registers its mechanisms feature at order 100 and the SM resume at
+  9000) and resets the authentication fact on every new connection (the ``connected`` event fires
+  from ``connection_made``), so the establishment guards cover resumed streams with the same checks
+  as fresh ones: the resume round is withheld from a transport that cannot pass them
+  (stream_management_rounds.py, ``_resume_transport_acceptable``) and the post-establishment check
+  in ``client.py`` (``on_session_resumed``) is the guards' owner and fail-loud backstop.
 - Entity capabilities: the published verification string is computed by the library from the actually
   advertised disco#info (sha-1; the algorithm limitation is recorded in docs/99-TODO.md), and the
   ``caps_node#ver`` node is registered at session establishment, before ``connect`` reports success.

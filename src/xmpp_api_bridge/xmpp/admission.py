@@ -95,15 +95,13 @@ Enforcement shape (decisions recorded here once):
 Stream-management seam: every admission verdict is settled synchronously inside ``data_received`` — an
 admitted stanza dispatches, a rejected stanza's reply (if any) is issued or explicitly dropped before
 ``data_received`` returns, and a fatal framing violation closes the stream. The XEP-0198 acknowledgement
-gate (``stream_management.py``) observes rejected stanzas as the vetoed element this layer swaps in at the
-dispatch point — which carries the original Clark tag in its ``original-tag`` attribute, because the gate
-may only count what the wire actually carried (a rejected element that is not a counted stanza would
-desync the XEP-0198 sequence against the server's own count) — and counts a rejected counted stanza
-handled at the drain's end, after the reply was issued or explicitly dropped, exactly the docs/20 rule
-(Inbound XML Admission), while admitted message and presence stanzas stay gated on their event's
-``PubAck``. A rejected ``<stream:error>`` reaches the gate's peer-stream-error rule through the same
-attribute. The parser's ``footer_seen`` flag (read through ``stream_footer_seen``) reports the peer's
-clean closing footer, which latches the gate's write paths for the ended stream.
+gate (``stream_management.py``) observes rejected stanzas through the vetoed element this layer swaps in
+at the dispatch point, which carries the original Clark tag in its ``original-tag`` attribute so the gate
+can classify the rejection by what the wire actually carried; what the gate counts and when (docs/20,
+Inbound XML Admission) is that module's contract, and a rejected ``<stream:error>`` reaches its
+peer-stream-error rule through the same attribute. The parser's ``footer_seen`` flag (read through
+``stream_footer_seen``) reports the peer's clean closing footer for the gate's write latch
+(stream_management.py, the write latch).
 
 Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
 ``REJECTED_ELEMENT_TAG``, ``AdmissionClientXMPP.close_stream_with_error``, ``AdmissionClientXMPP.stream_close_latched``,

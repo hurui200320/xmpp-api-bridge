@@ -19,21 +19,18 @@ from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
 
 
 class StreamManagementClientXMPP(AdmissionClientXMPP):
-  """The admission client extended with the gate's drain seam and the condemned-stream rule.
+  """The admission client extended with the gate's client-side seams (issue #16; stream_management.py).
 
   ``_build_client`` (client.py) always constructs this class: the gate is inert until the server
   negotiates stream management, so the extension changes nothing for a server that never offers the
-  feature. The drain seam completes the internally settled entries of each ``data_received`` drain
-  (stream_management.py), every stream-error close discards the resumption state — the wrapper's own
-  closes through ``close_stream_with_error``, the stock framing-violation close through the
-  close latch this subclass observes after the admission layer sets it, and a peer-sent
-  ``<stream:error>`` through the gate's own event handler (docs/20, Inbound XML
-  Admission: a condemned stream does not attempt resumption) — and a cleanly ended stream latches the
-  gate's write paths while the resumption state is kept (stream_management.py, the write latch): the
-  wrapper's own teardown at the ``disconnect`` call itself (the override below, because slixmpp
-  schedules the footer-writing task and a latch at its first step would leave a one-turn commit
-  window), the library seam through the ``_end_stream_wait`` backstop, and the peer's closing footer
-  through the drain seam's footer branch.
+  feature. The subclass owns the seams the gate's rules (stream_management.py, module docstring)
+  need a client hook for: the drain seam (``data_received`` completes or latches each drain per the
+  condemnation and clean-end rules), the condemned-stream discard on every stream-error close (the
+  ``close_stream_with_error`` override; the stock framing-violation close arrives through the
+  admission layer's close latch), and the clean-end latch at the ``disconnect`` call itself with the
+  ``_end_stream_wait`` backstop (stream_management.py, the write latch). The
+  inconsistent-acknowledgement and refused-resumption closes (``close_stream_on_inconsistent_ack``,
+  ``refuse_resumption_transport``) end the stream through the same condemned-stream close.
   """
 
   def disconnect(
@@ -58,22 +55,16 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
     super().data_received(data)
     gate = stream_management_gate(self)
     if self.stream_close_latched:
-      # The latch covers every stream-error close of this stream: the wrapper's own closes already
-      # condemned the gate in close_stream_with_error (idempotent here), and the stock
-      # framing-violation close — which the admission layer surfaces through the same latch without
-      # a close of its own — gets the discard (and with it the condemnation) now, so a condemned
-      # stream never attempts a resumption whose session the server destroyed with the stream error
-      # (docs/20, Inbound XML Admission). Nothing may follow the stream error on the wire, so the
-      # drain's entries stay unresolved and the establishment that follows resets the gate (module
-      # docstring); the gate's write paths read the condemnation flag, not this latch.
+      # The latch covers every stream-error close of this stream (stream_management.py, the
+      # condemnation): the wrapper's own closes already condemned the gate in
+      # close_stream_with_error (idempotent here), and the stock framing-violation close — which
+      # the admission layer surfaces through the same latch without a close of its own — gets the
+      # discard here. The gate's write paths read the condemnation flag, not this latch.
       gate.discard_resumption_state()
       return
     if self.stream_footer_seen:
-      # The peer ended the stream cleanly: nothing may follow the closing tag on the wire (docs/20,
-      # Inbound XML Admission), so the drain that carried the footer latches the gate's write paths
-      # instead of completing its entries — its unresolved work is dropped by the establishment
-      # that follows (stream_management.py, the write latch), and the recovery's ``<resume>`` is
-      # answered with ``<failed/>`` because the resumption state is kept (docs/10).
+      # The peer ended the stream cleanly: the drain that carried the footer latches the gate's
+      # write paths instead of completing its entries (stream_management.py, the write latch).
       gate.note_stream_ended()
       return
     # The drain's internally settled handling is settled: the admission replies (if any) are

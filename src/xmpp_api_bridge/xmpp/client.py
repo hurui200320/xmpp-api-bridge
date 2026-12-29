@@ -366,16 +366,10 @@ class XmppClient:
 
     The event-production path calls this after a stanza-backed event's JetStream ``PubAck``
     (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order); handling that completed
-    inside the XMPP layer never needs this call (the gate auto-completes it, ``stream_management.py``).
-    The gate advances the cumulative XEP-0198 counter to the longest completed prefix and emits the
-    cumulative acknowledgement when it moved. ``False`` means the token resolves to nothing — the
-    entry was already claimed, its stream ended, its stream was condemned and closed (no
-    acknowledgement follows a stream error, docs/20; a commit inside the close window is a typed
-    no-op), or its stream ended cleanly (nothing may follow the closing tag on the wire, docs/20; a
-    commit after the footer is the same typed no-op), or the token belongs to a replaced wrapper
-    client's gate — and the call never advances a
-    replacement stream's or client's counter (docs/10-XMPP-Roadmap.md, Phase 0; the identity rule
-    lives in ``InboundStanzaToken``).
+    inside the XMPP layer never needs this call (the gate auto-completes it). The typed
+    ``True``/``False`` contract — the refusal cases included, none of which ever advances a
+    replacement stream's or client's counter — is the gate's ``commit`` (stream_management.py), and
+    the identity rule lives in ``InboundStanzaToken`` (values.py).
     """
     client = self._client
     if client is None:
@@ -540,22 +534,9 @@ class XmppClient:
       # XEP-0198 resumption keeps the logical stream alive across the reconnect (30-NATS-RPC.md);
       # the wrapper only refreshes its facts and reports. session_start does not fire for a resumed
       # stream, so this is the sole re-establishment signal for that case (verified by the issue #16
-      # tests). The establishment guards apply to the resumed stream like to any other
-      # establishment (package docstring): the resumed session runs on a NEW transport.
-      # Transport-TLS is checked first, then authentication. The authentication fact is reliable
-      # here: the library resets it on every new connection (the connected event fires from
-      # connection_made) and re-runs SASL before the resume round (its mechanisms feature is
-      # registered at order 100, the SM resume at 9000), so a server that resumes without
-      # authenticating this transport is refused exactly like a fresh unauthenticated session.
-      # The same guards already withhold the resume request itself at the resume feature
-      # (stream_management_rounds.py, handle_sm_feature_rounds); this post-establishment check is the fail-loud
-      # backstop for a resumed session that slips past the feature-time evaluation. An unsolicited
-      # <resumed/> — no outstanding <resume/> request — never reaches this handler at all: the gate
-      # closes the stream on it in every negotiation window (stream_management.py, _handle_resumed),
-      # so these checks are defense in depth whose only remaining entry path is an establishment
-      # fact that flips between the feature-time evaluation and the answer's dispatch (no such
-      # source exists on one stream; the checks stay because they are the establishment rule's
-      # owner, not because a known path reaches them).
+      # tests). The establishment guards, their reliability on the resumed stream's new transport,
+      # and the feature-time withholding that makes this check the guards' owner and fail-loud
+      # backstop are the package docstring's rules (stream management and resumption).
       if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
         refuse_session_setup(XmppTlsError("server resumed the stream without transport TLS"))
         return

@@ -53,16 +53,13 @@ _ROUND_ANSWER_TIMEOUT_SECONDS = 30
 async def handle_sm_feature_rounds(plugin: PublicationAwareStreamManagement, features: StreamFeatures) -> bool:
   """Run the wrapper's resume and enable rounds for one feature round (module docstring).
 
-  Both rounds are the wrapper's own (``_run_resume_round``, ``_run_enable_round``), because the stock
-  feature handler registers its answer waiter under a fixed name and leaves it registered when the
-  transport dies mid-round — the next connection's round dies on the registry collision before bind
-  can run, wedging the recovery (verified). The branch conditions mirror the stock handler's own
-  conditions, which are the authority for when a resume is attempted and when an enable follows a
-  failed one. The refusal branch is unchanged: on a transport the establishment guards would refuse
-  (client.py checks transport TLS and authentication only on the established session), the
-  security-sensitive resumption identity and the unacknowledged-queue resend ``_handle_resumed``
-  triggers must not reach the wire first, so the round stops here with the condemned-stream close and
-  the establishment that follows is refused like any other unauthenticated or unencrypted stream.
+  The branch conditions mirror the stock handler's own conditions, which are the authority for when
+  a resume is attempted and when an enable follows a failed one. The refusal branch stops before the
+  resume round on a transport the establishment guards would refuse (client.py checks transport TLS
+  and authentication only on the established session), so the resumption identity and the
+  unacknowledged-queue resend never reach the wire first (stream_management_client.py,
+  ``refuse_resumption_transport``). The rounds' rationale and the verified library defects they work
+  around are the module docstring's.
   """
   client = cast("StreamManagementClientXMPP", plugin.xmpp)
   if "stream_management" in client.features:
@@ -119,19 +116,12 @@ async def _await_round_answer(
 async def _run_resume_round(plugin: PublicationAwareStreamManagement, client: StreamManagementClientXMPP) -> bool:
   """Send the ``<resume/>`` and wait for its answer under the wrapper's own waiter (module docstring).
 
-  The stock branch's semantics are kept exactly — the request carries the gate's durable ``h``,
-  a ``<resumed/>`` reports the round's success (the instream ``_handle_resumed`` did the
-  re-establishment work), and a ``<failed/>`` or a timeout ends the old SM session through
-  ``session_end`` exactly like the stock branch, so the fresh enable that follows starts a new
-  session — with two wrapper additions. The waiter's name is unique per round, so a round whose
-  transport died mid-wait can never collide with the next connection's round (the stock defect,
-  verified). And a round whose stream ended while it waited halts its (now stale) feature task by
-  returning ``True`` instead of touching any state: the stock loop would otherwise run the next
-  feature — bind — on the replacement transport, establishing a second session on the resumed
-  stream (verified), and the stock branch's unconditional ``session_end`` would reset the live
-  counters of that replacement stream. The stale waiter may still match a later stream's answer
-  element — waiters match by element, not by name — which is harmless: the generation guard
-  returns before any state is touched.
+  The stock branch's semantics are kept exactly, with the wrapper additions the module docstring
+  records (the unique per-round waiter and the generation guard that halts a stale round instead of
+  letting the stock loop continue it onto the replacement transport); ``_await_round_answer`` owns
+  the wait's mechanics. The stale waiter may still match a later stream's answer element — waiters
+  match by element, not by name — which is harmless: the generation guard returns before any state
+  is touched.
   """
   transport = client.transport
   waiter = Waiter(
@@ -161,12 +151,8 @@ async def _run_resume_round(plugin: PublicationAwareStreamManagement, client: St
 async def _run_enable_round(plugin: PublicationAwareStreamManagement, client: StreamManagementClientXMPP) -> bool:
   """Send the ``<enable/>`` and wait for its answer under the wrapper's own waiter (module docstring).
 
-  The stock branch's semantics are kept exactly — the request carries ``allow_resume``, the
-  instream ``_handle_enabled``/``_handle_failed`` handlers own the negotiated state, and the
-  round's result only decides whether feature processing continues — with the same wrapper
-  additions as the resume round (``_run_resume_round``): a unique per-round waiter, a bounded
-  wait woken by the stream's end, and a stale round that halts its feature task instead of
-  continuing it onto the replacement transport.
+  The stock branch's semantics are kept exactly, with the same wrapper additions as the resume
+  round (``_run_resume_round``).
   """
   transport = client.transport
   waiter = Waiter(
@@ -193,10 +179,11 @@ def _resume_transport_acceptable(plugin: PublicationAwareStreamManagement, clien
   """Whether the current transport may carry the resume round (client.py, establishment guards).
 
   The facts are the same ones the wrapper's establishment enforcement reads (``stream_facts``
-  transport encryption, the client's per-connection authentication fact, which slixmpp resets on
-  every new connection and re-runs SASL for before the resume round): a transport that fails them
-  would have its resumed session refused after the fact, so the resume round is withheld here
-  instead of leaking the resumption identity onto it first.
+  transport encryption, the client's per-connection authentication fact — see the package
+  docstring, stream management and resumption, for why the fact is reliable on the resumed
+  stream's new transport): a transport that fails them would have its resumed session refused
+  after the fact, so the resume round is withheld here instead of leaking the resumption identity
+  onto it first.
   """
   if plugin.resume_requires_tls and not stream_is_encrypted(client):
     return False
