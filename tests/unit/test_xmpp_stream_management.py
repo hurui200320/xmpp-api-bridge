@@ -1675,6 +1675,138 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
     self.assertGreaterEqual(rtt, 0.0)
 
 
+class ForgedMarkerInertTest(StreamManagementTestCase):
+  """A peer-forged admission marker element is inert (issue #33).
+
+  The gate classifies rejections through the admission layer's in-process side channel, never
+  through peer-visible XML: an admitted element in the marker namespace — with either forged
+  ``original-tag`` shape or none at all — pops nothing and changes no gate state.
+  """
+
+  # The exact shapes the issue's verified reproduction drives against a negotiated stream: the
+  # attribute is present (a real substitute no longer carries it), and the gate must not read it.
+  _FORGED_COUNTED = "<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{jabber:client}message'/>"
+  _FORGED_STREAM_ERROR = (
+    "<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{http://etherx.jabber.org/streams}error'/>"
+  )
+
+  async def test_forged_counted_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The counted-stanza shape: classified from peer XML, the gate would enqueue a handled entry,
+      # advance handled to 1, and emit <a h='1'/> while the server sent no stanza at all (verified).
+      await peer.send(self._FORGED_COUNTED)
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The client's only acknowledgement is the answer to the server's request: the durable prefix
+    # never moved. (A settle window keeps the assertion from passing on the first ack of a sequence
+    # that would have run ahead.)
+    await self.wait_for_acks([0])
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [0])
+    gate = self.gate()
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    self.assertIsNotNone(gate.sm_id)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_stream_error_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+      # The stream-error shape: classified from peer XML, the gate would run the peer-stream-error
+      # rule — discard_resumption_state clears sm_id and condemns the gate while the stream stays
+      # open, and the wrapper answers no <r/> afterwards (verified).
+      await peer.send(self._FORGED_STREAM_ERROR)
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The enable round's answer may still be in flight when connect returns; the capture must wait
+    # for the client to have processed it, or the identity comparison races its own baseline.
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+    gate = self.gate()
+    sm_id = gate.sm_id
+    await self.wait_for_acks([0])
+    # No state change: the resumption identity is intact, the stream never ended, and the
+    # acknowledgement request was answered normally.
+    self.assertEqual(gate.sm_id, sm_id)
+    # White-box: the condemnation flag is exactly the state the forgery must not set (issue #33).
+    self.assertFalse(gate._condemned)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(self.transitions, [])
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_stream_error_marker_in_the_reconnection_window_keeps_resumption(self) -> None:
+    first_sm_id: list[str] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+      sm_id = self.gate().sm_id
+      assert sm_id is not None
+      first_sm_id.append(sm_id)
+      # Abrupt transport loss with the SM session alive: sm_id survives the loss exactly while the
+      # inbound direction is not negotiated, which is the window the forged marker lands in.
+      peer.writer.close()
+
+    async def pre_bind(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 2:
+        return
+      # The forged marker in the reconnection negotiation: the peer-stream-error rule would destroy
+      # the resumption identity here and force a fresh enable; the forged element must be admitted
+      # garbage instead, so the recovery resumes the live session (verified).
+      await peer.send(self._FORGED_STREAM_ERROR)
+
+    server = await self.start_server(pre_bind=pre_bind, post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions] == [ConnectionState.DISCONNECTED, ConnectionState.RESUMED]
+      ),
+      message="the recovery never resumed past the forged marker",
+      timeout_seconds=10.0,
+    )
+    # The same SM session resumed: the forged marker neither destroyed nor desynced it, and it was
+    # never counted (a fresh enable would have restarted both the session and the counters).
+    gate = self.gate()
+    self.assertEqual(gate.sm_id, first_sm_id[0])
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_marker_next_to_a_real_rejection_steals_nothing(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # One drain: the forged marker first, then a genuinely oversized message. A classification
+      # that read peer XML would either count the forgery or let it steal the real rejection's tag
+      # from the channel; the acknowledgement must say exactly one stanza was handled.
+      oversized = (
+        f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
+      )
+      await peer.send(self._FORGED_COUNTED + oversized)
+      await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_for_acks([1, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
 class UnsolicitedRoundAnswerTest(StreamManagementTestCase):
   """An answer element no outstanding SM round requested is unusable input in every window (issue #16 review fixes).
 

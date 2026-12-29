@@ -95,17 +95,18 @@ Enforcement shape (decisions recorded here once):
 Stream-management seam: every admission verdict is settled synchronously inside ``data_received`` — an
 admitted stanza dispatches, a rejected stanza's reply (if any) is issued or explicitly dropped before
 ``data_received`` returns, and a fatal framing violation closes the stream. The XEP-0198 acknowledgement
-gate (``stream_management.py``) observes rejected stanzas through the vetoed element this layer swaps in
-at the dispatch point, which carries the original Clark tag in its ``original-tag`` attribute so the gate
-can classify the rejection by what the wire actually carried; what the gate counts and when (docs/20,
-Inbound XML Admission) is that module's contract, and a rejected ``<stream:error>`` reaches its
-peer-stream-error rule through the same attribute. The parser's ``footer_seen`` flag (read through
-``stream_footer_seen``) reports the peer's clean closing footer for the gate's write latch
-(stream_management.py, the write latch).
+gate (``stream_management.py``) classifies rejected stanzas through the in-process side channel
+(``take_rejected_original_tag``): the substitute element this layer swaps in at the dispatch point is
+attribute-free and inert, and the original Clark tag the wire actually carried travels only through the
+channel, which the gate pops at the substitute's own dispatch — a peer-forged marker element pops
+nothing and is inert (issue #33). What the gate counts and when (docs/20, Inbound XML Admission) is
+that module's contract, and a rejected ``<stream:error>`` reaches its peer-stream-error rule through
+the same channel. The parser's ``footer_seen`` flag (read through ``stream_footer_seen``) reports the
+peer's clean closing footer for the gate's write latch (stream_management.py, the write latch).
 
 Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
 ``REJECTED_ELEMENT_TAG``, ``AdmissionClientXMPP.close_stream_with_error``, ``AdmissionClientXMPP.stream_close_latched``,
-and ``AdmissionClientXMPP.stream_footer_seen``.
+``AdmissionClientXMPP.stream_footer_seen``, and ``AdmissionClientXMPP.take_rejected_original_tag``.
 """
 
 import logging
@@ -134,8 +135,8 @@ _PARSE_ALLOWANCE = 2
 
 # The inert dispatch substitute for condemned stanzas (module docstring): a tag in a namespace slixmpp has
 # no stanza for, so the generic StanzaBase it produces matches no handler and dispatches to nothing. The
-# stream-management gate (stream_management.py) reads this tag from the dispatched element to count a
-# rejected stanza as handled after its rejection reply settled (docs/20, Inbound XML Admission).
+# element itself carries no information (issue #33); the stream-management gate learns a rejection's
+# original tag through ``take_rejected_original_tag`` (docs/20, Inbound XML Admission).
 REJECTED_ELEMENT_TAG = "{urn:xmpp-api-bridge:internal:admission}vetoed"
 
 
@@ -231,7 +232,7 @@ class _StanzaAddressing:
   """The opening-tag facts of the stanza being read, captured for a possible rejection reply."""
 
   name: str
-  # The full Clark tag of the stanza root: the vetoed substitute keeps it in an attribute so the
+  # The full Clark tag of the stanza root: recorded on the rejection side channel so the
   # stream-management gate (stream_management.py) can classify the rejection by what the wire
   # actually carried (module docstring, "Stream-management seam").
   raw_tag: str
@@ -282,6 +283,13 @@ class _SecuredStreamParser:
     self._addressing = _StanzaAddressing(name="", raw_tag="", stanza_type=None, stanza_id=None, from_addr=None)
     # Every stanza condemned since the last drain; data_received replies to each in order.
     self._pending_rejections: deque[StanzaRejection] = deque()
+    # The original Clark tag of every vetoed element not consumed by the gate yet (module docstring,
+    # "Stream-management seam"): the stream-management gate pops one tag exactly when it receives the
+    # substitute, and slixmpp dispatches an event in the same loop iteration that produced it, so the
+    # channel is empty again at every drain boundary and a fresh stream starts from a fresh parser
+    # (``init_parser``). A vetoed-tag element with nothing to pop was never substituted — the peer sent
+    # the marker shape itself, and it is inert (issue #33).
+    self._rejected_original_tags: deque[str] = deque()
     # Set when the stream's closing footer event passed through the parser: the peer ended the
     # stream cleanly, and nothing may follow the closing tag on the wire (docs/20). The
     # stream-management seam (stream_management.py) reads this through the client's
@@ -351,6 +359,17 @@ class _SecuredStreamParser:
     if not self._pending_rejections:
       return None
     return self._pending_rejections.popleft()
+
+  def take_rejected_original_tag(self) -> str | None:
+    """Pop the original Clark tag of the oldest vetoed element not consumed by the gate yet, if any.
+
+    The channel entry is produced together with the substitute element (``_track_end``) and popped by
+    the stream-management gate exactly at that substitute's dispatch (stream_management.py,
+    ``_handle_incoming``); the balance argument is the ``_rejected_original_tags`` field comment.
+    """
+    if not self._rejected_original_tags:
+      return None
+    return self._rejected_original_tags.popleft()
 
   def take_stream_fatal(self) -> bool:
     """Pop the framing-abandoned verdict, if the parse allowance was exceeded since the previous call."""
@@ -454,14 +473,13 @@ class _SecuredStreamParser:
         from_addr=self._addressing.from_addr,
       )
     )
-    # The vetoed element keeps the original Clark tag in an attribute: the dispatching machinery
-    # only needs an inert substitute, but the stream-management gate classifies the rejection by
-    # what the wire carried — only the counted stanzas enqueue a handled entry, and a rejected
-    # ``<stream:error>`` must reach the gate's peer-stream-error rule instead of being silently
-    # dropped (stream_management.py; docs/20, Inbound XML Admission).
-    vetoed = ET.Element(REJECTED_ELEMENT_TAG)
-    vetoed.set("original-tag", self._addressing.raw_tag)
-    return vetoed
+    # The substitute stays attribute-free and inert; the rejection fact travels in-process: the
+    # original Clark tag is recorded on the side channel (``take_rejected_original_tag``), which
+    # the stream-management gate pops at this substitute's own dispatch — a peer-forged marker
+    # element pops nothing and is inert (issue #33; stream_management.py; docs/20, Inbound XML
+    # Admission).
+    self._rejected_original_tags.append(self._addressing.raw_tag)
+    return ET.Element(REJECTED_ELEMENT_TAG)
 
 
 class AdmissionClientXMPP(ClientXMPP):
@@ -518,6 +536,18 @@ class AdmissionClientXMPP(ClientXMPP):
     completing its entries (stream_management.py, ``note_stream_ended``).
     """
     return self._admission is not None and self._admission.footer_seen
+
+  def take_rejected_original_tag(self) -> str | None:
+    """Pop the original Clark tag of the oldest vetoed element not consumed by the gate yet, if any.
+
+    Package-internal read seam for the stream-management gate (stream_management.py,
+    ``_handle_incoming``): the substitute element is inert, and the classification fact — the original
+    tag the wire actually carried — travels only through this channel, so a peer-forged marker element
+    pops nothing and changes no gate state (issue #33). ``None`` before the first parser exists.
+    """
+    if self._admission is None:
+      return None
+    return self._admission.take_rejected_original_tag()
 
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream

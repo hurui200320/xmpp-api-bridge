@@ -23,12 +23,15 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   (docs/20, Inbound XML Admission), so a completion or commit landing inside a condemned or closed stream's
   window is a typed no-op — and the acknowledgement is queued through the client's send path, so
   it reaches the wire after the rejection and protocol replies whose settlement it reports.
-  "Counted stanza" is decided by what the wire carried: an admission-rejected element enqueues an
+  "Counted stanza" is decided by what the wire carried, through the admission layer's in-process
+  side channel (admission.py, ``take_rejected_original_tag``) that this gate pops at the vetoed
+  substitute's own dispatch, never through peer-visible XML: a peer-forged marker element pops
+  nothing and is inert (issue #33). A rejected element enqueues an
   entry only when its original tag is one of the client-namespace message/presence/iq tags the
   server itself counts (``_COUNTED_STANZA_TAGS``) — any other rejected element (an oversized
   ``<stream:features>``, a non-stanza top-level element) would claim a stanza the server never sent
   and desync the sequence for the rest of the SM session (verified) — and a rejected
-  ``<stream:error>`` reaches the gate's peer-stream-error rule through the same tag, because the
+  ``<stream:error>`` reaches the gate's peer-stream-error rule through the same channel, because the
   library's handler never sees the vetoed substitute. That rule runs in every negotiation window,
   not only while the inbound direction is negotiated: the resumption identity (``sm_id``) survives
   a transport loss exactly while ``enabled_in`` is False, and a stream error the peer sends during
@@ -184,6 +187,7 @@ from xmpp_api_bridge.xmpp.stream_management_rounds import handle_sm_feature_roun
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken
 
 if TYPE_CHECKING:
+  from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
   from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 
 _LOGGER = logging.getLogger(__name__)
@@ -291,10 +295,27 @@ class PublicationAwareStreamManagement(XEP_0198):
     deliberately does not call it. Counted stanzas enqueue one entry each; the counter moves only
     when a completed prefix unblocks (``_advance_prefix``). The rejected-``<stream:error>`` rule
     runs before the ``enabled_in`` gate (module docstring, "Counted stanza"): the resumption
-    identity lives exactly in the windows where the inbound direction is not negotiated.
+    identity lives exactly in the windows where the inbound direction is not negotiated. The
+    rejection fact travels through the admission layer's in-process side channel, never through
+    peer-visible XML (module docstring, "Counted stanza"; issue #33).
     """
-    if stanza.xml.tag == REJECTED_ELEMENT_TAG and stanza.xml.get("original-tag") == _STREAM_ERROR_TAG:
-      self._on_peer_stream_error(stanza)
+    if stanza.xml.tag == REJECTED_ELEMENT_TAG:
+      # A condemned element the admission layer swapped out (admission.py): the substitute is
+      # inert, and its original Clark tag comes from the side channel — popped exactly here, at
+      # the substitute's own dispatch (admission.py, the channel's balance invariant). A
+      # vetoed-tag element the peer sent itself pops nothing and falls through both rules below
+      # as inert (issue #33).
+      original_tag = cast("AdmissionClientXMPP", self.xmpp).take_rejected_original_tag()
+      if original_tag == _STREAM_ERROR_TAG:
+        self._on_peer_stream_error(stanza)
+      elif self.enabled_in and original_tag in _COUNTED_STANZA_TAGS:
+        # Only an element the server itself counts — a message, presence, or iq in the client
+        # namespace — may enqueue a handled entry, because the sequence would otherwise claim a
+        # stanza the server never sent and desync against its count for the rest of the SM
+        # session (verified). The rejection reply of a counted stanza is issued or dropped
+        # before the drain ends, so the drain seam is the completion point (docs/20, Inbound
+        # XML Admission).
+        self._gate_enqueue(publication_backed=False)
       return stanza
     if not self.enabled_in:
       return stanza
@@ -302,17 +323,6 @@ class PublicationAwareStreamManagement(XEP_0198):
       # IQ handling completes inside the XMPP layer (module docstring), so only message and
       # presence are publication-backed.
       self._gate_enqueue(publication_backed=not isinstance(stanza, Iq))
-    elif stanza.xml.tag == REJECTED_ELEMENT_TAG:
-      # A condemned element the admission layer swapped out (admission.py): only an element the
-      # server itself counts — a message, presence, or iq in the client namespace — may enqueue a
-      # handled entry, because the sequence would otherwise claim a stanza the server never sent
-      # and desync against its count for the rest of the SM session (verified). A rejected
-      # ``<stream:error>`` took the peer-stream-error rule above, before this gate. The rejection
-      # reply of a counted stanza is issued or dropped before the drain ends, so the drain seam is
-      # the completion point (docs/20, Inbound XML Admission).
-      original_tag = stanza.xml.get("original-tag")
-      if original_tag in _COUNTED_STANZA_TAGS:
-        self._gate_enqueue(publication_backed=False)
     return stanza
 
   def _gate_enqueue(self, *, publication_backed: bool) -> None:

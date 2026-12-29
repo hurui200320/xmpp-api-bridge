@@ -23,6 +23,7 @@ from xmpp_api_bridge.xmpp import XmppClient, XmppConnectionError
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
 from xmpp_api_bridge.xmpp.admission import (
   REJECTED_ELEMENT_TAG,
+  AdmissionClientXMPP,
   StanzaViolationReason,
   _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
 )
@@ -133,6 +134,46 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertEqual(rejection.from_addr, "srv.unit.test/x")
     self.assertFalse(parser.take_stream_fatal())
     self.assertIsNone(parser.take_rejection())  # the verdict is single-shot
+
+  def test_condemned_stanza_records_its_original_tag_on_the_side_channel(self) -> None:
+    # The rejection fact travels in-process (issue #33): the substitute element is attribute-free
+    # and inert, and take_rejected_original_tag hands the gate the Clark tag the wire actually
+    # carried — once per condemned stanza, then nothing.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    parser.feed(b"<message xmlns='jabber:client' id='big' type='chat'><body>")
+    _ = _drain(parser)
+    parser.feed(b"x" * 600)
+    _ = _drain(parser)  # the pumped body; the verdict settles only at the closing tag
+    parser.feed(b"</body></message>")
+    substitutes = [element for event, element in parser.read_events() if event == "end"]
+    substitute = substitutes[-1]
+    self.assertEqual(substitute.tag, REJECTED_ELEMENT_TAG)
+    self.assertEqual(substitute.attrib, {})
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}message")
+    self.assertIsNone(parser.take_rejected_original_tag())
+    # The verdict channel is independent of the tag channel: the reply path still sees the verdict.
+    rejection = parser.take_rejection()
+    assert rejection is not None
+    self.assertEqual(rejection.stanza_id, "big")
+
+  def test_side_channel_hands_one_tag_per_condemned_stanza_in_wire_order(self) -> None:
+    # Two condemned stanzas sharing one drain each record their own tag, oldest first (the gate
+    # pops them at each substitute's dispatch), and the pops never touch the reply path's verdicts.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    message = b"<message xmlns='jabber:client' id='m1' from='srv.unit.test/f'><a><b><c><d>x</d></c></b></a></message>"
+    iq = b"<iq xmlns='jabber:client' id='q1' from='srv.unit.test/f' type='get'><a><b><c><d>x</d></c></b></a></iq>"
+    parser.feed(message + iq)
+    _ = _drain(parser)
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}message")
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}iq")
+    self.assertIsNone(parser.take_rejected_original_tag())
+    first, second = parser.take_rejection(), parser.take_rejection()
+    assert first is not None and second is not None
+    self.assertEqual((first.stanza_id, second.stanza_id), ("m1", "q1"))
 
   def test_non_ascii_stanza_name_bills_its_wire_bytes(self) -> None:
     # The closing tag's width is billed in bytes, not characters (module docstring): the one-character
@@ -355,6 +396,16 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertIs(first.reason, StanzaViolationReason.DEPTH)
     self.assertIs(second.reason, StanzaViolationReason.DEPTH)
     self.assertIsNone(parser.take_rejection())
+
+
+class AdmissionClientSeamTest(unittest.TestCase):
+  """Direct client-seam tests without a stream: the read seams behave before any parser exists."""
+
+  def test_original_tag_channel_is_empty_before_the_first_parser(self) -> None:
+    # The gate pops only after init_parser installed the parser (issue #33); before that the
+    # client seam reports an empty channel instead of touching the missing parser.
+    client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
+    self.assertIsNone(client.take_rejected_original_tag())
 
 
 class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):
