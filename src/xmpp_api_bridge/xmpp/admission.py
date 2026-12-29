@@ -106,7 +106,8 @@ attribute. The parser's ``footer_seen`` flag (read through ``stream_footer_seen`
 clean closing footer, which latches the gate's write paths for the ended stream.
 
 Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
-``REJECTED_ELEMENT_TAG``, ``close_stream_with_error``, and ``AdmissionClientXMPP.stream_close_latched``.
+``REJECTED_ELEMENT_TAG``, ``AdmissionClientXMPP.close_stream_with_error``, ``AdmissionClientXMPP.stream_close_latched``,
+and ``AdmissionClientXMPP.stream_footer_seen``.
 """
 
 import logging
@@ -121,7 +122,7 @@ from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import DefusedXMLParser
 from slixmpp import ET, ClientXMPP
 from slixmpp.jid import JID, InvalidJID
-from slixmpp.stanza import Iq, Message, Presence
+from slixmpp.stanza import Iq, Message, Presence, StreamFeatures
 
 from xmpp_api_bridge.config import InboundXmlBudgets
 
@@ -530,6 +531,23 @@ class AdmissionClientXMPP(ClientXMPP):
     # The parser slot is duck-typed: slixmpp 1.18 only calls feed/read_events on it (xmlstream.py
     # data_received); the base class annotation names ET.XMLPullParser, which this wrapper is not.
     self.parser = self._admission  # pyright: ignore[reportAttributeAccessIssue]
+
+  async def _handle_stream_features(self, features: StreamFeatures) -> bool | None:
+    """Stop the stream-feature negotiation once the stream's error close has run (module docstring).
+
+    A close can land before the negotiation's own task starts: the feature element and the element
+    that triggers the close (for example the gate's unusable ``<resumed/>``, stream_management.py)
+    can arrive in one transport chunk, and slixmpp dispatches the features through a scheduled
+    coroutine while the close runs synchronously inside the same drain. Running the remaining
+    features then queues work — a SASL round, a resource bind — onto the closing transport where
+    the send loop is torn down and the coroutine's futures can never settle, leaking the
+    negotiation task (verified). Returning without processing also keeps the close's own teardown
+    as the only wire activity after the stream error (docs/20-NATS-Producer.md, Inbound XML
+    Admission).
+    """
+    if self._closing:
+      return None
+    return await super()._handle_stream_features(features)  # pyright: ignore[reportUnknownMemberType] — slixmpp's coroutine handler is untyped
 
   def data_received(self, data: bytes | str) -> None:
     if self._closing:

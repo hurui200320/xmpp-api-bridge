@@ -113,11 +113,8 @@ jobs:
       # The 62.3 threshold is the ratcheted total; the ratchet rule and the
       # per-driver measurement history live in docs/99-TODO.md ("Integration
       # Coverage Threshold Ratchet") and are not repeated here. The gate holds
-      # below the last local measurement (62.62 after the second review round:
-      # the reconnection-window rejected-stream-error discard, the
-      # established-stream unsolicited-<resumed/> close, the footer-less
-      # half-open teardown, and the hibernation-window single source) because
-      # the disconnect-reason classification (stream_facts.py, reason_text) flips one statement and one branch between runs — which
+      # below the last local measurement (62.67 after the third review round)
+      # because the disconnect-reason classification (stream_facts.py, reason_text) flips one statement and one branch between runs — which
       # side wins the race between the wrapper's half-open teardown and the
       # transport loss depends on timing and environment — so the threshold
       # keeps the measured total minus the observed run-to-run gap (the same

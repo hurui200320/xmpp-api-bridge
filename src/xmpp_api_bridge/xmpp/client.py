@@ -549,7 +549,13 @@ class XmppClient:
       # authenticating this transport is refused exactly like a fresh unauthenticated session.
       # The same guards already withhold the resume request itself at the resume feature
       # (stream_management_rounds.py, handle_sm_feature_rounds); this post-establishment check is the fail-loud
-      # backstop for a resumed session that slips past the feature-time evaluation.
+      # backstop for a resumed session that slips past the feature-time evaluation. An unsolicited
+      # <resumed/> — no outstanding <resume/> request — never reaches this handler at all: the gate
+      # closes the stream on it in every negotiation window (stream_management.py, _handle_resumed),
+      # so these checks are defense in depth whose only remaining entry path is an establishment
+      # fact that flips between the feature-time evaluation and the answer's dispatch (no such
+      # source exists on one stream; the checks stay because they are the establishment rule's
+      # owner, not because a known path reaches them).
       if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
         refuse_session_setup(XmppTlsError("server resumed the stream without transport TLS"))
         return

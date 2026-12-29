@@ -249,7 +249,11 @@ the observed run-to-run gap). The second review round (the reconnection-window r
 discard, the established-stream unsolicited-`<resumed/>` close, the footer-less half-open teardown,
 and the hibernation-window single source) re-measured 62.62% (the gate module at 85.78%, the rounds
 at 81.40%, the client subclass at 74.07%, keepalive at 74.57%) and the threshold stays at 62.3% (the
-same environment-dependent disconnect-reason reasoning).
+same environment-dependent disconnect-reason reasoning). The third review round (the
+negotiation-window unsolicited-`<resumed/>` close extended to every window with the resume-snapshot
+invalidation on stream end, the post-close feature-negotiation latch, and the reviewed
+documentation gaps) re-measured 62.67% and the threshold stays at 62.3% (the same
+environment-dependent disconnect-reason reasoning).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

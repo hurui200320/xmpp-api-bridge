@@ -59,11 +59,15 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   at or beyond ``2^32``, whose modular arithmetic silently aliases them onto smaller sequences.
   The validation also runs before the stock ``<resumed>`` handler, whose unconditional
   resend-and-``session_resumed`` path would otherwise report a resumed session the bridge had just
-  closed. A ``<resumed/>`` with no outstanding request on an already negotiated stream is the same
-  class of unusable input — the stock path would reset the gate's pending entries and report a
-  second resumed session — so it closes with the same stream error, while the negotiation-window
-  variant (``enabled_in`` False) stays with the establishment guards (client.py, ``on_session_resumed``).
-  The stock acknowledgement bookkeeping clamps and continues, which would silently replace
+  closed. A ``<resumed/>`` with no outstanding request is the same class of unusable input in
+  every negotiation window — the stock path would mark stream management negotiated without an
+  enable round, reset the gate's pending entries, and report a ``session_resumed`` for a stream
+  that never resumed, leaving the bridge counting inbound stanzas the server does not track while
+  ``<enable>`` is never sent (verified on an authenticated TLS transport, where the establishment
+  guards pass and cannot catch it) — so it closes with the same stream error regardless of the
+  window. The outstanding-request snapshot dies with the stream that sent the request
+  (``disconnected``), so a stale one cannot vouch for a later window either. The stock
+  acknowledgement bookkeeping clamps and continues, which would silently replace
   the bridge's counters with the peer's.
 
 Stream transitions reset the gate and the SM session state with the library's own changes. A fresh
@@ -243,7 +247,10 @@ class PublicationAwareStreamManagement(XEP_0198):
     # The h the in-flight ``<resume/>`` actually reported (the resumption window; module docstring):
     # a commit landing after the resume request was sent has already advanced the counter past it,
     # and the server redelivers exactly the stanzas past that h, so ``_handle_resumed`` resyncs the
-    # counter to this snapshot and the redelivered copies re-earn the count.
+    # counter to this snapshot and the redelivered copies re-earn the count. The snapshot also
+    # vouches for the outstanding-request rule (module docstring, unusable input): it dies with the
+    # stream that sent the request (``disconnected``), so a request whose transport was lost
+    # mid-round can never make a later window's unsolicited ``<resumed/>`` look solicited.
     self._resume_sent_h: int | None = None
     # The condemned-stream flag (module docstring, Resumption and the logical stream): set by
     # ``discard_resumption_state``, cleared by the establishment that resets the gate. While it
@@ -511,6 +518,16 @@ class PublicationAwareStreamManagement(XEP_0198):
     self._resume_sent_h = None
     super()._handle_enabled(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
+  def disconnected(self, event: object) -> None:
+    # The stock handler disables the counted directions of the dead stream. The resume request's h
+    # snapshot dies with it: a ``<resume/>`` whose transport was lost before its answer can never
+    # be answered on that stream, and the replacement stream's resume round snapshots its own h
+    # (stream_management_rounds.py, ``_run_resume_round``). A snapshot that survived into the
+    # reconnection's negotiation window would make an unsolicited ``<resumed/>`` there look
+    # solicited and defeat the unusable-input rule (module docstring, ``_handle_resumed``).
+    super().disconnected(event)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+    self._resume_sent_h = None
+
   def _handle_resumed(self, stanza: sm_stanza.Resumed) -> None:
     # Same rule as _handle_enabled (module docstring): the pre-loss pending entries belong to
     # stanza objects the resumed transport no longer carries; the server redelivers everything
@@ -520,12 +537,16 @@ class PublicationAwareStreamManagement(XEP_0198):
     # the unacknowledged queue and fires session_resumed unconditionally, so an unusable or
     # inconsistent h would otherwise resend stanzas onto the stream the bridge is closing and
     # report a resumed session for it (verified). An element with no outstanding request is the
-    # same class of unusable input on a negotiated stream: XEP-0198 defines <resumed/> only as the
-    # answer to a <resume/>, and the stock path would reset the gate's pending entries and report
-    # a second resumed session for the same stream. The negotiation-window variant (enabled_in
-    # False) stays with the establishment guards (client.py, on_session_resumed), the documented
-    # fail-loud backstop for a resumed session on a refused transport.
-    if self.enabled_in and self._resume_sent_h is None:
+    # same class of unusable input in every negotiation window (module docstring): XEP-0198
+    # defines <resumed/> only as the answer to a <resume/>, and accepting one without a request
+    # would mark stream management negotiated without an enable round — the stock path resets the
+    # gate's pending entries, reports a session_resumed for a stream that never resumed, and
+    # leaves the bridge counting inbound stanzas the server does not track while <enable> is
+    # never sent (verified: on an authenticated TLS transport the establishment guards
+    # (client.py, on_session_resumed) pass and cannot catch this variant, and during the connect
+    # window no supervisor owns the stream to refuse it either). The snapshot dies with the stream
+    # that sent the request (disconnected), so a stale one cannot vouch for a later window either.
+    if self._resume_sent_h is None:
       cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(
         "the peer sent a <resumed/> with no outstanding <resume/> request"
       )
@@ -539,9 +560,10 @@ class PublicationAwareStreamManagement(XEP_0198):
     # counter past it, and the server redelivers exactly the stanzas past that h — the redelivered
     # copies re-earn the count, so the stale credit cannot pre-ack stanzas the server has not sent
     # yet (a server that validates acknowledgements closes the stream on the mismatch instead).
+    # The outstanding-request branch above already narrowed the snapshot to a value.
     sent_h = self._resume_sent_h
     self._resume_sent_h = None
-    if sent_h is not None and sent_h != self.handled:
+    if sent_h != self.handled:
       self.handled = sent_h
     super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 

@@ -101,7 +101,11 @@ Establishes a resilient C2S connection before handling chat traffic.
   digit strings included), closes the stream
   instead of clamping counters; the validation runs before the
   library's resumption handler, so a bad `<resumed>` can neither report a resumed session nor resend stanzas onto the
-  stream being closed. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
+  stream being closed. A `<resumed/>` with no outstanding `<resume/>` request is the same class of unusable input in
+  every negotiation window and closes the stream the same way: accepting one would mark stream management negotiated
+  without an enable round, leaving the bridge counting inbound stanzas the server does not track while `<enable>` is
+  never sent; the outstanding-request snapshot dies with the stream that sent the request, so a request whose transport
+  was lost mid-round cannot vouch for a later window either. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
   only its unacknowledged queue), so a replacement stream is never closed by the previous session's stale counters.
   Successful resumption retains the logical stream's
   `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated

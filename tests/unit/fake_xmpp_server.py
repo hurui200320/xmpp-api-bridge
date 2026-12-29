@@ -268,6 +268,7 @@ class FakeXmppServer:
     # no <resume> was ever requested — and the resumed-stream establishment guards (client.py,
     # on_session_resumed) must refuse it as the fail-loud backstop.
     unsolicited_resumed_before_auth: bool = False,
+    unsolicited_resumed_after_auth: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
@@ -366,6 +367,7 @@ class FakeXmppServer:
     self.drop_connection_on_resume = drop_connection_on_resume
     self.drop_connection_on_enable = drop_connection_on_enable
     self.unsolicited_resumed_before_auth = unsolicited_resumed_before_auth
+    self.unsolicited_resumed_after_auth = unsolicited_resumed_after_auth
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
     self.sm_resume_requests: list[str] = []
@@ -544,6 +546,12 @@ class FakeXmppServer:
         # The stream-management scenarios advertise <sm/> next to bind: slixmpp enables after
         # binding (or resumes before it on a later session) inside this same feature round.
         features = _BIND_SM_FEATURE if self.stream_management else _BIND_FEATURE
+        if self.unsolicited_resumed_after_auth:
+          # The unsolicited-<resumed/> scenarios (issue #16): the element rides the post-SASL
+          # feature round, so the transport and authentication establishment guards (client.py)
+          # both pass when the client dispatches it — the shape the gate's unusable-input rule
+          # (stream_management.py, _handle_resumed) must close in every negotiation window.
+          features = features + f"<resumed xmlns='{_SM_NAMESPACE}' h='0'/>"
         await peer.send(header + features)
       if self.stream_management:
         await self._serve_managed_session(peer)

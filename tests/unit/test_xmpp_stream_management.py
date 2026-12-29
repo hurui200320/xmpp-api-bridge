@@ -25,9 +25,8 @@ from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.events import ConnectionState
 from xmpp_api_bridge.xmpp import (
   InboundStanzaToken,
-  XmppAuthenticationError,
   XmppClient,
-  XmppTlsError,
+  XmppConnectionError,
 )
 from xmpp_api_bridge.xmpp.stream_management import (
   PublicationAwareStreamManagement,
@@ -70,6 +69,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     resume_omit_h: bool = False,
     resume_gate: bool = False,
     unsolicited_resumed_before_auth: bool = False,
+    unsolicited_resumed_after_auth: bool = False,
     hold_after_footer: bool = False,
     hold_after_stream_error: bool = False,
     drop_connection_on_resume: int = 0,
@@ -90,6 +90,7 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       resume_omit_h=resume_omit_h,
       resume_gate=resume_gate,
       unsolicited_resumed_before_auth=unsolicited_resumed_before_auth,
+      unsolicited_resumed_after_auth=unsolicited_resumed_after_auth,
       hold_after_footer=hold_after_footer,
       hold_after_stream_error=hold_after_stream_error,
       drop_connection_on_resume=drop_connection_on_resume,
@@ -1224,34 +1225,72 @@ class DisconnectedCommitTest(StreamManagementTestCase):
 
 
 class UnsolicitedResumedTest(StreamManagementTestCase):
-  """An unsolicited <resumed/> cannot report a session on a transport the guards refuse (issue #16).
+  """An unsolicited <resumed/> is unusable input in every window and closes the stream (issue #16).
 
   The resumed handler is registered unconditionally (module docstring), so a server can send a
-  ``<resumed/>`` that no ``<resume>`` requested. It arrives during feature negotiation, before the
-  pre-resume guard in ``_handle_sm_feature`` has run, so the establishment guards in the wrapper's
-  ``on_session_resumed`` are the fail-loud backstop (client.py): the transport-TLS refusal fires on a
-  plaintext transport, the authentication refusal on a TLS stream that has not authenticated.
+  ``<resumed/>`` that no ``<resume>`` requested. The gate closes the stream on it wherever it
+  arrives: on a negotiated stream the stock path would reset the gate's pending entries and report
+  a second resumed session, and in a negotiation window it would mark stream management negotiated
+  without an enable round — the bridge then counts inbound stanzas the server does not track while
+  ``<enable>`` is never sent (verified on an authenticated TLS transport, where the establishment
+  guards pass and cannot catch it). The post-SASL injection (``unsolicited_resumed_after_auth``)
+  drives exactly that shape; the pre-SASL scenarios additionally pin that the close does not
+  depend on the transport or authentication state at all.
   """
 
   async def test_unsolicited_resumed_on_a_plaintext_transport_is_refused(self) -> None:
     server = await self.start_server(tls="none", unsolicited_resumed_before_auth=True)
     client = self.client(server, tls_mode=TlsMode.STARTTLS)
-    with self.assertRaises(XmppTlsError) as caught:
+    with self.assertRaises(XmppConnectionError) as caught:
       await client.connect(timeout_seconds=5.0)
-    # The refusal is the resumed-stream guard's own (client.py), not an earlier failure: the message
-    # names the guard, and the connect reached the feature round (the server accepted one session
-    # and its unsolicited <resumed/> was dispatched). The certificate always exists (fake_xmpp_server
-    # start()), so an unusable trust configuration can no longer satisfy this assertion vacuously.
-    self.assertIn("resumed the stream without transport TLS", str(caught.exception))
+    # The close is the gate's unusable-input rule (stream_management.py, _handle_resumed), not an
+    # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
+    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream
+    # that closed before a session was established instead of racing a SASL-layer verdict.
+    self.assertIn("stream closed before a session was established", str(caught.exception))
     self.assertEqual(server.connections, 1)
+    self.assertEqual(server.sm_enable_count, 0)
     self.assertFalse(client.is_connected)
 
   async def test_unsolicited_resumed_without_authentication_is_refused(self) -> None:
     server = await self.start_server(tls="starttls", unsolicited_resumed_before_auth=True)
     client = self.client(server, tls_mode=TlsMode.STARTTLS)
-    with self.assertRaises(XmppAuthenticationError):
+    with self.assertRaises(XmppConnectionError):
       await client.connect(timeout_seconds=5.0)
     self.assertFalse(client.is_connected)
+
+  async def test_unsolicited_resumed_after_authentication_is_refused(self) -> None:
+    server = await self.start_server(tls="starttls", unsolicited_resumed_after_auth=True)
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    with self.assertRaises(XmppConnectionError):
+      await client.connect(timeout_seconds=5.0)
+    # The authenticated negotiation window is the shape the establishment guards cannot catch
+    # (both guards pass there): the gate's close is what keeps the stream from entering the
+    # phantom state — stream management never negotiates without an enable round, the bridge
+    # counts nothing the server does not track, and no acknowledgement follows onto the wire.
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(server.sm_enable_count, 0)
+    self.assertEqual(server.sm_client_acks, [])
+    self.assertFalse(client.is_connected)
+
+  async def test_the_resume_snapshot_dies_with_its_stream(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    gate = self.gate()
+    # A resume round that lost its transport before its answer leaves the snapshot behind
+    # (stream_management_rounds.py, _run_resume_round); the stock disconnected hook owns its
+    # invalidation, so a later negotiation window's unsolicited <resumed/> cannot read it as an
+    # outstanding request (stream_management.py, _handle_resumed). The hook runs through the same
+    # handler registration the library uses for a real transport loss; a live round's snapshot is
+    # exercised end to end by the resumption-window scenarios instead.
+    gate._resume_sent_h = 0  # pyright: ignore[reportPrivateUsage] — white-box gate state
+    gate.disconnected(object())
+    self.assertIsNone(gate._resume_sent_h)  # pyright: ignore[reportPrivateUsage] — white-box gate state
+    await client.disconnect()
 
   async def test_unsolicited_resumed_on_an_established_stream_closes_with_policy_violation(self) -> None:
     first_peer: list[_ScriptedPeer] = []
