@@ -51,10 +51,8 @@ from xmpp_api_bridge.xmpp.errors import (
 from xmpp_api_bridge.xmpp.keepalive import StreamSupervisor
 from xmpp_api_bridge.xmpp.ping import ping_once
 from xmpp_api_bridge.xmpp.stream_facts import session_info, stream_is_encrypted
-from xmpp_api_bridge.xmpp.stream_management import (
-  StreamManagementClientXMPP,
-  stream_management_gate,
-)
+from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
+from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken, SessionInfo, StreamTransition
 
 _LOGGER = logging.getLogger(__name__)
@@ -466,7 +464,7 @@ class XmppClient:
     # the handled gate (stream_management.py) owns the cumulative inbound counter. The registry
     # override (stream_management.py) instantiates the wrapper's plugin subclass. The TLS flag
     # feeds the plugin's pre-resume guard: a transport that cannot satisfy the establishment guards
-    # below never carries the <resume/> round (stream_management.py, _handle_sm_feature).
+    # below never carries the <resume/> round (stream_management_rounds.py, handle_sm_feature_rounds).
     _register_plugin(
       client,
       "xep_0198",
@@ -550,7 +548,7 @@ class XmppClient:
       # registered at order 100, the SM resume at 9000), so a server that resumes without
       # authenticating this transport is refused exactly like a fresh unauthenticated session.
       # The same guards already withhold the resume request itself at the resume feature
-      # (stream_management.py, _handle_sm_feature); this post-establishment check is the fail-loud
+      # (stream_management_rounds.py, handle_sm_feature_rounds); this post-establishment check is the fail-loud
       # backstop for a resumed session that slips past the feature-time evaluation.
       if self._config.tls_mode is not TlsMode.DISABLED and not stream_is_encrypted(client):
         refuse_session_setup(XmppTlsError("server resumed the stream without transport TLS"))

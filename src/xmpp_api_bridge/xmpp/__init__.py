@@ -7,9 +7,9 @@ the transport-TLS enforcement, XEP-0199 ping requests, the keepalive probe loop 
 and the typed stream-transition reporting (issue #15, see ``ping.py`` for the request mapping), the
 secure inbound XML admission (issue #13, see the ``admission`` module for its contract and for why
 slixmpp's ``safer-xml-parsing`` extra is not used), the XEP-0030/XEP-0115 discovery and capabilities
-advertisement (issue #14), and the XEP-0198 stream management with its publication-aware handled gate
-and stream-epoch allocation (issue #16, see the ``stream_management`` module); stanza projection and
-RPC handling arrive with their own slices.
+advertisement (issue #14), and the XEP-0198 stream management with its publication-aware handled gate and
+stream-epoch allocation (issue #16, see the ``stream_management`` gate, round, and client modules); stanza
+projection and RPC handling arrive with their own slices.
 
 Verified slixmpp 1.18 behavior this wrapper relies on; probes live in tests/unit/test_xmpp_client.py,
 tests/unit/test_xmpp_disco.py, and tests/unit/test_xmpp_ping.py, except the address-selection bullet,

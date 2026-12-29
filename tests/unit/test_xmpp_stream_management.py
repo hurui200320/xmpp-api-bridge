@@ -31,9 +31,9 @@ from xmpp_api_bridge.xmpp import (
 )
 from xmpp_api_bridge.xmpp.stream_management import (
   PublicationAwareStreamManagement,
-  StreamManagementClientXMPP,
   stream_management_gate,
 )
+from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 from xmpp_api_bridge.xmpp.values import SessionInfo, StreamTransition
 
 from .fake_xmpp_server import _SM_NAMESPACE, FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
@@ -1049,7 +1049,7 @@ class ResumptionTest(StreamManagementTestCase):
     client = self.client(server, tls_mode=TlsMode.STARTTLS)
     await client.connect()
     # The recovery lands on the plaintext, unauthenticated second session; the plugin's pre-resume
-    # guard withholds the resume round there (stream_management.py): the resumption identity and
+    # guard withholds the resume round there (stream_management_rounds.py): the resumption identity and
     # the unacknowledged-queue resend never cross the downgraded transport, the state is discarded
     # with the stream-error close, and the recovery converges on the next, valid session, which
     # re-enables stream management and is reported as a fresh stream.

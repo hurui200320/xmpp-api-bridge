@@ -238,6 +238,31 @@ clean-footer latch, and the mid-round transport-loss recovery have no real-serve
 unit-covered — raising the threshold to 62.3% (the same environment-dependent disconnect-reason
 classification in `stream_facts.py` flips one statement and one branch between runs, so the threshold
 holds the measured total minus the observed run-to-run gap).
+The issue #16 review also split the pre-split `xmpp/stream_management.py` module into the gate
+(`stream_management.py`), the wrapper's resume/enable rounds (`stream_management_rounds.py`), and the
+client subclass (`stream_management_client.py`) for the 800-line file budget; the move relocates
+counted statements without removing any, so the history's per-file percentages refer to the pre-split
+module. The split together with the strengthened redelivery proof re-measured 62.61% (the gate module
+at 86.30%, the rounds at 81.40%, the client subclass at 74.07%) and the threshold stays at 62.3% (the
+same environment-dependent disconnect-reason reasoning: the threshold holds the measured total minus
+the observed run-to-run gap).
+
+## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
+
+slixmpp 1.18's send loop (`xmlstream.py`, `run_filters`) catches every exception from a queued write and
+logs `log.error('Exception raised in send queue:', exc_info=True)`. The wrapper's cumulative XEP-0198
+acknowledgement is queued through `xmpp.send` rather than written raw (`xmpp/stream_management.py`,
+`send_ack` — the send queue orders it after the rejection and protocol replies whose settlement it
+reports, docs/20-NATS-Producer.md, Inbound XML Admission), so a transport that dies between the
+acknowledgement's enqueue and the send loop's next turn makes `send_raw` raise `NotConnectedError`
+inside that loop and produces an ERROR traceback that does not correspond to any bridge defect: the
+acknowledgement is cumulative, the covered stanzas stay covered, and the next `<resume h=...>` or fresh
+`<enable>` re-reports the prefix. The same window applies to any queued stanza that races a teardown,
+so an ERROR line with this traceback during a stream end is expected slixmpp noise, not a regression.
+Recorded rather than fixed: the wrapper cannot intercept the library's loop logging without abandoning
+the send-queue ordering it depends on. Re-verify on the next slixmpp upgrade: if `run_filters` starts
+treating `NotConnectedError` as an expected teardown outcome (debug instead of error), this record can
+be dropped.
 
 ## Upstream slixmpp Stream-Error Serializer Defect
 
@@ -325,7 +350,7 @@ session comes back; a stale round woken by a later stream's answer element fires
 unconditionally, resetting the replacement stream's live SM counters; and a stale round returning normally lets
 its feature task continue onto the replacement transport, where the stock loop runs the next feature (bind) and
 establishes a second session on a stream the server had already resumed. The wrapper works around all three by
-owning both rounds (`src/xmpp_api_bridge/xmpp/stream_management.py`, `_run_resume_round`, `_run_enable_round`,
+owning both rounds (`src/xmpp_api_bridge/xmpp/stream_management_rounds.py`, `_run_resume_round`, `_run_enable_round`,
 `_await_round_answer`): a unique per-round waiter removed with the round, a wait bounded at the library's own
 response timeout and woken by the stream-end future, and a stale round that halts its feature task instead of
 letting the stock loop continue it. Worth re-verifying on the next slixmpp upgrade: if the library removes its

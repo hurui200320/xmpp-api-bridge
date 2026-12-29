@@ -110,46 +110,17 @@ jobs:
       # on the integration run alone. The counted scope is the XMPP-related
       # logic; config.py and main.py are non-XMPP infrastructure owned by the
       # unit gate and are omitted here.
-      # The 58.3 threshold is the ratcheted total: it started at 32 with only
-      # the nats_io wrapper counted (Phase 0.2.2), the xmpp/ wrapper driver
-      # (Phase 0.3.1) raised it to 50, the admission driver (Phase 0.3.2)
-      # to 55, the disco/caps driver (Phase 0.3.3) to 55.8, the ping and
-      # keepalive driver (Phase 0.3.4, measured 57.58) to 57.5, and the
-      # recovery discovery re-preparation fix (measured 58.37) to 58.3. The
-      # phase's recovery-machinery guard hardening added branches that cannot
-      # fire against real servers, so the measured total settled at 58.45 and
-      # the threshold stays at 58.3 (the ratchet never moves down); the review
-      # fixes for the stop() join and the refusal-abort guard measured 58.48. The
-      # stream-management driver (Phase 0.3.5, issue #16, measured 60.82 with the
-      # new xmpp/stream_management.py module at 91.60) raised it to 60.8; the
-      # review fixes for the gate's token identity and the resumed-stream
-      # authentication guard measured 61.00 (stream_management.py at 92.42),
-      # raised to 60.9. The recovery fixes for the review findings (fresh-enable
-      # full SM reset, the send_ack negotiation guard and send-queue ordering,
-      # resumed-h pre-validation) measured 61.14 (stream_management.py at 87.13 —
-      # the new condemned-stream and malformed-input branches have no real-server
-      # driver and stay unit-covered), raised to 61.1. The follow-up review fixes
-      # (the close-window commit/ack latch guard, the drain-seam isolation of a
-      # condemned stream's unresolved entries, and the strict peer-h validation)
-      # measured 61.23 (stream_management.py at 86.74), raised to 61.2. The
-      # resumption-hardening review fixes (the withheld resume round on refused
-      # transports, the resumption-window counter resync, and the peer-h
-      # decimal-length bound) measured 61.39 (stream_management.py at 82.88 — the
-      # pre-resume guard, the resync and the oversized-h branches have no
-      # real-server driver and stay unit-covered), raised to 61.3. The
-      # condemned-stream review fix (the gate's _condemned flag replacing the
-      # admission-latch reads, so a peer-sent <stream:error> and a refused
-      # establishment write no acknowledgement either) re-measured between
-      # 61.45 (CI) and 61.54 (local): which branch of the disconnect-reason
-      # classification fires depends on whether the wrapper's half-open
-      # teardown or the transport loss wins the race, so one statement and
-      # one branch flip between runs and the threshold stays at 61.3 (the
-      # last CI-verified value; the same reasoning held 58.3 while the
-      # measured total settled at 58.45). OMEMO
+      # The 62.3 threshold is the ratcheted total; the ratchet rule and the
+      # per-driver measurement history live in docs/99-TODO.md ("Integration
+      # Coverage Threshold Ratchet") and are not repeated here. The gate holds
+      # below the last local measurement (62.61 after the Phase 0.3.5 review
+      # fixes, the redelivery-proof hardening, and the module split) because
+      # the disconnect-reason classification (stream_facts.py, reason_text) flips one statement and one branch between runs — which
+      # side wins the race between the wrapper's half-open teardown and the
+      # transport loss depends on timing and environment — so the threshold
+      # keeps the measured total minus the observed run-to-run gap (the same
+      # reasoning held 58.3 while the measured total settled at 58.45). OMEMO
       # storage and the probe listener still read 0% until their suites land.
-      # The ratchet rule lives in docs/99-TODO.md ("Integration Coverage
-      # Threshold Ratchet"): raise --fail-under to the newly measured total
-      # whenever a new integration-counted driver arrives.
       # -t tests keeps the relative imports of the integration package
       # resolvable.
       - name: Run integration tests with coverage

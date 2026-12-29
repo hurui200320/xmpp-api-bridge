@@ -503,7 +503,7 @@ class AdmissionClientXMPP(ClientXMPP):
 
     Package-internal read seam for the stream-management client subclass's ``data_received`` branch:
     after the latch, nothing may follow the stream error on the wire, so the drain's gate completion
-    must not run and the resumption state is discarded with the stream (stream_management.py). The
+    must not run and the resumption state is discarded with the stream (stream_management_client.py). The
     gate's own write paths read the gate's condemnation flag instead, which every latching close
     sets through ``discard_resumption_state``.
     """
@@ -583,7 +583,7 @@ class AdmissionClientXMPP(ClientXMPP):
   def close_stream_with_error(self, condition: str, detail: str) -> None:
     """Close the stream with a stream error, without resumption (docs/20, Inbound XML Admission).
 
-    Package-internal public seam: the stream-management client subclass (``stream_management.py``)
+    Package-internal public seam: the stream-management client subclass (``stream_management_client.py``)
     overrides this to discard the resumption state of a condemned stream, per the module docstring.
 
     The element is written raw because slixmpp 1.18's serializer is broken for top-level stream

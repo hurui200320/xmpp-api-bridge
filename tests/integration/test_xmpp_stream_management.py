@@ -21,6 +21,7 @@ from collections.abc import Callable
 
 from pydantic import SecretStr
 from slixmpp import ClientXMPP
+from slixmpp.stanza import Message
 
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
@@ -110,6 +111,27 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     assert inner is not None
     return stream_management_gate(inner)
 
+  def watch_message_bodies(self) -> list[str]:
+    """Capture the body text of every inbound message on the live client (white-box seam).
+
+    The wrapper exposes no inbound event seam until Phase 1 (the delivery seam hands out tokens,
+    not stanzas), so the redelivery proof hooks slixmpp's own message dispatch directly (AGENTS.md,
+    "Underscore means internal"): the library fires ``message`` for every inbound stanza carrying a
+    body (basexmpp ``_handle_message``). The recovery of a resumption re-establishes the same client
+    object (keepalive.py), so the capture survives the reconnect this suite observes.
+    """
+    wrapper = self._client
+    assert wrapper is not None
+    inner = wrapper._client  # pyright: ignore[reportPrivateUsage]
+    assert inner is not None
+    bodies: list[str] = []
+
+    def record(stanza: Message) -> None:
+      bodies.append(str(stanza["body"]))
+
+    inner.add_event_handler("message", record)
+    return bodies
+
   async def wait_until(
     self, predicate: Callable[[], bool], timeout_seconds: float = 15.0, message: str = "condition never held"
   ) -> None:
@@ -187,6 +209,10 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     session = await client.connect(timeout_seconds=LOGIN_TIMEOUT_SECONDS)
     await settle_server_caps_verification(client)
     gate = self.gate()
+    # The redelivery proof watches the client's own message dispatch (the wrapper's inbound event
+    # seam arrives with Phase 1): bodies are recorded in arrival order, so the assertions below can
+    # tell a redelivered copy from the first delivery.
+    bodies = self.watch_message_bodies()
     peer = await self.connect_peer(peer_user, peer_password)
     # The same full-JID targeting as the negotiation test (no initial presence yet).
     target = session.bound_jid
@@ -203,12 +229,14 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.mark_stanza_handled(token))
     self.assertTrue(client.mark_stanza_handled(first_token))
     handled_after_first = gate.handled
-    # Sequences grow monotonically per gate (the reset drops entries but not the counter), so any
-    # post-resumption entry carries a sequence outside this pre-loss set.
-    pre_loss_sequences = {token.sequence for token in gate.pending_tokens()}
     peer.send_raw(f"<message to='{target}' type='chat'><body>blocked</body></message>")
     blocked_token = await self.wait_for_new_pending_token(gate, before)
     self.assertEqual(gate.handled, handled_after_first)
+    # The identification baseline for the post-resumption capture is taken only now, with the
+    # blocked message's entry already pending: taken earlier it would be empty (every entry is
+    # committed above), and the helper would then accept any pending token as "the redelivery"
+    # instead of one that is genuinely new (verified gap).
+    pre_loss_sequences = {token.sequence for token in gate.pending_tokens()}
     # Abrupt transport loss through the relay; the wrapper recovers on the same client and
     # Prosody's hibernated session resumes.
     relay.abort_sessions()
@@ -232,6 +260,12 @@ class XmppStreamManagementIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # The old tokens no longer resolve: their entries were dropped with the dead transport.
     self.assertFalse(client.mark_stanza_handled(first_token))
     self.assertFalse(client.mark_stanza_handled(blocked_token))
+    # The redelivery proof against the real server, on the wire: the blocked message arrives
+    # exactly once more, and the committed message — already claimed by the cumulative
+    # acknowledgement — never does. A second copy of either would mean the resume h or the prefix
+    # advance desynced from the server's own count.
+    await self.wait_until(lambda: bodies.count("blocked") == 2, message="the blocked message was never redelivered")
+    self.assertEqual(bodies.count("committed"), 1)
     # The gate still works end to end on the resumed stream: completing every pending entry moves
     # the durable prefix across all of them (the queue may also carry internally completed
     # entries behind them, which the prefix covers without being listed as pending).
