@@ -303,15 +303,15 @@ slixmpp 1.18's SASL success handler (`features/feature_mechanisms/mechanisms.py`
 `init_parser` synchronously in the middle of a `data_received` drain, and `init_parser` (`xmlstream.py`) resets
 `xml_depth` and `xml_root` in the same call. slixmpp's event loop keeps iterating the swapped-out parser's event
 generator, so bytes a server pipelines onto the old stream after `<success/>` are read against the reset
-bookkeeping: the next root-level element opens as a new stream root, its children can dispatch as stanzas at the
-shifted boundary, and its root-level end event is read as the stream root closing and aborts the transport. A
-conforming server never sends anything between its `<success/>` and the client's replacement stream header, so
-the shape is only reachable from a protocol-violating peer, and the outcome is a loud transport abort rather
-than silent state corruption, so the defect is recorded rather than worked around.
+bookkeeping: the next root-level element opens as a new stream root, its direct children dispatch as top-level
+stanzas through the full stanza pipeline (inbound filters and handlers) at the shifted boundary, and its
+root-level end event is read as the stream root closing and aborts the transport. A conforming server never
+sends anything between its `<success/>` and the client's replacement stream header, so the shape is only
+reachable from a protocol-violating peer. The abort is loud, but it is not clean: the dispatched children run
+as stanzas of the old, pre-restart stream before it, so the defect is recorded rather than worked around.
 
-The admission side channel's balance argument relies on the abort half of this behavior: no element of a
-swapped-out parser dispatches after the swap, so a pending rejection tag can never be popped by a later
-substitute (`src/xmpp_api_bridge/xmpp/admission.py`, the `_rejected_original_tags` field comment), and
+The admission side channel's pairing relies on the abort half of this behavior; the balance argument lives on
+the channel's field comment (`src/xmpp_api_bridge/xmpp/admission.py`, `_rejected_original_tags`), and
 `DrainParserSwapTest` pins it. Worth reporting upstream and revisiting on the next slixmpp upgrade: if the swap
 ever starts preserving the depth bookkeeping, pipelined old-stream elements would dispatch normally again, and
 the side channel's pairing must be re-derived before the pinned test's assumptions hold.

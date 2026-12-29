@@ -14,6 +14,7 @@ import unittest
 from defusedxml.common import DTDForbidden
 from defusedxml.ElementTree import ParseError
 from pydantic import SecretStr
+from slixmpp import ClientXMPP
 from slixmpp.xmlstream.stanzabase import StanzaBase
 
 from support.quiescence import assert_quiescent
@@ -408,6 +409,8 @@ class AdmissionClientSeamTest(unittest.TestCase):
     # client seam reports an empty channel instead of touching the missing parser.
     client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
     self.assertIsNone(client.take_rejected_original_tag())
+    # The drain boundary's clear behaves the same way before any parser exists.
+    self.assertEqual(client.clear_rejected_original_tags(), [])
 
 
 class DrainParserSwapTest(unittest.TestCase):
@@ -461,11 +464,63 @@ class DrainParserSwapTest(unittest.TestCase):
     )
 
     self.assertEqual(swapped, [True])
-    # The substitute never reached slixmpp's stanza pipeline (slixmpp's reset bookkeeping dispatches
-    # only the condemned element's children at the shifted root boundary, never its root).
+    # The substitute never reached slixmpp's stanza pipeline: the reset bookkeeping dispatches only
+    # the condemned element's direct children at the shifted root boundary and never its root, and a
+    # child is never replaced by a substitute (admission.py, the ``_rejected_original_tags`` field
+    # comment).
     self.assertNotIn(REJECTED_ELEMENT_TAG, dispatched)
+    # Pin the dispatch shape the balance argument relies on (docs/99-TODO.md): the <text> child of
+    # the oversized <stream:error> dispatches as a top-level stanza before the root's end event
+    # aborts the drain; a slixmpp upgrade that changes this shape requires re-deriving the pairing.
+    self.assertIn("{urn:ietf:params:xml:ns:xmpp-streams}text", dispatched)
     self.assertEqual(gate.sm_id, "stale-session")
     self.assertFalse(gate._condemned)  # pyright: ignore[reportPrivateUsage]
+
+
+class DrainBoundaryChannelTest(unittest.TestCase):
+  """The drain boundary enforces the rejection side channel's balance invariant (issue #33 review).
+
+  No current code path leaves a tag on the channel across a drain (admission.py, the
+  ``_rejected_original_tags`` field comment), so the test injects the leftover to pin the boundary's
+  reaction: the stale fact is dropped with a warning instead of surviving into the next drain, where
+  a later substitute or a forged marker element could consume it.
+  """
+
+  def test_leftover_tag_is_dropped_at_the_drain_boundary_with_a_warning(self) -> None:
+    client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
+    client.init_parser()
+    admission = client._admission  # pyright: ignore[reportPrivateUsage]
+    assert admission is not None
+    admission._rejected_original_tags.append("{jabber:client}message")  # pyright: ignore[reportPrivateUsage]
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as captured:
+      client.data_received(
+        b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+      )
+    self.assertTrue(any("kept unconsumed tags" in line for line in captured.output))
+    # The stale tag is gone: the next drain starts from an empty channel instead of misclassifying
+    # its first vetoed element (or a forged marker element) with the leftover.
+    self.assertEqual(list(admission._rejected_original_tags), [])  # pyright: ignore[reportPrivateUsage]
+
+
+class ForeignClientVetoedMarkerTest(unittest.TestCase):
+  """A vetoed-tag element is inert on a client without the admission layer (issue #33 review).
+
+  The xep_0198 registry override (stream_management.py) instantiates the wrapper's plugin for every
+  registration, but the side channel lives on the admission client: the gate's guard must treat a
+  foreign client's channel as empty instead of raising into the unguarded dispatch.
+  """
+
+  def test_vetoed_tag_element_never_raises_on_a_foreign_client(self) -> None:
+    client = ClientXMPP("probe@unit.test", "pw")
+    client.register_plugin("xep_0198")  # pyright: ignore[reportUnknownMemberType]
+    client.init_parser()
+    # Both marker shapes in one drain: the dispatch runs the guard's empty-channel path twice and
+    # the drain completes — the pre-guard implementation raised AttributeError here instead.
+    client.data_received(
+      b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+      b"<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{jabber:client}message'/>"
+      b"<vetoed xmlns='urn:xmpp-api-bridge:internal:admission'/>"
+    )
 
 
 class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):

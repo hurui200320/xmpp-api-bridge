@@ -182,12 +182,11 @@ from slixmpp.plugins.xep_0198.stream_management import MAX_SEQ, XEP_0198
 from slixmpp.stanza import Iq, Message, Presence, StreamError, StreamFeatures
 from slixmpp.xmlstream import StanzaBase
 
-from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG
+from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG, AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management_rounds import handle_sm_feature_rounds
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken
 
 if TYPE_CHECKING:
-  from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
   from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 
 _LOGGER = logging.getLogger(__name__)
@@ -305,7 +304,12 @@ class PublicationAwareStreamManagement(XEP_0198):
       # the substitute's own dispatch (admission.py, the channel's balance invariant). A
       # vetoed-tag element the peer sent itself pops nothing and falls through both rules below
       # as inert (issue #33).
-      original_tag = cast("AdmissionClientXMPP", self.xmpp).take_rejected_original_tag()
+      client = self.xmpp
+      # The registry override (module docstring) instantiates this plugin for every xep_0198
+      # registration, but the side channel lives on the admission client (admission.py): a foreign
+      # client has no channel to consult, so its vetoed-tag element is inert instead of raising
+      # into the unguarded dispatch (issue #33 review).
+      original_tag = client.take_rejected_original_tag() if isinstance(client, AdmissionClientXMPP) else None
       if original_tag == _STREAM_ERROR_TAG:
         self._on_peer_stream_error(stanza)
       elif self.enabled_in and original_tag in _COUNTED_STANZA_TAGS:

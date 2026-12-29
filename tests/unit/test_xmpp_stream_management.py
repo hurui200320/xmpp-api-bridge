@@ -1666,8 +1666,11 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
     # The condemned stream never resumed: no <resume> carries the destroyed session's identity.
     self.assertEqual(server.sm_resume_requests, [])
     await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    # The enable answer crosses the socket asynchronously: the server-side counter can already count
+    # the <enable/> while the client has not processed <enabled/> yet (observed as a suite flake), so
+    # wait for the client's own state before reading it.
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the fresh enable never recorded its SM id")
     gate = self.gate()
-    self.assertIsNotNone(gate.sm_id)
     self.assertNotEqual(gate.sm_id, first_sm_id[0])
     self.assertEqual(gate.handled, 0)
     self.assertEqual(gate.pending_tokens(), ())

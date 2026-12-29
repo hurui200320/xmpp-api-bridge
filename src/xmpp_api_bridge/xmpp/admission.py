@@ -106,7 +106,8 @@ peer's clean closing footer for the gate's write latch (stream_management.py, th
 
 Public API (package-internal): ``AdmissionClientXMPP``, ``StanzaRejection``, ``StanzaViolationReason``,
 ``REJECTED_ELEMENT_TAG``, ``AdmissionClientXMPP.close_stream_with_error``, ``AdmissionClientXMPP.stream_close_latched``,
-``AdmissionClientXMPP.stream_footer_seen``, and ``AdmissionClientXMPP.take_rejected_original_tag``.
+``AdmissionClientXMPP.stream_footer_seen``, ``AdmissionClientXMPP.take_rejected_original_tag``, and
+``AdmissionClientXMPP.clear_rejected_original_tags``.
 """
 
 import logging
@@ -286,14 +287,19 @@ class _SecuredStreamParser:
     # The original Clark tag of every vetoed element not consumed by the gate yet (module docstring,
     # "Stream-management seam"): the stream-management gate pops one tag exactly when it receives the
     # substitute, and slixmpp dispatches a substitute synchronously inside the same ``data_received``
-    # drain that produced it, so the channel is empty again at every drain boundary and a fresh stream
-    # starts from a fresh parser (``init_parser``). A parser swapped in mid-drain cannot desync the
-    # pairing either: slixmpp's only mid-drain replacement (the SASL success handler, slixmpp 1.18
-    # feature_mechanisms) resets the stream-depth bookkeeping in the same call, so no element of the
-    # swapped-out parser dispatches after the swap — its next root-level end event aborts the drain
-    # instead — and the pending tag dies with the parser (pinned by DrainParserSwapTest). A
-    # vetoed-tag element with nothing to pop was never substituted: the peer sent the marker shape
-    # itself, and it is inert (issue #33).
+    # drain that produced it, so the channel is empty again at every drain boundary — the boundary
+    # enforces this itself, dropping any leftover with a warning
+    # (``AdmissionClientXMPP.clear_rejected_original_tags``) — and a fresh stream starts from a fresh
+    # parser (``init_parser``). A parser swapped in mid-drain cannot desync the pairing either:
+    # slixmpp's only mid-drain replacement (the SASL success handler, slixmpp 1.18 feature_mechanisms)
+    # resets the stream-depth bookkeeping in the same call, so the swapped-out parser's next
+    # root-level end event aborts the drain before it dispatches. Only the direct children of that
+    # first post-swap element reach the stanza pipeline (at the shifted boundary), and a child is
+    # never replaced by a substitute (``_track_end`` substitutes only at its own depth 1), so no
+    # substitute dispatches after the swap and the pending tag dies with the parser (pinned by
+    # DrainParserSwapTest; the dispatch shape itself is recorded in docs/99-TODO.md). A vetoed-tag
+    # element with nothing to pop was never substituted: the peer sent the marker shape itself, and
+    # it is inert (issue #33).
     self._rejected_original_tags: deque[str] = deque()
     # Set when the stream's closing footer event passed through the parser: the peer ended the
     # stream cleanly, and nothing may follow the closing tag on the wire (docs/20). The
@@ -375,6 +381,21 @@ class _SecuredStreamParser:
     if not self._rejected_original_tags:
       return None
     return self._rejected_original_tags.popleft()
+
+  def clear_rejected_original_tags(self) -> list[str]:
+    """Drop every tag still on the channel and return it (the drain boundary's invariant check).
+
+    The balance argument (``_rejected_original_tags`` field comment) keeps the channel empty at every
+    drain boundary; a non-empty return means the pairing was violated — a recorded tag whose
+    substitute never reached the gate's dispatch — and the caller
+    (``AdmissionClientXMPP.data_received``) drops the stale facts before the next drain can
+    misclassify a rejection with them.
+    """
+    if not self._rejected_original_tags:
+      return []
+    tags = list(self._rejected_original_tags)
+    self._rejected_original_tags.clear()
+    return tags
 
   def take_stream_fatal(self) -> bool:
     """Pop the framing-abandoned verdict, if the parse allowance was exceeded since the previous call."""
@@ -554,6 +575,19 @@ class AdmissionClientXMPP(ClientXMPP):
       return None
     return self._admission.take_rejected_original_tag()
 
+  def clear_rejected_original_tags(self) -> list[str]:
+    """Drop every tag still on the rejection side channel and return it (the drain boundary's check).
+
+    Package-internal seam for ``data_received``'s drain boundary: the channel's balance invariant
+    (``_rejected_original_tags`` field comment) keeps it empty across a drain, so a non-empty return
+    means the pairing was violated — a recorded tag whose substitute never reached the gate's
+    dispatch. The caller logs the leftover and the dropped facts can never misclassify the next
+    drain's rejections. Empty before the first parser exists.
+    """
+    if self._admission is None:
+      return []
+    return self._admission.clear_rejected_original_tags()
+
   def init_parser(self) -> None:
     super().init_parser()  # resets slixmpp's xml_depth / xml_root for the fresh stream
     self._admission = _SecuredStreamParser(self._budgets)
@@ -601,6 +635,19 @@ class AdmissionClientXMPP(ClientXMPP):
       # Defensive parity with slixmpp's own parser-None branch in data_received: unreachable through
       # asyncio, which delivers no data before connection_made or after connection_lost.
       return
+    # The drain boundary enforces the side channel's balance invariant (``_rejected_original_tags``
+    # field comment): a recorded tag is always popped at its substitute's own dispatch inside the
+    # drain above, so the live parser's channel is empty here. A leftover means the pairing was
+    # violated — a substitute never reached the dispatch — and dropping it keeps the stale fact from
+    # misclassifying the next drain's rejections. The parser swapped out mid-drain is deliberately
+    # not consulted: no substitute of a swapped-out parser dispatches after the swap (the
+    # ``_rejected_original_tags`` field comment), so its pending tag can only die with the parser.
+    leftover_tags = self.clear_rejected_original_tags()
+    if leftover_tags:
+      _LOGGER.warning(
+        "the admission rejection side channel kept unconsumed tags across a drain boundary; dropped: %s",
+        leftover_tags,
+      )
     rejections: list[StanzaRejection] = []
     while True:
       rejection = admission.take_rejection()
