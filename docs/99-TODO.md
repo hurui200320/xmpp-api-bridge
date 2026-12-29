@@ -253,7 +253,12 @@ same environment-dependent disconnect-reason reasoning). The third review round 
 negotiation-window unsolicited-`<resumed/>` close extended to every window with the resume-snapshot
 invalidation on stream end, the post-close feature-negotiation latch, and the reviewed
 documentation gaps) re-measured 62.67% and the threshold stays at 62.3% (the same
-environment-dependent disconnect-reason reasoning).
+environment-dependent disconnect-reason reasoning). The fourth review round (the outstanding-round
+rule closing unsolicited `<enabled/>`/`<failed/>` answers, the teardown write latch moved to the
+`disconnect` call itself, the snapshot-invalidation behavioral scenario, and the reviewed
+test-comment fixes) re-measured 62.87% — the disconnect override is exercised by every teardown in
+the suite, so the measurement rose with the newly covered lines — and the threshold stays at 62.3%
+(the same environment-dependent disconnect-reason reasoning).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

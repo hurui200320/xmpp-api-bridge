@@ -66,7 +66,14 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   ``<enable>`` is never sent (verified on an authenticated TLS transport, where the establishment
   guards pass and cannot catch it) — so it closes with the same stream error regardless of the
   window. The outstanding-request snapshot dies with the stream that sent the request
-  (``disconnected``), so a stale one cannot vouch for a later window either. The stock
+  (``disconnected``), so a stale one cannot vouch for a later window either. The same rule covers the
+  other two answer elements: an ``<enabled/>`` that no outstanding ``<enable/>`` round requested would
+  mark stream management negotiated without an enable round, reset the counter and the gate's pending
+  entries, and let the bridge acknowledge stanzas the server does not track (verified: the wrapper
+  never sends ``<enable>`` in that window), and a ``<failed/>`` that no outstanding round requested
+  would drop the outbound queue while the counters and the resumption identity survive — both close
+  with the same stream error, and the outstanding-round marker dies with the stream that sent the
+  request (``disconnected``). The stock
   acknowledgement bookkeeping clamps and continues, which would silently replace
   the bridge's counters with the peer's.
 
@@ -125,12 +132,15 @@ resumption state: the drain that carried the footer completes nothing, a commit 
 and an acknowledgement request is not answered, until the establishment that follows resets the gate.
 Without it, a drain whose stanza completions landed in the same chunk as the footer queued its
 cumulative acknowledgement behind the closing tag, where the write is either dropped or reaches the
-wire as a protocol violation (verified). The wrapper's own teardowns latch through the client
-subclass's ``_end_stream_wait`` override (stream_management_client.py) — the one library seam every
-footer-writing teardown funnels through, which the lifecycle ``disconnect`` uses — and the peer's
-footer through the drain seam's footer branch (admission.py
-``stream_footer_seen``); the closing-transport guard in ``send_ack`` bounds the sub-window a latch
-cannot see (a commit landing between the footer write and the transport's close). The keepalive
+wire as a protocol violation (verified). The wrapper's own teardowns latch at the ``disconnect`` call
+itself — the client subclass's ``disconnect`` override (stream_management_client.py) — because slixmpp
+schedules the footer-writing ``_end_stream_wait`` as a task, and a latch set only at that task's first
+step would leave a one-turn window in which a commit queued its cumulative acknowledgement behind the
+closing tag (verified); the ``_end_stream_wait`` override stays as the backstop for callers that reach
+the library seam directly, and the peer's footer latches through the drain seam's footer branch
+(admission.py ``stream_footer_seen``). The closing-transport guard in ``send_ack`` bounds the
+footer-less teardown window instead: a commit landing while the keepalive abort is closing the
+transport writes nothing. The keepalive
 half-open teardown writes no footer at all: it aborts the transport without the closing tag
 (keepalive.py, ``_request_recovery``), so the server keeps the hibernated session resumable.
 
@@ -252,6 +262,13 @@ class PublicationAwareStreamManagement(XEP_0198):
     # stream that sent the request (``disconnected``), so a request whose transport was lost
     # mid-round can never make a later window's unsolicited ``<resumed/>`` look solicited.
     self._resume_sent_h: int | None = None
+    # The outstanding-round marker (module docstring, unusable input): which SM round the client has
+    # on the wire ("enable" or "resume"), set when the round's element passes the outbound filter and
+    # cleared when its answer is validated, the stream ends, or the session state resets. An answer
+    # element that no outstanding round requested is the same class of unusable input as an
+    # unsolicited ``<resumed/>`` (``_handle_enabled``, ``_handle_failed``), and the marker dies with
+    # the stream that sent the request, so a stale one cannot vouch for a later window either.
+    self._pending_round: str | None = None
     # The condemned-stream flag (module docstring, Resumption and the logical stream): set by
     # ``discard_resumption_state``, cleared by the establishment that resets the gate. While it
     # holds, nothing may follow the stream error on the wire (docs/20, Inbound XML Admission): the
@@ -414,22 +431,25 @@ class PublicationAwareStreamManagement(XEP_0198):
     """
     self.sm_id = None
     self._resume_sent_h = None
+    self._pending_round = None
     self._condemned = True
 
   def note_stream_ended(self) -> None:
     """Latch the clean end of the current stream; nothing may follow its closing tag (module docstring).
 
-    Two callers own a cleanly ended stream: the client subclass's ``_end_stream_wait`` override (the
-    wrapper's lifecycle ``disconnect`` writes the closing footer through exactly this library seam)
+    Three callers own a cleanly ended stream: the client subclass's ``disconnect`` override (the
+    wrapper's lifecycle teardown latches at the call itself, before slixmpp schedules the
+    footer-writing task, so a commit landing before that task's first step is refused too) and its
+    ``_end_stream_wait`` override (the backstop for callers that reach the library seam directly),
     and the drain seam's footer branch (the peer's ``</stream:stream>`` arrived, admission.py
     ``stream_footer_seen``). While the latch holds,
     the gate's write paths are suppressed exactly as under the condemnation flag — the drain seam
     completes nothing, a commit is a typed ``False``, and an acknowledgement request is not answered
     (docs/20, Inbound XML Admission: when the stream is closed, no further acknowledgement is sent) —
     but the resumption state is kept (docs/10: the recovery's ``<resume>`` is answered with
-    ``<failed/>`` and the fresh establishment that follows resets the gate). A write that races the
-    teardown's last scheduling turns — a commit landing between the footer write and the transport's
-    close — is covered by the closing-transport guard in ``send_ack``. The keepalive half-open
+    ``<failed/>`` and the fresh establishment that follows resets the gate). A write racing a
+    teardown that writes no footer — the keepalive abort — is covered by the closing-transport guard
+    in ``send_ack``. The keepalive half-open
     teardown does not pass through this seam at all: it aborts the transport without the closing
     tag (keepalive.py, ``_request_recovery``), and the gate's write paths are suppressed there by
     the closing transport and the ``disconnected`` event instead.
@@ -497,9 +517,9 @@ class PublicationAwareStreamManagement(XEP_0198):
       self.xmpp.transport,  # pyright: ignore[reportUnknownMemberType] — the client seam is untyped
     )
     if transport is None or transport.is_closing():
-      # The stock no-transport guard, tightened: a transport that is already closing drops writes
-      # or delivers them behind the closing tag, which is the same rule as the latch above for the
-      # teardown window the latch cannot see (note_stream_ended).
+      # The stock no-transport guard, tightened: a transport that is already closing drops writes or
+      # delivers them behind the closing tag — the footer-less teardown window (the keepalive abort)
+      # that the write latch does not cover, because no closing tag is written there.
       return
     ack = sm_stanza.Ack(self.xmpp)
     ack["h"] = self.handled  # pyright: ignore[reportUnknownMemberType] — the library's counters are untyped
@@ -510,6 +530,19 @@ class PublicationAwareStreamManagement(XEP_0198):
     self.xmpp.send(str(ack))  # pyright: ignore[reportUnknownMemberType] — slixmpp's send is untyped on the plugin seam
 
   def _handle_enabled(self, stanza: sm_stanza.Enabled) -> None:
+    # An answer element that no outstanding round requested is unusable input in every negotiation
+    # window (module docstring): the stock handler would mark stream management negotiated without an
+    # enable round, reset the counter and the gate's pending entries, and let the bridge acknowledge
+    # stanzas the server does not track while ``<enable>`` is never sent (verified on an
+    # authenticated transport, where the establishment guards pass and cannot catch it). The marker
+    # dies with the stream that sent the request (``disconnected``), so a stale one cannot vouch for
+    # a later window either.
+    if self._pending_round != "enable":
+      cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(
+        "the peer sent an <enabled/> with no outstanding <enable/> request"
+      )
+      return
+    self._pending_round = None
     # The gate resets before the library announces the transition, so every observer of
     # ``sm_enabled`` sees the queue already scoped to the fresh stream (module docstring). A fresh
     # enable also retires the resumption window's snapshot: no ``<resumed>`` can answer a request
@@ -517,6 +550,22 @@ class PublicationAwareStreamManagement(XEP_0198):
     self._gate_reset()
     self._resume_sent_h = None
     super()._handle_enabled(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
+
+  def _handle_failed(self, stanza: sm_stanza.Failed) -> None:
+    # Same rule as _handle_enabled (module docstring, unusable input): a ``<failed/>`` that no
+    # outstanding round requested would drop the outbound queue while the counters, the gate's
+    # pending entries, and the resumption identity survive, leaving outbound tracking disabled while
+    # the server may still count — the stream ends instead. An outstanding round clears the marker
+    # and keeps the stock semantics: the library disables the tracked directions and clears the
+    # unacknowledged queue, and the resume round's ``session_end`` (or the fresh enable that
+    # follows) resets the rest.
+    if self._pending_round is None:
+      cast("StreamManagementClientXMPP", self.xmpp).close_stream_on_inconsistent_ack(
+        "the peer sent a <failed/> with no outstanding <enable/> or <resume/> request"
+      )
+      return
+    self._pending_round = None
+    super()._handle_failed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def disconnected(self, event: object) -> None:
     # The stock handler disables the counted directions of the dead stream. The resume request's h
@@ -527,6 +576,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # solicited and defeat the unusable-input rule (module docstring, ``_handle_resumed``).
     super().disconnected(event)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
     self._resume_sent_h = None
+    self._pending_round = None
 
   def _handle_resumed(self, stanza: sm_stanza.Resumed) -> None:
     # Same rule as _handle_enabled (module docstring): the pre-loss pending entries belong to
@@ -563,6 +613,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # The outstanding-request branch above already narrowed the snapshot to a value.
     sent_h = self._resume_sent_h
     self._resume_sent_h = None
+    self._pending_round = None
     if sent_h != self.handled:
       self.handled = sent_h
     super()._handle_resumed(stanza)  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
@@ -571,10 +622,12 @@ class PublicationAwareStreamManagement(XEP_0198):
     # The library's plugin methods are untyped (slixmpp 1.18); targeted ignores at the seam.
     super().session_end(event)  # pyright: ignore[reportUnknownMemberType]
     # The library reset the counters (a failed resumption fires session_end itself); the queue
-    # follows, and the resumption window's snapshot dies with the session it belonged to. No
-    # reset-before-super rule here: no bridge observer hangs on this event (module docstring).
+    # follows, and the resumption window's snapshot and the outstanding-round marker die with the
+    # session they belonged to. No reset-before-super rule here: no bridge observer hangs on this
+    # event (module docstring).
     self._gate_reset()
     self._resume_sent_h = None
+    self._pending_round = None
 
   def _handle_outgoing(self, stanza: StanzaBase) -> StanzaBase:
     """Reset the outbound SM session state when a fresh enable starts (module docstring).
@@ -593,11 +646,13 @@ class PublicationAwareStreamManagement(XEP_0198):
       self.last_ack = 0
       self.seq = 0
       self.window_counter = self.window
+      self._pending_round = "enable"
     if isinstance(stanza, sm_stanza.Resume):
       # Snapshot the h this request actually reports (module docstring, the resumption window): the
       # attribute was fixed when the stock feature handler built the stanza, so a commit landing
       # between the build and this filter run cannot inflate what the server was told.
       self._resume_sent_h = cast("int", stanza["h"])
+      self._pending_round = "resume"
     return cast("StanzaBase", super()._handle_outgoing(stanza))  # pyright: ignore[reportUnknownMemberType] — the library's plugin methods are untyped
 
   def _handle_ack(self, ack: sm_stanza.Ack) -> None:

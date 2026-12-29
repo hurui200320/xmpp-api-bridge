@@ -11,6 +11,9 @@ Package-internal module: other packages import the public names from ``xmpp_api_
 Package-internal API: ``StreamManagementClientXMPP``.
 """
 
+import asyncio
+from typing import cast
+
 from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
 
@@ -25,11 +28,31 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
   closes through ``close_stream_with_error``, the stock framing-violation close through the
   close latch this subclass observes after the admission layer sets it, and a peer-sent
   ``<stream:error>`` through the gate's own event handler (docs/20, Inbound XML
-  Admission: a condemned stream does not attempt resumption) — and a cleanly ended stream (its own
-  teardown footer through the ``_end_stream_wait`` seam, the peer's closing footer through the
-  drain seam's footer branch) latches the gate's write paths while the resumption state is kept
-  (stream_management.py, the write latch).
+  Admission: a condemned stream does not attempt resumption) — and a cleanly ended stream latches the
+  gate's write paths while the resumption state is kept (stream_management.py, the write latch): the
+  wrapper's own teardown at the ``disconnect`` call itself (the override below, because slixmpp
+  schedules the footer-writing task and a latch at its first step would leave a one-turn commit
+  window), the library seam through the ``_end_stream_wait`` backstop, and the peer's closing footer
+  through the drain seam's footer branch.
   """
+
+  def disconnect(
+    self, wait: float | int = 2.0, reason: str | None = None, ignore_send_queue: bool = False
+  ) -> asyncio.Future[None]:
+    # The footer is written by a task slixmpp schedules (``_end_stream_wait``, or the
+    # send-queue-draining variant that awaits it), not synchronously: latch at the call itself, so a
+    # commit landing before that task's first step — an already queued PubAck completion at shutdown,
+    # for example — is refused instead of enqueueing an acknowledgement behind the closing tag
+    # (stream_management.py, the write latch; verified). Every transport-backed ``disconnect`` branch
+    # writes the footer, so the transport check mirrors exactly the footer-writing paths; the
+    # no-transport branch fires ``disconnected`` directly and writes nothing. The latch keeps the
+    # resumption state (docs/10), and the gate resets with the establishment that follows.
+    if self.transport is not None:
+      stream_management_gate(self).note_stream_ended()
+    return cast(
+      "asyncio.Future[None]",
+      super().disconnect(wait, reason, ignore_send_queue),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType] — slixmpp's disconnect is untyped
+    )
 
   def data_received(self, data: bytes | str) -> None:
     super().data_received(data)
@@ -60,12 +83,12 @@ class StreamManagementClientXMPP(AdmissionClientXMPP):
     gate.complete_internally_settled()
 
   async def _end_stream_wait(self, wait: int | float = 2, reason: str | None = None) -> None:
-    # The one library seam every footer-writing teardown funnels through (slixmpp's ``disconnect``
-    # schedules it directly, and its send-queue-draining variant awaits it), so the wrapper's own
-    # teardowns latch the gate here, before the closing tag is written: nothing may follow the
-    # footer on the wire (docs/20, Inbound XML Admission; stream_management.py,
-    # ``note_stream_ended``). The latch keeps the resumption state (docs/10), and the gate resets
-    # with the establishment that follows.
+    # The backstop for callers that reach the library seam directly (slixmpp's ``disconnect``
+    # schedules this coroutine, and its send-queue-draining variant awaits it): the wrapper's own
+    # teardowns already latched at the ``disconnect`` call (the override above), so this latch only
+    # covers a footer write no ``disconnect`` call owned. Nothing may follow the footer on the wire
+    # (docs/20, Inbound XML Admission; stream_management.py, ``note_stream_ended``). The latch keeps
+    # the resumption state (docs/10), and the gate resets with the establishment that follows.
     stream_management_gate(self).note_stream_ended()
     await super()._end_stream_wait(wait, reason)
 

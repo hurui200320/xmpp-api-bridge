@@ -105,7 +105,12 @@ Establishes a resilient C2S connection before handling chat traffic.
   every negotiation window and closes the stream the same way: accepting one would mark stream management negotiated
   without an enable round, leaving the bridge counting inbound stanzas the server does not track while `<enable>` is
   never sent; the outstanding-request snapshot dies with the stream that sent the request, so a request whose transport
-  was lost mid-round cannot vouch for a later window either. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
+  was lost mid-round cannot vouch for a later window either. The same rule covers the other two answer elements: an
+  `<enabled/>` that no outstanding `<enable/>` round requested would mark stream management negotiated without an
+  enable round, reset the counters and the pending entries, and let the bridge acknowledge stanzas the server does not
+  track, and a `<failed/>` that no outstanding `<enable/>` or `<resume/>` round requested would drop the outbound
+  queue while the counters and the resumption identity survive — both close the stream the same way, and the
+  outstanding-round marker dies with the stream that sent the request. A fresh `<enable>` starts a new SM session with both sides' counters at zero (the library clears
   only its unacknowledged queue), so a replacement stream is never closed by the previous session's stale counters.
   Successful resumption retains the logical stream's
   `streamEpoch`; a fresh, non-resumed stream allocates a new one, and a dead stream's pending work is never migrated

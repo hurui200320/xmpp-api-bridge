@@ -70,6 +70,9 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
     resume_gate: bool = False,
     unsolicited_resumed_before_auth: bool = False,
     unsolicited_resumed_after_auth: bool = False,
+    unsolicited_resumed_on_connection: int | None = None,
+    unsolicited_enabled_before_auth: bool = False,
+    unsolicited_enabled_after_auth: bool = False,
     hold_after_footer: bool = False,
     hold_after_stream_error: bool = False,
     drop_connection_on_resume: int = 0,
@@ -91,6 +94,9 @@ class StreamManagementTestCase(unittest.IsolatedAsyncioTestCase):
       resume_gate=resume_gate,
       unsolicited_resumed_before_auth=unsolicited_resumed_before_auth,
       unsolicited_resumed_after_auth=unsolicited_resumed_after_auth,
+      unsolicited_resumed_on_connection=unsolicited_resumed_on_connection,
+      unsolicited_enabled_before_auth=unsolicited_enabled_before_auth,
+      unsolicited_enabled_after_auth=unsolicited_enabled_after_auth,
       hold_after_footer=hold_after_footer,
       hold_after_stream_error=hold_after_stream_error,
       drop_connection_on_resume=drop_connection_on_resume,
@@ -1292,6 +1298,49 @@ class UnsolicitedResumedTest(StreamManagementTestCase):
     self.assertIsNone(gate._resume_sent_h)  # pyright: ignore[reportPrivateUsage] — white-box gate state
     await client.disconnect()
 
+  async def test_a_mid_round_lost_resume_round_cannot_vouch_for_a_later_window(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # Abrupt transport loss with the SM session alive: the recovery's resume round is the one that
+      # loses its transport mid-round (drop_connection_on_resume), so the retry's negotiation window
+      # is where the unsolicited element lands.
+      peer.writer.close()
+
+    server = await self.start_server(
+      post_bind=scripted,
+      drop_connection_on_resume=1,
+      unsolicited_resumed_on_connection=3,
+    )
+    client = self.client(server)
+    await client.connect()
+    # The first recovery's resume round lost its transport (connection 2); the retry's negotiation
+    # window (connection 3) carries an unsolicited <resumed/> that no round requested. The lost
+    # round's outstanding-request snapshot died with its stream (stream_management.py, the
+    # disconnected hook), so the element is refused instead of being vouched for by the stale
+    # snapshot — accepting it would report a resumed session for a stream that never resumed.
+    with self.assertNoLogs("slixmpp.xmlstream.stanzabase", level="ERROR"), self.assertNoLogs("asyncio", level="ERROR"):
+      await self.wait_until(
+        lambda: (
+          [transition.state for transition in self.transitions]
+          == [
+            ConnectionState.DISCONNECTED,
+            ConnectionState.DISCONNECTED,
+            ConnectionState.DISCONNECTED,
+            ConnectionState.RECONNECTED_FRESH,
+          ]
+        ),
+        message="the stale snapshot never refused the unsolicited answer",
+        timeout_seconds=15.0,
+      )
+    self.assertIn("policy-violation", self.transitions[2].reason or "")
+    self.assertEqual(len(server.sm_resume_requests), 1)
+    self.assertFalse(any(transition.state is ConnectionState.RESUMED for transition in self.transitions))
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
   async def test_unsolicited_resumed_on_an_established_stream_closes_with_policy_violation(self) -> None:
     first_peer: list[_ScriptedPeer] = []
 
@@ -1624,6 +1673,141 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
     self.assertEqual(gate.pending_tokens(), ())
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
+
+
+class UnsolicitedRoundAnswerTest(StreamManagementTestCase):
+  """An answer element no outstanding SM round requested is unusable input in every window (issue #16 review fixes).
+
+  ``_handle_enabled``/``_handle_failed`` validate the outstanding-round marker the same way
+  ``_handle_resumed`` validates the resume snapshot: an element no round requested would mark stream
+  management negotiated (or drop the outbound queue) with state the server does not track, so the
+  gate closes the stream wherever it arrives.
+  """
+
+  async def test_unsolicited_enabled_on_a_plaintext_transport_is_refused(self) -> None:
+    server = await self.start_server(tls="none", unsolicited_enabled_before_auth=True)
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    with self.assertRaises(XmppConnectionError) as caught:
+      await client.connect(timeout_seconds=5.0)
+    # The close is the gate's outstanding-round rule (stream_management.py, _handle_enabled), not an
+    # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
+    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream that
+    # closed before a session was established.
+    self.assertIn("stream closed before a session was established", str(caught.exception))
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(server.sm_enable_count, 0)
+    self.assertFalse(client.is_connected)
+
+  async def test_unsolicited_enabled_after_authentication_is_refused(self) -> None:
+    server = await self.start_server(tls="starttls", unsolicited_enabled_after_auth=True)
+    client = self.client(server, tls_mode=TlsMode.STARTTLS)
+    with self.assertRaises(XmppConnectionError):
+      await client.connect(timeout_seconds=5.0)
+    # The authenticated negotiation window is the shape the establishment guards cannot catch (both
+    # pass when the element is dispatched): the gate's outstanding-round rule is what keeps stream
+    # management from being marked negotiated without an enable round — the bridge would otherwise
+    # acknowledge stanzas the server does not track, and <enable> is never sent.
+    self.assertEqual(server.connections, 1)
+    self.assertEqual(server.sm_enable_count, 0)
+    self.assertEqual(server.sm_client_acks, [])
+    self.assertFalse(client.is_connected)
+
+  async def test_duplicate_enabled_on_an_established_stream_closes_with_policy_violation(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # A second <enabled/> on the already negotiated stream: the stock handler would reset the
+      # counter and the gate's pending entries to state the server does not share (its inbound
+      # count keeps running), so the gate ends the stream instead (stream_management.py,
+      # _handle_enabled). No <enable/> round is outstanding, the marker is None.
+      await peer.send(f"<enabled xmlns='{_SM_NAMESPACE}' id='second' resume='true'/>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the duplicate enabled never produced the close-and-recover pair",
+      timeout_seconds=10.0,
+    )
+    self.assertIn("policy-violation", self.transitions[0].reason or "")
+    # The close discarded the resumption state, so the recovery re-enabled a fresh stream instead of
+    # resuming into the same rejection.
+    self.assertEqual(server.sm_resume_requests, [])
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_duplicate_failed_on_an_established_stream_closes_with_policy_violation(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      # A <failed/> that no outstanding round requested would drop the outbound queue while the
+      # counters and the resumption identity survive, leaving outbound tracking disabled while the
+      # server may still count; the gate ends the stream instead (stream_management.py,
+      # _handle_failed).
+      await peer.send(f"<failed xmlns='{_SM_NAMESPACE}'/>")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions]
+        == [ConnectionState.DISCONNECTED, ConnectionState.RECONNECTED_FRESH]
+      ),
+      message="the unsolicited failed never produced the close-and-recover pair",
+      timeout_seconds=10.0,
+    )
+    self.assertIn("policy-violation", self.transitions[0].reason or "")
+    self.assertEqual(server.sm_resume_requests, [])
+    await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class TeardownLatchTest(StreamManagementTestCase):
+  """A commit landing between the disconnect call and the footer task's first step is refused (issue #16 review fixes).
+
+  The teardown's footer is written by a task slixmpp schedules, not synchronously: a latch set only
+  at that task's first step would leave a one-turn window in which a commit — an already queued
+  PubAck completion at shutdown, for example — enqueued its acknowledgement behind the closing tag.
+  The client subclass's ``disconnect`` override latches at the call itself
+  (stream_management_client.py).
+  """
+
+  async def test_commit_between_the_disconnect_call_and_the_footer_task_is_refused(self) -> None:
+    peers: list[_ScriptedPeer] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      peers.append(peer)
+      await self.wait_enabled()
+      await peer.send("<message to='probe@srv.unit.test' type='chat'><body>one</body></message>")
+
+    server = await self.start_server(post_bind=scripted, hold_after_footer=True)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(lambda: len(self.gate().pending_tokens()) == 1, message="the message entry never enqueued")
+    token = self.gate().pending_tokens()[0]
+    # The commit runs after disconnect() scheduled the footer task but before that task's first
+    # step — the loop-turn ordering a queued PubAck callback produces at shutdown.
+    self.inner_client().disconnect()
+    self.assertFalse(client.mark_stanza_handled(token))
+    await self.wait_until(
+      lambda: b"</stream:stream>" in bytes(peers[0].raw_received),
+      message="the client never wrote its stream footer",
+    )
+    await asyncio.sleep(0.3)  # a window in which an unsuppressed write would have reached the wire
+    raw = bytes(peers[0].raw_received)
+    footer_at = raw.find(b"</stream:stream>")
+    self.assertGreaterEqual(footer_at, 0)
+    self.assertEqual(raw.find(b"<a xmlns", footer_at), -1)
+    self.assertEqual(server.sm_client_acks, [])
 
 
 class CleanStreamEndTest(StreamManagementTestCase):

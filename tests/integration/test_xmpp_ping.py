@@ -333,11 +333,12 @@ class XmppPingIntegrationTest(unittest.IsolatedAsyncioTestCase):
     # attempt loop in its rescheduled backoff with no transport at all: the probe loop keeps its
     # cadence, every probe finds no stream, and no recovery request is stacked onto the one the
     # disconnected handler already started. Reopening the listener lets the pending backoff land
-    # the resumed session, which answers probes again. The pause stays well under the first backoff
-    # step (1s), so the recovery's second attempt lands ~1s after the loss — inside the stack's
+    # the resumed session, which answers probes again. The pause stays well under slixmpp's first
+    # backoff step (3s: the first attempt raises the wait counter to 1 and the reschedule computes
+    # 1*2+1), so the recovery's landing attempt comes ~3s after the loss — inside the stack's
     # hibernation window (smacks_hibernation_seconds(), read from tests/xmpp_server/prosody.cfg.lua)
     # — where the server-side SM session is still alive and the resumption succeeds (issue #16). A
-    # longer pause would push the landing attempt onto the 3s backoff step, against the hibernation deadline.
+    # longer pause would push the landing attempt onto the later backoff steps, against the hibernation deadline.
     server = get_test_server()
     relay = TcpRelay(HOST, STARTTLS_PORT)
     port = await relay.start()

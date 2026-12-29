@@ -63,8 +63,6 @@ _SM_NAMESPACE = "urn:xmpp:sm:3"
 _BIND_SM_FEATURE = (
   f"<stream:features><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/><sm xmlns='{_SM_NAMESPACE}'/></stream:features>"
 )
-_SM_ENABLE = f"<enable xmlns='{_SM_NAMESPACE}' resume='true' />"
-_SM_REQUEST = f"<r xmlns='{_SM_NAMESPACE}' />"
 _PROCEED = "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 _SASL_SUCCESS = "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
 _SASL_FAILURE = "<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><not-authorized/></failure>"
@@ -269,6 +267,15 @@ class FakeXmppServer:
     # on_session_resumed) must refuse it as the fail-loud backstop.
     unsolicited_resumed_before_auth: bool = False,
     unsolicited_resumed_after_auth: bool = False,
+    # The snapshot-invalidation scenario (issue #16 review): the post-SASL injection rides exactly
+    # one connection's feature round — the resume round that lost its transport mid-round is the one
+    # whose outstanding-request snapshot a later window must not inherit.
+    unsolicited_resumed_on_connection: int | None = None,
+    # The unsolicited-<enabled/> scenarios (issue #16 review fixes): the element rides a feature
+    # round no <enable/> round requested, in the window the establishment guards cannot catch
+    # (after SASL, before bind) or before any authentication ran.
+    unsolicited_enabled_before_auth: bool = False,
+    unsolicited_enabled_after_auth: bool = False,
     post_prolog: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     pre_bind: Callable[[_ScriptedPeer], Awaitable[None]] | None = None,
     # A coroutine function, not any awaitable: the stream-management serving loop runs the phase as
@@ -368,6 +375,9 @@ class FakeXmppServer:
     self.drop_connection_on_enable = drop_connection_on_enable
     self.unsolicited_resumed_before_auth = unsolicited_resumed_before_auth
     self.unsolicited_resumed_after_auth = unsolicited_resumed_after_auth
+    self.unsolicited_resumed_on_connection = unsolicited_resumed_on_connection
+    self.unsolicited_enabled_before_auth = unsolicited_enabled_before_auth
+    self.unsolicited_enabled_after_auth = unsolicited_enabled_after_auth
     self.sm_client_acks: list[int] = []
     self.sm_client_requests = 0
     self.sm_resume_requests: list[str] = []
@@ -525,18 +535,20 @@ class FakeXmppServer:
       )
       if advertise:
         features = _MECHANISMS_FEATURE.format(mechanisms=_PLAIN_MECHANISM)
-      if self.unsolicited_resumed_before_auth:
-        # The unsolicited-<resumed/> scenarios (issue #16 review): the element rides the feature
-        # round that precedes SASL in one write, so the client dispatches it before any
-        # authentication ran — no <resume> was ever requested — and the resumed-stream
-        # establishment guards (client.py, on_session_resumed) must refuse it as the fail-loud
-        # backstop.
-        features = features + f"<resumed xmlns='{_SM_NAMESPACE}' h='0'/>"
+      if self.unsolicited_resumed_before_auth or self.unsolicited_enabled_before_auth:
+        # The unsolicited-answer scenarios (issue #16): the element rides the feature round that
+        # precedes SASL in one write, so the client dispatches it before any authentication ran —
+        # no SM round was ever requested — and the gate's unusable-input rule must close the stream
+        # wherever the element arrives.
+        if self.unsolicited_resumed_before_auth:
+          features = features + f"<resumed xmlns='{_SM_NAMESPACE}' h='0'/>"
+        else:
+          features = features + f"<enabled xmlns='{_SM_NAMESPACE}' id='forged' resume='true'/>"
       await self._send_prolog(peer, header, features)
-      if self.unsolicited_resumed_before_auth:
+      if self.unsolicited_resumed_before_auth or self.unsolicited_enabled_before_auth:
         # The refusal closes the client's transport during feature negotiation, so the scripted
         # session ends here (the SASL round below would only wait out its read timeout).
-        raise ConnectionError("fake server sent an unsolicited <resumed/> as scripted")
+        raise ConnectionError("fake server sent an unsolicited SM answer as scripted")
       if self.pre_bind is not None:
         await self.pre_bind(peer)
       if advertise:
@@ -546,12 +558,20 @@ class FakeXmppServer:
         # The stream-management scenarios advertise <sm/> next to bind: slixmpp enables after
         # binding (or resumes before it on a later session) inside this same feature round.
         features = _BIND_SM_FEATURE if self.stream_management else _BIND_FEATURE
-        if self.unsolicited_resumed_after_auth:
+        if self.unsolicited_resumed_after_auth or self.unsolicited_resumed_on_connection == self.connections:
           # The unsolicited-<resumed/> scenarios (issue #16): the element rides the post-SASL
           # feature round, so the transport and authentication establishment guards (client.py)
           # both pass when the client dispatches it — the shape the gate's unusable-input rule
-          # (stream_management.py, _handle_resumed) must close in every negotiation window.
+          # (stream_management.py, _handle_resumed) must close in every negotiation window. The
+          # one-shot variant pins exactly one connection's round (the snapshot-invalidation
+          # scenario, whose earlier connection must run its own resume round untouched).
           features = features + f"<resumed xmlns='{_SM_NAMESPACE}' h='0'/>"
+        if self.unsolicited_enabled_after_auth:
+          # The unsolicited-<enabled/> scenario (issue #16 review fixes): the element rides the
+          # post-SASL feature round, the window the establishment guards cannot catch — both pass
+          # when the client dispatches it — so the gate's outstanding-round rule
+          # (stream_management.py, _handle_enabled) must close here.
+          features = features + f"<enabled xmlns='{_SM_NAMESPACE}' id='forged' resume='true'/>"
         await peer.send(header + features)
       if self.stream_management:
         await self._serve_managed_session(peer)
