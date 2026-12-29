@@ -24,7 +24,7 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   window is a typed no-op — and the acknowledgement is queued through the client's send path, so
   it reaches the wire after the rejection and protocol replies whose settlement it reports.
   "Counted stanza" is decided by what the wire carried, through the admission layer's in-process
-  side channel (admission.py, ``take_rejected_original_tag``) that this gate pops at the vetoed
+  side channel (admission_client.py, ``take_rejected_original_tag``) that this gate pops at the vetoed
   substitute's own dispatch, never through peer-visible XML: a peer-forged marker element pops
   nothing and is inert (issue #33). A rejected element enqueues an
   entry only when its original tag is one of the client-namespace message/presence/iq tags the
@@ -141,7 +141,7 @@ schedules the footer-writing ``_end_stream_wait`` as a task, and a latch set onl
 step would leave a one-turn window in which a commit queued its cumulative acknowledgement behind the
 closing tag (verified); the ``_end_stream_wait`` override stays as the backstop for callers that reach
 the library seam directly, and the peer's footer latches through the drain seam's footer branch
-(admission.py ``stream_footer_seen``). The closing-transport guard in ``send_ack`` bounds the
+(admission_client.py ``stream_footer_seen``). The closing-transport guard in ``send_ack`` bounds the
 footer-less teardown window instead: a commit landing while the keepalive abort is closing the
 transport writes nothing. The keepalive
 half-open teardown writes no footer at all: it aborts the transport without the closing tag
@@ -182,7 +182,8 @@ from slixmpp.plugins.xep_0198.stream_management import MAX_SEQ, XEP_0198
 from slixmpp.stanza import Iq, Message, Presence, StreamError, StreamFeatures
 from slixmpp.xmlstream import StanzaBase
 
-from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG, AdmissionClientXMPP
+from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management_rounds import handle_sm_feature_rounds
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken
 
@@ -277,7 +278,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # holds, nothing may follow the stream error on the wire (docs/20, Inbound XML Admission): the
     # drain seam completes nothing, a commit is a typed ``False``, and an acknowledgement request is
     # not answered. The flag is the gate's single source for that rule — every path that latches the
-    # admission layer's close (admission.py, ``_closing``) funnels through the same discard, so the
+    # admission layer's close (admission_client.py, ``_closing``) funnels through the same discard, so the
     # gate reads its own flag instead of the layer's latch.
     self._condemned = False
     # The clean-end-of-stream flag (module docstring, the write latch): set by
@@ -306,7 +307,7 @@ class PublicationAwareStreamManagement(XEP_0198):
       # as inert (issue #33).
       client = self.xmpp
       # The registry override (module docstring) instantiates this plugin for every xep_0198
-      # registration, but the side channel lives on the admission client (admission.py): a foreign
+      # registration, but the side channel lives on the admission client (admission_client.py): a foreign
       # client has no channel to consult, so its vetoed-tag element is inert instead of raising
       # into the unguarded dispatch (issue #33 review).
       original_tag = client.take_rejected_original_tag() if isinstance(client, AdmissionClientXMPP) else None
@@ -417,7 +418,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     """Latch the clean end of the current stream; nothing may follow its closing tag (module docstring).
 
     The latch's callers (the client subclass's ``disconnect`` override, its ``_end_stream_wait``
-    backstop, and the drain seam's footer branch via admission.py ``stream_footer_seen``) and its
+    backstop, and the drain seam's footer branch via admission_client.py ``stream_footer_seen``) and its
     effects — the write paths suppressed exactly as under the condemnation flag while the
     resumption state is kept — are the module docstring's rules (the write latch; docs/20, Inbound
     XML Admission; docs/10-XMPP-Roadmap.md, Phase 0).

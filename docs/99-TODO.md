@@ -283,7 +283,7 @@ slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix
 top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
 prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
 serializer for its own stream-error closes by writing the RFC 6120 element raw
-(`src/xmpp_api_bridge/xmpp/admission.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
+(`src/xmpp_api_bridge/xmpp/admission_client.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
 goes through the broken serializer.
 
 Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
@@ -498,7 +498,7 @@ long-run measurement shows the accumulation matters.
 
 The admission layer answers every rejected stanza with a `resource-constraint` stanza error where the protocol
 permits one (20-NATS-Producer.md, Inbound XML Admission) and records one WARNING log line per rejection
-(`src/xmpp_api_bridge/xmpp/admission.py`, `_reply_rejection`). Depth, attribute, and extension violations can
+(`src/xmpp_api_bridge/xmpp/admission_client.py`, `_reply_rejection`). Depth, attribute, and extension violations can
 condemn stanzas far below `max_stanza_bytes`: a minimal depth-violating stanza is tens of bytes on the wire while
 each reply is one to two hundred, so a remote entity pumping such stanzas through the server obtains a bounded but
 repeated reply amplification and a log record per rejected stanza. The behavior matches the documented contract;

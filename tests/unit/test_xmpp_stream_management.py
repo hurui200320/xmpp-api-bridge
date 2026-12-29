@@ -405,7 +405,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -436,7 +436,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -467,7 +467,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -503,7 +503,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -778,7 +778,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h=_MAX_SEQ)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -806,7 +806,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h="1_0")
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -834,7 +834,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_omit_h=True)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -863,7 +863,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h="9" * 4301)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -904,7 +904,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     with (
       self.assertNoLogs("asyncio", level="ERROR"),
       self.assertNoLogs("slixmpp.xmlstream.stanzabase", level="ERROR"),
-      self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs,
+      self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs,
     ):
       await self.wait_until(
         lambda: (
@@ -1251,7 +1251,7 @@ class UnsolicitedResumedTest(StreamManagementTestCase):
       await client.connect(timeout_seconds=5.0)
     # The close is the gate's unusable-input rule (stream_management.py, _handle_resumed), not an
     # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
-    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream
+    # negotiation off (admission_client.py, _handle_stream_features), so the attempt fails as a stream
     # that closed before a session was established instead of racing a SASL-layer verdict.
     self.assertIn("stream closed before a session was established", str(caught.exception))
     self.assertEqual(server.connections, 1)
@@ -1564,7 +1564,7 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
   """A rejected element counts only when the wire carried a counted stanza (issue #16 review fixes).
 
   The gate classifies a rejected element through the admission layer's in-process side channel
-  (admission.py, ``take_rejected_original_tag``; issue #33): the XEP-0198 sequence may only claim
+  (admission_client.py, ``take_rejected_original_tag``; issue #33): the XEP-0198 sequence may only claim
   stanzas the server itself counts, and a rejected ``<stream:error>`` must reach the gate's
   condemned-stream rule instead of being silently dropped (verified gaps).
   """
@@ -1874,7 +1874,7 @@ class UnsolicitedRoundAnswerTest(StreamManagementTestCase):
       await client.connect(timeout_seconds=5.0)
     # The close is the gate's outstanding-round rule (stream_management.py, _handle_enabled), not an
     # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
-    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream that
+    # negotiation off (admission_client.py, _handle_stream_features), so the attempt fails as a stream that
     # closed before a session was established.
     self.assertIn("stream closed before a session was established", str(caught.exception))
     self.assertEqual(server.connections, 1)

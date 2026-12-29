@@ -1,4 +1,5 @@
-"""Unit tests for the secure inbound XML admission (src/xmpp_api_bridge/xmpp/admission.py).
+"""Unit tests for the secure inbound XML admission (src/xmpp_api_bridge/xmpp/admission.py and
+src/xmpp_api_bridge/xmpp/admission_client.py).
 
 Two layers drive the real implementation, no mocks: direct parser tests exercise the secured stream
 parser's verdicts byte by byte, and socket tests drive the real slixmpp client stack against the fake
@@ -22,26 +23,22 @@ from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient, XmppConnectionError
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.admission import (
-  REJECTED_ELEMENT_TAG,
-  AdmissionClientXMPP,
-  StanzaViolationReason,
-  _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
-)
+from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG, SecuredStreamParser, StanzaViolationReason
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
 from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 
 from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
 
 
-def _parser(**overrides: int) -> _SecuredStreamParser:
+def _parser(**overrides: int) -> SecuredStreamParser:
   """One secured parser with small budgets so attacks stay tiny; overrides tune single budgets."""
   values = {"max_stanza_bytes": 512, "max_depth": 4, "max_attributes": 6, "max_extensions": 3}
   values.update(overrides)
-  return _SecuredStreamParser(InboundXmlBudgets(**values))
+  return SecuredStreamParser(InboundXmlBudgets(**values))
 
 
-def _drain(parser: _SecuredStreamParser) -> list[tuple[str, str]]:
+def _drain(parser: SecuredStreamParser) -> list[tuple[str, str]]:
   return [(event, element.tag) for event, element in parser.read_events()]
 
 
@@ -492,7 +489,7 @@ class DrainBoundaryChannelTest(unittest.TestCase):
     admission = client._admission  # pyright: ignore[reportPrivateUsage]
     assert admission is not None
     admission._rejected_original_tags.append("{jabber:client}message")  # pyright: ignore[reportPrivateUsage]
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as captured:
       client.data_received(
         b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
       )

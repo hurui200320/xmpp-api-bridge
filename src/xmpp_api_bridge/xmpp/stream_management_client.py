@@ -14,7 +14,7 @@ Package-internal API: ``StreamManagementClientXMPP``.
 import asyncio
 from typing import cast
 
-from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
 
 
