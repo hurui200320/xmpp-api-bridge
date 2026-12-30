@@ -1,0 +1,509 @@
+"""The application coordinator: one owner of the composed process's lifecycle.
+
+The composition root (``main.py``) parses the configuration, constructs the probe listener,
+the runtime-status owner, the NATS wrappers, and the XMPP client wrapper, and injects every
+collaborator into one ``ApplicationCoordinator`` (AGENTS.md, "Constructor wiring"); this module
+owns what happens around those collaborators:
+
+- the staged startup of docs/40-Health-Probe.md (Listener and Lifecycle): the probe listener
+  first, then storage recovery and lock, NATS connect and expected-stream validation, the XMPP
+  session, and the first stream boundary on the ordered path;
+- the mapping of the XMPP wrapper's typed stream transitions onto ordered ``ConnectionEvent``
+  publications with the correct logical epochs (docs/20-NATS-Producer.md, Unified Ingestion and
+  Publication Order, Event Envelope and Identity); XMPP events are never derived from NATS
+  callbacks;
+- the runtime-status conditions the composition owns: the storage-ready mark, the XMPP activity
+  state, and the terminal startup latch (runtime_status.py assigns every other condition to its
+  owning layer);
+- the shutdown and failure handling of issue #17.
+
+Behavioral contract:
+
+- A listener bind failure is fatal: the promised operational interface cannot be provided, the
+  process logs and terminates (docs/40-Health-Probe.md, Listener and Lifecycle).
+- A typed failure after the listener is up — storage that cannot be opened or locked, a NATS
+  connection that cannot be established, a failed expected-stream validation, an XMPP session
+  that cannot be established, or a first boundary that failed definitively — latches its
+  documented terminal reason (``STARTUP_FAILURE``, or the publisher's own
+  ``INGESTION_DELIVERY_FAILURE``) and keeps the process alive: the probes answer
+  ``DOWN``/``NOT_READY`` until a stop request, and recovery is a new process
+  (docs/40-Health-Probe.md, State Transitions). On the publication latch the coordinator also
+  disconnects the XMPP client: the bridge must not keep reconnecting as though nothing happened
+  (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+- An unexpected failure of a supervised task is a bug escape: the full shutdown sequence runs,
+  and the typed ``ApplicationFatalError`` makes the process exit non-zero so the orchestrator's
+  restart policy takes over (issue #17, fatal-task-failure handling).
+- Readiness is never satisfied in Phase 0: the required RPC subscriptions are absent, so the
+  snapshot reads ``AWAITING_FIRST_STREAM`` before the first confirmed boundary and
+  ``NATS_UNAVAILABLE`` afterwards; nothing fabricates a replacement readiness contract
+  (issue #17).
+- A stop request (SIGINT/SIGTERM through the composition root, or ``request_stop``) withdraws
+  readiness first, then disconnects the XMPP client, closes the ordered publication path before
+  the NATS connection (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order),
+  drains the supervised tasks, stops the listener, and releases the storage lock. A stop request
+  that arrives during startup preempts it: the startup task is cancelled and the same uniform
+  sequence tears down every stage that had started.
+
+The transition callback that the composition root registers on the XMPP wrapper only records the
+observation time and enqueues: the callback contract (``StreamTransition``, values.py) forbids
+blocking and re-entering wrapper APIs. One drain task consumes the queue in arrival order, so the
+epoch bookkeeping and the ordered publication are serialized by construction.
+
+All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event
+loop"); the wrapper callbacks already run there.
+
+Public API: ``ObservedTransition``, ``ApplicationFatalError``, and ``ApplicationCoordinator``.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from xmpp_api_bridge.config import StorageConfig
+from xmpp_api_bridge.events import ConnectionEvent, ConnectionState
+from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection, PublicationFailure
+from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageError
+from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
+from xmpp_api_bridge.runtime_status import DegradedReason, RuntimeStatus, XmppState
+from xmpp_api_bridge.xmpp import StreamTransition, XmppClient, XmppClientError
+
+_LOGGER = logging.getLogger(__name__)
+
+# Upper bound for joining the drain task during shutdown. ``EventPublisher.close`` releases the
+# drain's publication-gate suspension, and its in-flight JetStream attempt is bounded by the
+# configured per-attempt timeout; the bound below covers that with margin, and a stall beyond it
+# (a wedged broker, or a pathologically long configured publication timeout) falls back to
+# cancelling the drain so shutdown completes either way. The abandoned event's result was
+# already uncertain during the attempt, and its stable Nats-Msg-Id protects a re-publication in
+# the replacement process (docs/20-NATS-Producer.md, Event Envelope and Identity).
+_SHUTDOWN_DRAIN_JOIN_SECONDS = 10.0
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedTransition:
+  """One XMPP stream transition with the moment it was observed.
+
+  The composition root's callback enqueues these; the callback contract of ``StreamTransition``
+  (values.py) forbids blocking, so recording the time and putting the value on the queue is the
+  whole callback body. ``received_at`` is taken at enqueue time, so an event published after a
+  suspension on the ordered path still carries the observation moment instead of the publication
+  moment (docs/20-NATS-Producer.md, Event Envelope and Identity).
+  """
+
+  received_at: datetime
+  transition: StreamTransition
+
+
+class ApplicationFatalError(RuntimeError):
+  """An unexpected application failure; the process must exit so its orchestrator restarts it.
+
+  Raised only after the full shutdown sequence completed (module docstring, bug escapes), so a
+  caller observing it never inherits a running dependency or an abandoned task.
+  """
+
+
+class ApplicationCoordinator:
+  """The composed process's lifecycle owner; the module docstring defines the contract.
+
+  Every collaborator arrives through the constructor (AGENTS.md, "Constructor wiring"). The one
+  non-object collaborator is ``open_storage``: the composition root passes ``OmemoStorage.open``
+  so the startup drives the real storage lifecycle, and tests can substitute deterministic
+  failures at the same seam without touching the storage package.
+  """
+
+  def __init__(
+    self,
+    *,
+    status: RuntimeStatus,
+    listener: ProbeListener,
+    xmpp: XmppClient,
+    connection: NatsConnection,
+    publisher: EventPublisher,
+    storage_config: StorageConfig,
+    open_storage: Callable[[StorageConfig], Awaitable[OmemoStorage]],
+    transitions: asyncio.Queue[ObservedTransition],
+  ) -> None:
+    self._status = status
+    self._listener = listener
+    self._xmpp = xmpp
+    self._connection = connection
+    self._publisher = publisher
+    self._storage_config = storage_config
+    self._open_storage = open_storage
+    self._transitions = transitions
+    self._stop_event = asyncio.Event()
+    self._stopped = False
+    # The storage instance once stage 2 opened it; None before that and after stop() released it.
+    self._storage: OmemoStorage | None = None
+    # The supervised drain task; None until stage 5 started it and after a completed drain.
+    self._drain_task: asyncio.Task[None] | None = None
+    # The logical XMPP stream's epoch of the currently established session (docs/20-NATS-Producer.md,
+    # Event Envelope and Identity). A DISCONNECTED observation carries it unchanged — losing the
+    # transport selects no new epoch — and every establishment transition replaces it.
+    self._current_epoch: str | None = None
+
+  async def run(self) -> None:
+    """Start the application, supervise it, and stop it after a stop request or a fatal failure.
+
+    Returns normally once the stop request was honored (including the terminal-failure modes,
+    which serve probes until that request). Raises ``ApplicationFatalError`` — after the full
+    shutdown — for an unexpected failure, and lets the documented fatal ``ProbeListenerError``
+    propagate the same way; the caller maps either onto a non-zero process exit.
+    """
+    await self._start_supervised()
+    await self._supervise()
+    await self.stop()
+
+  def request_stop(self) -> None:
+    """Request the graceful shutdown; idempotent and safe from signal handlers."""
+    self._stop_event.set()
+
+  async def stop(self) -> None:
+    """Run the ordered graceful shutdown; idempotent, and safe at every lifecycle point.
+
+    The sequence serves the stop request, the fatal-task-failure path, and the preempted startup
+    alike, so it tolerates every never-started stage: an XMPP client that never connected, a
+    publisher with no drain, a connection that never handshook, a listener that never bound, and
+    storage that never opened (module docstring, shutdown contract). The idempotence flag goes up
+    before any await, so concurrent callers produce exactly one sequence.
+    """
+    if self._stopped:
+      return
+    self._stopped = True
+    await self._stop_sequence()
+
+  # Startup.
+
+  async def _start_supervised(self) -> None:
+    """Run the staged startup as a supervised task so a stop request can preempt it.
+
+    The stages await potentially long operations — the NATS handshake retries an unreachable
+    server under the pinned reconnection policy — so a stop request that arrives during startup
+    cancels the startup task; the uniform ``stop`` sequence tears down every stage that had
+    started. An unexpected startup failure is a bug escape: the uniform shutdown runs first, then
+    the failure propagates — the documented fatal bind failure as its typed self, everything else
+    wrapped in ``ApplicationFatalError`` for the caller's exit-code mapping.
+    """
+    start_task = asyncio.create_task(self._start(), name="app-startup")
+    stop_wait = asyncio.create_task(self._stop_event.wait(), name="app-stop-wait")
+    try:
+      await asyncio.wait({start_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+      # The caller's cancellation must not abandon the startup or the wait helper: cancel both
+      # (the startup's own stage teardown contracts apply) and propagate.
+      start_task.cancel()
+      stop_wait.cancel()
+      await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+      raise
+    stop_wait.cancel()
+    await asyncio.gather(stop_wait, return_exceptions=True)
+    if not start_task.done():
+      # A stop request preempted startup: cancel it (the cancellation lands in the stage's await,
+      # whose own teardown contracts apply — the XMPP wrapper's cancelled connect, the NATS wire
+      # seam's cancelled handshake) and let the uniform stop below tear the stages down.
+      start_task.cancel()
+      try:
+        await start_task
+      except asyncio.CancelledError:
+        pass
+      return
+    error = start_task.exception()
+    if error is None:
+      # The startup returned normally, in the running state or in a terminal-failure state; the
+      # supervision below handles both.
+      return
+    await self.stop()
+    if isinstance(error, ProbeListenerError):
+      raise error
+    raise ApplicationFatalError("application startup failed unexpectedly") from error
+
+  async def _start(self) -> None:
+    """The staged startup in the documented order (docs/40-Health-Probe.md, Listener and Lifecycle)."""
+    # Stage 1: the probe listener. A bind failure is fatal (docs/40): the promised operational
+    # interface cannot be provided, nothing else has started, and the error propagates to the
+    # caller for process termination.
+    await self._listener.start()
+    await self._start_after_listener()
+
+  async def _start_after_listener(self) -> None:
+    """Stages 2 through 5 of the startup (module docstring); every typed failure is terminal.
+
+    A terminal failure latches its documented reason and returns: the process keeps serving
+    probes DOWN until the stop request, and the uniform stop sequence releases whatever had
+    started. Exceptions outside the typed failure classes are bug escapes and propagate to the
+    fatal path instead of being mislabeled as operator-facing outcomes.
+    """
+    # Stage 2: local OMEMO storage recovery and the mandatory exclusive lock. The open runs on a
+    # worker thread (omemo_storage's concurrency contract); a cancellation landing inside it
+    # cannot stop the thread, but the preemption path only exists while the process is already
+    # exiting, and asyncio.run joins the executor before the loop closes.
+    try:
+      self._storage = await self._open_storage(self._storage_config)
+    except OmemoStorageError as exc:
+      self._enter_terminal_startup_failure(f"the OMEMO storage could not be opened and locked: {exc}")
+      return
+    self._status.mark_storage_ready()
+    # Stage 3: NATS connect and expected-stream validation, fail fast at startup (docs/20 ...,
+    # Publication Failure, Readiness, and Recovery). The connect retries an unreachable server or
+    # a rejected handshake under the pinned policy, so a raise means a connection that can never
+    # be established; the wrapper deliberately exposes no nats-py types across its seam, so every
+    # exception here is that terminal outcome.
+    try:
+      await self._connection.connect()
+    except Exception as exc:
+      self._enter_terminal_startup_failure(f"the NATS connection could not be established: {exc}")
+      return
+    outcome = await self._connection.validate_expected_stream()
+    if not outcome.ok:
+      self._enter_terminal_startup_failure(f"the expected event stream failed validation: {outcome.detail}")
+      return
+    # Stage 4: the XMPP session. The wrapper maps every establishment failure onto its typed
+    # errors (the xmpp package docstring); other exception types are bug escapes and propagate.
+    try:
+      session = await self._xmpp.connect()
+    except XmppClientError as exc:
+      self._enter_terminal_startup_failure(f"the XMPP session could not be established: {exc}")
+      return
+    self._status.set_xmpp_state(XmppState.CONNECTED)
+    self._current_epoch = session.stream_epoch
+    # Stage 5: the first stream boundary on the ordered path. Its PubAck ends the startup phase:
+    # the publisher marks the confirmed boundary on the status owner (publish.py), which moves the
+    # snapshot from AWAITING_FIRST_STREAM to the unsatisfied-RPC NATS_UNAVAILABLE (module
+    # docstring, readiness). The drain task starts only after this publication, so the startup
+    # session's boundary is strictly the first event on the ordered path.
+    event = ConnectionEvent.create(
+      stream_epoch=session.stream_epoch,
+      state=ConnectionState.CONNECTED,
+      received_at=datetime.now(UTC),
+    )
+    try:
+      await self._publisher.publish(event)
+    except PublicationFailure as failure:
+      if not failure.terminal:
+        # Only a closed publisher produces this, and nothing closes it during startup; a bug
+        # escape propagates to the fatal path instead of a silent early return.
+        raise
+      _LOGGER.error("the first stream boundary could not be published: %s", failure)
+      # The definitive failure is latched for the process lifetime: disconnect the
+      # just-established session so the bridge stops reconnecting XMPP as though nothing
+      # happened (docs/20 ...), and serve probes DOWN until the stop request.
+      await self._xmpp.disconnect()
+      self._status.set_xmpp_state(XmppState.DISCONNECTED)
+      return
+    self._drain_task = asyncio.create_task(self._drain_transitions(), name="connection-event-drain")
+
+  def _enter_terminal_startup_failure(self, detail: str) -> None:
+    """Latch ``STARTUP_FAILURE`` for the process lifetime and keep serving probes DOWN.
+
+    Recovery requires correcting the cause and a new process (docs/40-Health-Probe.md, State
+    Transitions); the liveness failure is what triggers the orchestrator's restart. Stages that
+    had started stay as they are: the NATS connection (when reached) is released by the uniform
+    stop sequence at the stop request, and nothing else runs in between.
+    """
+    _LOGGER.error("Terminal startup failure: %s", detail)
+    self._status.latch_startup_failure()
+
+  # Supervision.
+
+  async def _supervise(self) -> None:
+    """Wait for the stop request, or for the death of the supervised drain task.
+
+    A drain that ended normally while the ingestion latch is set is the terminal publication
+    failure: the process keeps serving probes DOWN until the stop request (module docstring).
+    Every other drain end without a stop request is a bug escape: the uniform shutdown runs and
+    the typed fatal error propagates (issue #17, fatal-task-failure handling).
+    """
+    drain = self._drain_task
+    if drain is None:
+      # No supervised task exists: startup ended in a terminal-failure state or was preempted by
+      # the stop request; only that request can end the wait.
+      await self._stop_event.wait()
+      return
+    stop_wait = asyncio.create_task(self._stop_event.wait(), name="app-stop-wait")
+    try:
+      await asyncio.wait({drain, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+      # The caller's cancellation must not abandon the drain or the wait helper; the drain's own
+      # cancellation cleanup applies, and the typed fatal classification stays the caller's.
+      drain.cancel()
+      stop_wait.cancel()
+      await asyncio.gather(drain, stop_wait, return_exceptions=True)
+      raise
+    stop_wait.cancel()
+    await asyncio.gather(stop_wait, return_exceptions=True)
+    if self._stop_event.is_set():
+      # A stop request (with or without a concurrent drain end): the graceful shutdown owns it.
+      return
+    if drain.cancelled():
+      # Nothing cancels the drain except the shutdown itself, which runs after this method: a
+      # cancelled drain here is a bug escape like any other unexpected end.
+      await self.stop()
+      raise ApplicationFatalError("the connection-event drain was cancelled unexpectedly")
+    error = drain.exception()
+    if error is None:
+      if self._status.snapshot().degraded_reason is DegradedReason.INGESTION_DELIVERY_FAILURE:
+        # Terminal publication failure: the XMPP client is already disconnected and the latch is
+        # for the process lifetime; keep serving probes DOWN until the stop request.
+        await self._stop_event.wait()
+        return
+      # A quiet end with no latch and no shutdown is unreachable through the drain's contract;
+      # treating it as a bug escape keeps the classification total.
+      await self.stop()
+      raise ApplicationFatalError("the connection-event drain ended without a failure or a shutdown")
+    await self.stop()
+    raise ApplicationFatalError("the connection-event drain failed unexpectedly") from error
+
+  # The transition drain: the composition's event-production path.
+
+  async def _drain_transitions(self) -> None:
+    """Consume observed transitions in arrival order and publish their connection events.
+
+    Single consumer: the epoch bookkeeping and the publication are serialized by this loop, so
+    the JetStream sequence is the bridge's committed observation order (docs/20 ...,
+    Unified Ingestion and Publication Order). The publication returns only after the event's
+    PubAck — the ordered path's backpressure — so observations queue in the inbox while an event
+    is unconfirmed; the queue holds them without dropping, because connection observations are
+    facts that must be published in order, and the stream-transition rate is bounded by the
+    wrapper's recovery machinery.
+
+    The wait for the next observation also listens for the stop event: a shutdown must wake a
+    drain suspended on an empty queue instead of joining it only after the bounded fallback
+    below, and an observation that races the stop request is abandoned unpublished — the process
+    is shutting down, and the replacement process's own boundary event supersedes it.
+    """
+    while True:
+      get_task = asyncio.create_task(self._transitions.get(), name="transition-inbox-get")
+      stop_wait = asyncio.create_task(self._stop_event.wait(), name="drain-stop-wait")
+      try:
+        await asyncio.wait({get_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+      except asyncio.CancelledError:
+        # The drain's own cancellation (a bug-escape classification, or the shutdown's join
+        # fallback) must not abandon the iteration's child tasks (AGENTS.md, coverage rules).
+        for task in (get_task, stop_wait):
+          task.cancel()
+        await asyncio.gather(get_task, stop_wait, return_exceptions=True)
+        raise
+      stop_wait.cancel()
+      await asyncio.gather(stop_wait, return_exceptions=True)
+      if self._stop_event.is_set():
+        get_task.cancel()
+        await asyncio.gather(get_task, return_exceptions=True)
+        return
+      observed = get_task.result()
+      event = self._build_connection_event(observed)
+      self._report_xmpp_state(observed.transition)
+      try:
+        await self._publisher.publish(event)
+      except PublicationFailure as failure:
+        if not failure.terminal:
+          # The publisher was closed by shutdown: the event stays unconfirmed by design
+          # (PublicationFailure docstring), and the drain ends so the shutdown join completes.
+          return
+        _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
+        # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
+        # further observation queues, and end the drain; supervision keeps the process alive to
+        # answer probes DOWN until the stop request.
+        await self._xmpp.disconnect()
+        self._status.set_xmpp_state(XmppState.DISCONNECTED)
+        return
+
+  def _build_connection_event(self, observed: ObservedTransition) -> ConnectionEvent:
+    """Map one observed transition onto the event envelope with the correct logical epoch.
+
+    An establishment transition carries its session's epoch — retained by a resumption, freshly
+    allocated by a fresh stream (``StreamTransition``, values.py) — and it becomes the current
+    epoch. ``DISCONNECTED`` selects no new epoch (docs/20 ..., Client-Built Presence State): the
+    event carries the epoch of the stream that just ended. Both guards are unreachable through
+    the wrapper's reporting contract — an establishment always precedes a reported end, and
+    establishment transitions always carry their session — and they raise so a bug escape dies
+    loudly instead of publishing an event with a wrong or missing epoch.
+    """
+    transition = observed.transition
+    if transition.state is ConnectionState.DISCONNECTED:
+      if self._current_epoch is None:
+        raise RuntimeError("a DISCONNECTED transition arrived before any established session")
+      return ConnectionEvent.create(
+        stream_epoch=self._current_epoch,
+        state=transition.state,
+        reason=transition.reason,
+        received_at=observed.received_at,
+      )
+    session = transition.session
+    if session is None:
+      raise RuntimeError(f"a {transition.state.value} transition arrived without its session facts")
+    self._current_epoch = session.stream_epoch
+    return ConnectionEvent.create(
+      stream_epoch=session.stream_epoch,
+      state=transition.state,
+      reason=transition.reason,
+      received_at=observed.received_at,
+    )
+
+  def _report_xmpp_state(self, transition: StreamTransition) -> None:
+    """Report the XMPP transport activity condition the composition owns (runtime_status.py).
+
+    XMPP activity never affects readiness (docs/40-Health-Probe.md, State Transitions); the
+    mapping exists for diagnostics and the future status.get RPC. Every stream end the wrapper
+    reports today carries a scheduled recovery (``StreamTransition``, values.py), so
+    ``RECONNECTING`` is the observed mapping; the plain-DISCONNECTED branch is the defensive
+    mapping for a report without one.
+    """
+    if transition.state is ConnectionState.DISCONNECTED:
+      state = XmppState.RECONNECTING if transition.recovery_scheduled else XmppState.DISCONNECTED
+    else:
+      state = XmppState.CONNECTED
+    self._status.set_xmpp_state(state)
+
+  # Shutdown.
+
+  async def _stop_sequence(self) -> None:
+    """The ordered graceful shutdown; also the fatal and the preempted-startup teardown.
+
+    Readiness is withdrawn first (docs/40-Health-Probe.md, State Transitions). The XMPP client
+    goes first among the resources: a wrapper-initiated teardown reports no transition
+    (values.py), so no further observation is enqueued after it. The ordered publication path
+    closes before the NATS connection (docs/20 ..., Unified Ingestion and Publication Order):
+    the publisher's close is what releases callers suspended on the publication gate, so the
+    drain joined next finishes its in-flight attempt or converts to the typed shutdown failure.
+    A failing disconnect must not wedge the shutdown — the wrapper's own teardown guarantees
+    complete the close regardless — so the remaining stages always run.
+    """
+    self._status.mark_shutting_down()
+    # The stop event doubles as the drain's wake-up: a drain suspended on an empty inbox returns
+    # instead of waiting for the bounded join fallback below (the drain loop documents the
+    # abandoned-observation rule).
+    self._stop_event.set()
+    try:
+      await self._xmpp.disconnect()
+    except Exception:
+      _LOGGER.exception("XMPP disconnect failed during shutdown; continuing the shutdown sequence")
+    self._publisher.close()
+    await self._join_drain()
+    await self._connection.close()
+    await self._listener.stop()
+    if self._storage is not None:
+      await self._storage.close()
+
+  async def _join_drain(self) -> None:
+    """Join the drain task after the publisher closed; bounded, with a cancel fallback."""
+    drain = self._drain_task
+    if drain is None or drain.done():
+      return
+    try:
+      await asyncio.wait_for(asyncio.shield(drain), _SHUTDOWN_DRAIN_JOIN_SECONDS)
+    except TimeoutError:
+      # The in-flight attempt exceeded the bound: abandon it (its result was already uncertain
+      # during the attempt) and cancel the drain so shutdown completes.
+      _LOGGER.warning(
+        "the connection-event drain did not finish within %.1fs; cancelling it", _SHUTDOWN_DRAIN_JOIN_SECONDS
+      )
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+    except asyncio.CancelledError:
+      # The caller's own cancellation must not abandon the drain: cancel and join it first, then
+      # propagate (the no-abandoned-tasks rule of AGENTS.md, coverage rules).
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+      raise

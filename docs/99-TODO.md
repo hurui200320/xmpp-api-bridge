@@ -258,7 +258,14 @@ rule closing unsolicited `<enabled/>`/`<failed/>` answers, the teardown write la
 `disconnect` call itself, the snapshot-invalidation behavioral scenario, and the reviewed
 test-comment fixes) re-measured 62.87% — the disconnect override is exercised by every teardown in
 the suite, so the measurement rose with the newly covered lines — and the threshold stays at 62.3%
-(the same environment-dependent disconnect-reason reasoning).
+(the same environment-dependent disconnect-reason reasoning). Phase 0.4.1 (issue #17) added the
+composed-application driver — the real coordinator over the real probe listener, OMEMO storage,
+ordered publication path, and XMPP wrapper against Prosody and JetStream, with resumption and
+failed-resumption epoch scenarios and a SIGINT stop — re-measuring 72.18% (the `application`
+coordinator at 58.00%, the probe listener at 68.62%, and `omemo_storage` at 44.76% through the
+composed storage open/close), and the threshold moved to 72.0% (the measured total minus the
+run-to-run gap the disconnect-reason classification keeps producing; the same reasoning held
+earlier thresholds below their measured totals).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

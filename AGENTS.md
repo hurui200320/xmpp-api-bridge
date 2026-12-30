@@ -75,11 +75,14 @@ documented requirement demands them.
 ## Internal architecture invariants
 
 These constraints come from the design discussion (see Reference) and must hold in the implementation.
-Until the corresponding code exists, this section is their home; afterwards the code and its comments are the
-single source of truth and this section only points at the relevant modules.
+The composed process now exists: the composition root is `src/xmpp_api_bridge/main.py` (construction, signals,
+exit codes) and the application coordinator is `src/xmpp_api_bridge/application.py` (staged startup, event
+production, supervision, shutdown); their module docstrings are the single source of truth for the composed
+lifecycle, and this section only points at the relevant modules.
 
 - Single event loop: `slixmpp`, `nats-py`, and the minimal HTTP probe listener must run on the same `asyncio` event loop
-  in one process. Startup order: event loop and `asyncio.start_server` probe listener → local OMEMO storage init and
+  in one process (implemented by `src/xmpp_api_bridge/application.py` and `src/xmpp_api_bridge/main.py`). Startup order:
+  event loop and `asyncio.start_server` probe listener → local OMEMO storage init and
   lock → NATS connect and stream validation → slixmpp connect → drive long-lived client tasks. The early probe state
   and later transitions follow `docs/40-Health-Probe.md`. Never operate slixmpp objects from another thread or a second
   loop. Filesystem helpers offloaded to a worker thread must not receive live slixmpp objects.
@@ -151,10 +154,12 @@ underscore-prefixed names and package-internal entry points.
 - Minimal probe ownership: only the `probe/` package parses bounded HTTP requests and writes probe responses. It reads
   one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
   OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
-- Constructor wiring: only the composition root (`main.py`) creates the probe listener, opens and locks the local
+- Constructor wiring: only the composition root (`main.py`, the `compose` function) creates the probe listener, opens
+  and locks the local
   OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and the XMPP client wrapper
   (`XmppClient`; the wrapper itself builds a fresh slixmpp client per connect, see the `src/xmpp_api_bridge/xmpp`
-  package docstring). Every other component receives its collaborators through constructor parameters, never by
+  package docstring), injecting every collaborator into the application coordinator (`application.py`). Every other
+  component receives its collaborators through constructor parameters, never by
   acquiring them itself.
 - Underscore means internal: a leading underscore marks names that belong to their module or class
   (`self._connection`, module-private helpers). Other modules MUST NOT import or call them; sharing at package

@@ -1,0 +1,920 @@
+"""In-process lifecycle tests for the composed application (application.py, main.py).
+
+The real components drive every scenario: the real probe listener answers real TCP probes, the
+real OMEMO storage opens and locks a per-test temporary directory, the real ordered publication
+path (``EventPublisher``) publishes over the declared NATS wrapper seam, and the real coordinator
+runs the composed lifecycle. The substitutes are exactly the two wrapper seams the coordinator
+sits above (AGENTS.md, "Mock hygiene"): the XMPP client wrapper and the NATS connection wrapper,
+spec'd instance mocks whose async methods preserve the awaited-call semantics.
+
+Contract references: docs/40-Health-Probe.md (startup order, terminal failure rows, graceful
+shutdown), docs/20-NATS-Producer.md (Unified Ingestion and Publication Order, Event Envelope and
+Identity), and the acceptance criteria of issue #17.
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import socket
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, NoReturn, cast
+from unittest import mock
+from unittest.mock import MagicMock, create_autospec
+
+from support.quiescence import assert_quiescent
+from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError, ObservedTransition
+from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
+from xmpp_api_bridge.events import ConnectionState
+from xmpp_api_bridge.main import _signal_handlers, main, run_bridge  # pyright: ignore[reportPrivateUsage] - white-box test
+from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection, wire
+from xmpp_api_bridge.nats_io.validation import StreamValidationOutcome, ValidationFailureReason
+from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageUnavailableError
+from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
+from xmpp_api_bridge.runtime_status import DegradedReason, RuntimeStatus, XmppState
+from xmpp_api_bridge.xmpp import SessionInfo, StreamTransition, XmppAuthenticationError, XmppClient
+
+_PROBE_READ_SECONDS = 2.0
+_HEALTH = b"/health"
+_READY = b"/ready"
+_UP_BODY = b'{"status":"UP"}'
+_DOWN_BODY = b'{"status":"DOWN"}'
+_NOT_READY_BODY = b'{"status":"NOT_READY"}'
+_BRIDGE_ID = "bridge-id"
+_EXPECTED_SUBJECT = f"xmpp.v1.event.{_BRIDGE_ID}.connection"
+
+
+def _free_port() -> int:
+  """Reserve an ephemeral TCP port and release it for the listener to bind immediately afterwards."""
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    return int(sock.getsockname()[1])
+
+
+async def _probe(port: int, route: bytes) -> tuple[int, bytes]:
+  """Send one GET over real loopback TCP and return the response's status code and body."""
+  reader, writer = await asyncio.open_connection("127.0.0.1", port)
+  try:
+    writer.write(b"GET " + route + b" HTTP/1.1\r\nHost: probe\r\n\r\n")
+    await writer.drain()
+    try:
+      raw = await asyncio.wait_for(reader.read(), _PROBE_READ_SECONDS)
+    except ConnectionResetError:
+      raw = b""
+  finally:
+    writer.close()
+    try:
+      await writer.wait_closed()
+    except OSError:
+      pass
+  head, separator, body = raw.partition(b"\r\n\r\n")
+  if not separator:
+    raise AssertionError(f"no response arrived on {route!r}: {raw!r}")
+  return int(head.split(b"\r\n")[0].split()[1]), body
+
+
+async def _refused(port: int) -> bool:
+  """True when a fresh TCP connect to the port fails, i.e. nothing is listening anymore."""
+  try:
+    _, writer = await asyncio.open_connection("127.0.0.1", port)
+  except OSError:
+    return True
+  writer.close()
+  try:
+    await writer.wait_closed()
+  except OSError:
+    pass
+  return False
+
+
+def _epoch() -> str:
+  return str(uuid.uuid4())
+
+
+def _session(epoch: str) -> SessionInfo:
+  return SessionInfo(
+    bound_jid=f"bridge@xmpp.test/{epoch[:8]}", resource=epoch[:8], tls_version="TLSv1.3", stream_epoch=epoch
+  )
+
+
+def _confirmed_attempt(sequence: int = 1) -> wire.PublishAttempt:
+  return wire.PublishAttempt(
+    outcome=wire.PublishAttemptOutcome.CONFIRMED,
+    detail="",
+    confirmation=wire.PublishConfirmation(stream="evt-stream", sequence=sequence, duplicate=False),
+  )
+
+
+def _rejected_attempt() -> wire.PublishAttempt:
+  return wire.PublishAttempt(outcome=wire.PublishAttemptOutcome.REJECTED, detail="maximum size violation")
+
+
+async def _hang_forever() -> NoReturn:
+  """Never return: cancellation is the only exit (the model of a stuck in-flight attempt)."""
+  await asyncio.Event().wait()
+  raise AssertionError("unreachable: the hang event is never set")
+
+
+@dataclass(slots=True)
+class _Harness:
+  """Everything one lifecycle test drives: the coordinator and every collaborator it received."""
+
+  coordinator: ApplicationCoordinator
+  status: RuntimeStatus
+  xmpp: MagicMock
+  connection: MagicMock
+  publisher: EventPublisher
+  listener: ProbeListener
+  transitions: asyncio.Queue[ObservedTransition]
+  storage_dir: Path
+  port: int
+  # Parent mock carrying the two wrapper mocks, so cross-wrapper call order is assertable.
+  stage_order: MagicMock
+
+  def published_payloads(self) -> list[dict[str, Any]]:
+    """The JSON payloads of every publication attempt, in call order."""
+    payloads: list[dict[str, Any]] = []
+    for call in self.connection.publish_once.await_args_list:
+      payloads.append(cast("dict[str, Any]", json.loads(cast("bytes", call.kwargs["payload"]))))
+    return payloads
+
+  def degraded(self) -> DegradedReason | None:
+    return self.status.snapshot().degraded_reason
+
+
+def _build_harness(
+  storage_dir: Path,
+  *,
+  port: int | None = None,
+  epoch: str | None = None,
+  open_storage: Callable[[StorageConfig], Awaitable[OmemoStorage]] | None = None,
+) -> _Harness:
+  """Assemble one coordinator over the real probe listener, storage config, and publication path.
+
+  The wrapper seams arrive as spec'd instance mocks (module docstring); the storage opener is the
+  real ``OmemoStorage.open`` unless a test substitutes a failing one at the same seam.
+  """
+  resolved_epoch = epoch if epoch is not None else _epoch()
+  resolved_port = port if port is not None else _free_port()
+  status = RuntimeStatus()
+  listener = ProbeListener(ProbeConfig(listen_address="127.0.0.1", listen_port=resolved_port), status)
+  connection = cast("MagicMock", create_autospec(NatsConnection, instance=True))
+  connection.connect.return_value = None
+  connection.validate_expected_stream.return_value = StreamValidationOutcome.valid()
+  connection.publish_once.return_value = _confirmed_attempt()
+  connection.wait_publishable.return_value = None
+  publisher = EventPublisher(connection, _BRIDGE_ID, PublicationRetryConfig(), status)
+  xmpp = cast("MagicMock", create_autospec(XmppClient, instance=True))
+  xmpp.connect.return_value = _session(resolved_epoch)
+  transitions: asyncio.Queue[ObservedTransition] = asyncio.Queue()
+  # The parent mock records cross-wrapper call order; object is the widest spec the recorder
+  # needs, and the hygiene gate requires every construction to pin one.
+  stage_order = MagicMock(spec=object)
+  stage_order.attach_mock(connection, "connection")
+  stage_order.attach_mock(xmpp, "xmpp")
+  coordinator = ApplicationCoordinator(
+    status=status,
+    listener=listener,
+    xmpp=xmpp,
+    connection=connection,
+    publisher=publisher,
+    storage_config=StorageConfig(state_dir=str(storage_dir)),
+    open_storage=open_storage if open_storage is not None else OmemoStorage.open,
+    transitions=transitions,
+  )
+  return _Harness(
+    coordinator=coordinator,
+    status=status,
+    xmpp=xmpp,
+    connection=connection,
+    publisher=publisher,
+    listener=listener,
+    transitions=transitions,
+    storage_dir=storage_dir,
+    port=resolved_port,
+    stage_order=stage_order,
+  )
+
+
+class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
+  """The composed lifecycle: staged startup, probe answers, terminal modes, and clean shutdown."""
+
+  async def asyncSetUp(self) -> None:
+    self._tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self._tmp.cleanup)
+    self._storage_dir = Path(self._tmp.name) / "omemo"
+
+  async def _wait_until(self, predicate: Callable[[], bool], description: str, within_seconds: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + within_seconds
+    while asyncio.get_running_loop().time() < deadline:
+      if predicate():
+        return
+      await asyncio.sleep(0.01)
+    self.fail(f"{description} not reached within {within_seconds}s")
+
+  async def _assert_stopped_cleanly(self, harness: _Harness) -> None:
+    """Every dependency released: clients disconnected and closed, probe gone, storage lock free.
+
+    The degraded reason after the stop is the caller's scenario's own (a latched terminal reason
+    takes precedence over SHUTTING_DOWN, docs/40-Health-Probe.md), so this asserts only the
+    invariant every stop shares: readiness is withdrawn.
+    """
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port), "the probe listener is still serving after shutdown")
+    self.assertFalse(harness.status.snapshot().is_ready)
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_startup_orders_stages_publishes_the_first_boundary_and_answers_probes(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      # The first confirmed boundary moves the snapshot from AWAITING_FIRST_STREAM to the
+      # unsatisfied-RPC NATS_UNAVAILABLE; readiness never reaches READY in Phase 0.
+      await self._wait_until(
+        lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE,
+        "the first stream boundary was never confirmed",
+      )
+      self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
+      self.assertEqual(await _probe(harness.port, _HEALTH), (200, _UP_BODY))
+      self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+      names = [str(call) for call in harness.stage_order.mock_calls]
+      self.assertEqual(
+        names[:3],
+        [
+          "call.connection.connect()",
+          "call.connection.validate_expected_stream()",
+          "call.xmpp.connect()",
+        ],
+        "the startup stages must run in the documented NATS-then-XMPP order",
+      )
+      payloads = harness.published_payloads()
+      self.assertEqual(len(payloads), 1)
+      self.assertEqual(payloads[0]["connection"], {"state": "CONNECTED", "reason": None})
+      self.assertEqual(payloads[0]["streamEpoch"], harness.xmpp.connect.return_value.stream_epoch)
+      first_call = harness.connection.publish_once.await_args_list[0]
+      self.assertEqual(first_call.kwargs["subject"], _EXPECTED_SUBJECT)
+      self.assertEqual(first_call.kwargs["message_id"], payloads[0]["eventId"])
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
+    # The graceful stop withdrew readiness through SHUTTING_DOWN (no terminal latch in this run).
+    self.assertEqual(harness.degraded(), DegradedReason.SHUTTING_DOWN)
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_graceful_stop_releases_the_drain_without_the_bounded_fallback(self) -> None:
+    """A drain suspended on an empty inbox must wake on the stop request, not on the join bound."""
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    harness.coordinator.request_stop()
+    # 2s stays far below the 10s join fallback: a regression to the timeout would fail here.
+    await asyncio.wait_for(run_task, 2.0)
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_stop_is_idempotent(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    await harness.coordinator.stop()
+    await harness.coordinator.stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_bind_failure_is_fatal_and_starts_nothing(self) -> None:
+    port = _free_port()
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+      blocker.bind(("127.0.0.1", port))
+      blocker.listen(1)
+      harness = _build_harness(self._storage_dir, port=port)
+      with self.assertRaises(ProbeListenerError):
+        await harness.coordinator.run()
+    finally:
+      blocker.close()
+    harness.connection.connect.assert_not_awaited()
+    harness.xmpp.connect.assert_not_awaited()
+    self.assertFalse(self._storage_dir.exists(), "the storage was opened despite the fatal bind failure")
+    await assert_quiescent(self)
+
+  async def test_storage_failure_latches_startup_failure_and_serves_down(self) -> None:
+    async def failing_open(_config: StorageConfig) -> OmemoStorage:
+      raise OmemoStorageUnavailableError("the state directory is already locked")
+
+    harness = _build_harness(self._storage_dir, open_storage=failing_open)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
+    self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+    self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    harness.connection.connect.assert_not_awaited()
+    harness.xmpp.connect.assert_not_awaited()
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_nats_connect_failure_latches_startup_failure(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    harness.connection.connect.side_effect = RuntimeError("no route to host")
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
+    self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+    harness.xmpp.connect.assert_not_awaited()
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_stream_validation_failure_latches_startup_failure(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    harness.connection.validate_expected_stream.return_value = StreamValidationOutcome.invalid(
+      ValidationFailureReason.MISSING, "no stream named 'evt-stream' exists"
+    )
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
+    self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    harness.xmpp.connect.assert_not_awaited()
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_xmpp_authentication_failure_latches_startup_failure(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    harness.xmpp.connect.side_effect = XmppAuthenticationError("server rejected authentication")
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
+    self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+    self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_first_boundary_publication_failure_enters_the_terminal_ingestion_path(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    harness.connection.publish_once.return_value = _rejected_attempt()
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
+      "the definitive publication failure never latched",
+    )
+    # The just-established session is disconnected so the bridge stops reconnecting XMPP as
+    # though nothing happened (docs/20-NATS-Producer.md, terminal publication failure).
+    harness.xmpp.disconnect.assert_awaited()
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
+    self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+    self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    self.assertIsNone(harness.coordinator._drain_task)  # pyright: ignore[reportPrivateUsage] - white-box test
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_runtime_publication_failure_serves_down_until_the_stop_request(self) -> None:
+    """A definitive failure after startup latches INGESTION and keeps serving probes DOWN."""
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+    )
+    harness.connection.publish_once.return_value = _rejected_attempt()
+    harness.transitions.put_nowait(
+      ObservedTransition(
+        received_at=datetime.now(UTC),
+        transition=StreamTransition(
+          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+        ),
+      )
+    )
+    await self._wait_until(
+      lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
+      "the definitive publication failure never latched",
+    )
+    harness.xmpp.disconnect.assert_awaited()
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
+    self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+    self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_drain_bug_escape_is_fatal_and_shuts_everything_down(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+    )
+    harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
+    harness.transitions.put_nowait(
+      ObservedTransition(
+        received_at=datetime.now(UTC),
+        transition=StreamTransition(
+          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+        ),
+      )
+    )
+    with self.assertRaises(ApplicationFatalError):
+      await run_task
+    # The full shutdown ran before the error propagated (issue #17, fatal-task-failure handling).
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_stop_request_during_startup_preempts_and_cleans_up(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def blocking_connect() -> None:
+      entered.set()
+      await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+
+    harness.connection.connect.side_effect = blocking_connect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    harness.coordinator.request_stop()
+    await asyncio.wait_for(run_task, 5.0)
+    # The storage stage had started (it precedes the NATS connect) and must be released again.
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_publisher_closed_during_startup_is_a_bug_escape(self) -> None:
+    """The non-terminal publication failure is unreachable at startup; it propagates fatally."""
+    harness = _build_harness(self._storage_dir)
+    harness.publisher.close()
+    with self.assertRaises(ApplicationFatalError):
+      await harness.coordinator.run()
+    # The session had been established before the publication, so the shutdown disconnected it.
+    harness.xmpp.disconnect.assert_awaited()
+    await assert_quiescent(self)
+
+  async def test_a_cancelled_drain_is_a_bug_escape(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert drain is not None
+    drain.cancel()
+    with self.assertRaises(ApplicationFatalError):
+      await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_a_quiet_drain_end_without_latch_is_a_bug_escape(self) -> None:
+    """A drain that ends without a failure, a latch, or a shutdown keeps the classification total."""
+    harness = _build_harness(self._storage_dir)
+    await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
+    real_drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage]
+    assert real_drain is not None
+    quiet = asyncio.create_task(asyncio.sleep(0), name="quiet-drain-stand-in")
+    harness.coordinator._drain_task = quiet  # pyright: ignore[reportPrivateUsage]
+    try:
+      with self.assertRaises(ApplicationFatalError):
+        await harness.coordinator._supervise()  # pyright: ignore[reportPrivateUsage]
+    finally:
+      # The supervision's shutdown released everything but the real drain, which kept consuming.
+      real_drain.cancel()
+      await asyncio.gather(real_drain, return_exceptions=True)
+    await assert_quiescent(self)
+
+  async def test_the_drain_exits_on_the_publishers_typed_shutdown_failure(self) -> None:
+    """A closed publisher ends the drain with the typed non-terminal failure, without an attempt.
+
+    White-box: one drain pass drives the scenario directly, with no live startup drain competing
+    for the inbox.
+    """
+    harness = _build_harness(self._storage_dir)
+    harness.publisher.close()
+    harness.transitions.put_nowait(
+      ObservedTransition(
+        received_at=datetime.now(UTC),
+        transition=StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())),
+      )
+    )
+    await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
+    await assert_quiescent(self)
+
+  async def test_a_failing_xmpp_disconnect_does_not_wedge_the_shutdown(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
+    harness.coordinator.request_stop()
+    await run_task
+    # The sequence continued past the failing disconnect and released every other dependency.
+    harness.connection.close.assert_awaited()
+    await self._assert_stopped_cleanly(harness)
+
+  async def _harness_with_stuck_second_attempt(self) -> tuple[_Harness, asyncio.Event]:
+    """A running harness whose second publication attempt never returns (the join-fallback setup)."""
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+    calls = {"count": 0}
+
+    async def publish_side_effect(**_kwargs: object) -> wire.PublishAttempt:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        return _confirmed_attempt()
+      entered.set()
+      await _hang_forever()
+
+    harness.connection.publish_once.side_effect = publish_side_effect
+    return harness, entered
+
+  async def test_the_drain_join_fallback_cancels_a_stuck_attempt(self) -> None:
+    harness, entered = await self._harness_with_stuck_second_attempt()
+    with mock.patch("xmpp_api_bridge.application._SHUTDOWN_DRAIN_JOIN_SECONDS", 0.2):
+      run_task = asyncio.create_task(harness.coordinator.run())
+      await self._wait_until(
+        lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed"
+      )
+      harness.transitions.put_nowait(
+        ObservedTransition(
+          received_at=datetime.now(UTC),
+          transition=StreamTransition(
+            state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+          ),
+        )
+      )
+      await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
+      harness.coordinator.request_stop()
+      # The bounded fallback cancels the stuck attempt instead of stalling the shutdown.
+      await asyncio.wait_for(run_task, 3.0)
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_a_cancelled_run_during_startup_cleans_the_wait_helpers(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def blocking_connect() -> None:
+      entered.set()
+      await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+
+    harness.connection.connect.side_effect = blocking_connect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    run_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await run_task
+    # The cancelled startup left its started stages running; the caller (a process teardown)
+    # releases them, and nothing the coordinator created may remain.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_cancelled_run_during_supervision_cleans_the_drain(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    run_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await run_task
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_cancelled_stop_joins_the_drain_before_propagating(self) -> None:
+    harness, entered = await self._harness_with_stuck_second_attempt()
+    await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
+    harness.transitions.put_nowait(
+      ObservedTransition(
+        received_at=datetime.now(UTC),
+        transition=StreamTransition(
+          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+        ),
+      )
+    )
+    await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
+    stop_task = asyncio.create_task(harness.coordinator.stop())
+    await asyncio.sleep(0.05)  # the stop sequence reaches its bounded drain join
+    stop_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await stop_task
+    drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert drain is not None
+    self.assertTrue(drain.done(), "the cancelled stop abandoned the drain it was joining")
+    # A cancelled stop leaves the flag set, so the caller cleans up what the sequence had not
+    # reached; the cancellation contract itself is the behavior under test here.
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage]
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+
+class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
+  """The transition-to-event mapping: ordering, epochs, observation times, and XMPP state."""
+
+  async def asyncSetUp(self) -> None:
+    self._tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self._tmp.cleanup)
+    self._storage_dir = Path(self._tmp.name) / "omemo"
+
+  async def _wait_until(self, predicate: Callable[[], bool], description: str, within_seconds: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + within_seconds
+    while asyncio.get_running_loop().time() < deadline:
+      if predicate():
+        return
+      await asyncio.sleep(0.01)
+    self.fail(f"{description} not reached within {within_seconds}s")
+
+  async def test_transitions_publish_in_order_with_correct_epochs_and_observation_times(self) -> None:
+    epoch0, epoch1 = _epoch(), _epoch()
+    harness = _build_harness(self._storage_dir, epoch=epoch0)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      await self._wait_until(
+        lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+      )
+      # The observation time is recorded at enqueue: thirty seconds before the publication below.
+      observed_at = datetime.now(UTC) - timedelta(seconds=30)
+      queue = harness.transitions
+      queue.put_nowait(
+        ObservedTransition(
+          received_at=observed_at,
+          transition=StreamTransition(
+            state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True
+          ),
+        )
+      )
+      queue.put_nowait(
+        ObservedTransition(
+          received_at=datetime.now(UTC),
+          transition=StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch0)),
+        )
+      )
+      queue.put_nowait(
+        ObservedTransition(
+          received_at=datetime.now(UTC),
+          transition=StreamTransition(
+            state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+          ),
+        )
+      )
+      queue.put_nowait(
+        ObservedTransition(
+          received_at=datetime.now(UTC),
+          transition=StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(epoch1)),
+        )
+      )
+      await self._wait_until(
+        lambda: harness.connection.publish_once.await_count >= 5, "the transitions were never published"
+      )
+      payloads = harness.published_payloads()
+      self.assertEqual(
+        [payload["connection"]["state"] for payload in payloads],
+        ["CONNECTED", "DISCONNECTED", "RESUMED", "DISCONNECTED", "RECONNECTED_FRESH"],
+      )
+      # DISCONNECTED carries the epoch of the stream that ended and selects no new one; RESUMED
+      # retains it; RECONNECTED_FRESH carries and installs the fresh epoch (docs/20 ...).
+      self.assertEqual(
+        [payload["streamEpoch"] for payload in payloads],
+        [epoch0, epoch0, epoch0, epoch0, epoch1],
+      )
+      self.assertEqual(payloads[1]["connection"]["reason"], "keepalive expired")
+      published_at = datetime.fromisoformat(cast("str", payloads[1]["receivedAt"]).replace("Z", "+00:00"))
+      self.assertEqual(published_at, observed_at)
+      for index, call in enumerate(harness.connection.publish_once.await_args_list):
+        self.assertEqual(call.kwargs["subject"], _EXPECTED_SUBJECT)
+        self.assertEqual(call.kwargs["message_id"], payloads[index]["eventId"])
+      self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
+
+  async def test_xmpp_activity_reporting_maps_transitions(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    # White-box test of the composition's own reporting rule (AGENTS.md, module boundaries).
+    report = harness.coordinator._report_xmpp_state  # pyright: ignore[reportPrivateUsage]
+    report(StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())))
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
+    report(StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(_epoch())))
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
+    report(StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True))
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.RECONNECTING)
+    report(StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=False))
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
+
+  async def test_the_epoch_guards_fail_loudly_on_impossible_reports(self) -> None:
+    harness = _build_harness(self._storage_dir)
+    build = harness.coordinator._build_connection_event  # pyright: ignore[reportPrivateUsage]
+    observed = ObservedTransition(
+      received_at=datetime.now(UTC),
+      transition=StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True),
+    )
+    with self.assertRaises(RuntimeError):
+      build(observed)
+    established = ObservedTransition(
+      received_at=datetime.now(UTC),
+      transition=StreamTransition(state=ConnectionState.RESUMED),
+    )
+    with self.assertRaises(RuntimeError):
+      build(established)
+
+
+def _write_composition_config(storage_dir: Path, config_path: Path, port: int) -> None:
+  """Write the TOML the entry-point test loads through the real configuration parser."""
+  config_path.write_text(
+    "\n".join(
+      [
+        f'bridge_id = "{_BRIDGE_ID}"',
+        'initial_presence_mode = "BRIDGE"',
+        "[xmpp]",
+        'jid = "bridge@xmpp.test"',
+        'password = "test-password"',
+        "[nats]",
+        'servers = ["nats://127.0.0.1:4222"]',
+        'expected_stream = "evt-stream"',
+        "[storage]",
+        f'state_dir = "{storage_dir}"',
+        "[probe]",
+        'listen_address = "127.0.0.1"',
+        f"listen_port = {port}",
+      ]
+    )
+    + "\n",
+    encoding="utf-8",
+  )
+
+
+class MainEntryPointTest(unittest.TestCase):
+  """The installed command's entry point: exit codes and the composed run, driven in-process."""
+
+  def setUp(self) -> None:
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self._dir = Path(tmp.name)
+    self._storage_dir = self._dir / "omemo"
+    self._port = _free_port()
+    self._config_path = self._dir / "config.toml"
+    _write_composition_config(self._storage_dir, self._config_path, self._port)
+
+  def test_unusable_configuration_exits_non_zero_without_starting_anything(self) -> None:
+    with mock.patch.dict(os.environ, {"XAB_CONFIG": str(self._dir / "missing.toml")}):
+      with self.assertRaises(SystemExit) as caught:
+        main()
+    self.assertEqual(caught.exception.code, 1)
+
+  def test_main_composes_the_bridge_and_stops_on_sigint(self) -> None:
+    """The real entry point runs the whole composition and exits 0 after a real SIGINT.
+
+    The wrapper classes are replaced at their seams (AGENTS.md, "Mock hygiene"): main composes
+    strictly above the XMPP and NATS wrapper seams, and no broker or XMPP server can run
+    hermetically inside this unit test. The real probe listener, storage, publisher, and
+    coordinator all run.
+    """
+    epoch = _epoch()
+    established = threading.Event()
+
+    async def connect_side_effect(timeout_seconds: float = 30.0) -> SessionInfo:
+      established.set()
+      # The composition root's callback arrives through the constructor; invoking it here (on the
+      # loop, inside the awaited connect) exercises the real enqueue path end to end.
+      callback = xmpp_cls.call_args.kwargs["on_stream_transition"]
+      callback(StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch)))
+      return _session(epoch)
+
+    xmpp_cls = cast("MagicMock", create_autospec(XmppClient))
+    xmpp_cls.return_value.connect.side_effect = connect_side_effect
+    nats_cls = cast("MagicMock", create_autospec(NatsConnection))
+    nats_cls.return_value.validate_expected_stream.return_value = StreamValidationOutcome.valid()
+    nats_cls.return_value.publish_once.return_value = _confirmed_attempt()
+    nats_cls.return_value.wait_publishable.return_value = None
+
+    def interrupt_once_established() -> None:
+      self.assertTrue(established.wait(5.0), "the composed bridge never established its XMPP session")
+      time.sleep(0.2)
+      os.kill(os.getpid(), signal.SIGINT)
+
+    with (
+      mock.patch.dict(os.environ, {"XAB_CONFIG": str(self._config_path)}),
+      mock.patch("xmpp_api_bridge.main.XmppClient", xmpp_cls),
+      mock.patch("xmpp_api_bridge.main.NatsConnection", nats_cls),
+    ):
+      interrupter = threading.Thread(target=interrupt_once_established)
+      interrupter.start()
+      try:
+        with self.assertRaises(SystemExit) as caught:
+          main()
+      finally:
+        interrupter.join(5.0)
+    self.assertEqual(caught.exception.code, 0)
+    xmpp_cls.return_value.disconnect.assert_awaited()
+    nats_cls.return_value.close.assert_awaited()
+    # The composition root's callback fed the real drain: the boundary event plus the transition.
+    payloads = [
+      json.loads(cast("bytes", call.kwargs["payload"])) for call in nats_cls.return_value.publish_once.await_args_list
+    ]
+    self.assertEqual(
+      [payload["connection"]["state"] for payload in payloads],
+      ["CONNECTED", "RESUMED"],
+    )
+    # The probe listener stopped serving and the storage lock was released for the next process.
+    refused = False
+    try:
+      with socket.create_connection(("127.0.0.1", self._port), timeout=0.5):
+        pass
+    except OSError:
+      refused = True
+    self.assertTrue(refused, "the probe listener is still serving after the process returned")
+
+    async def reopen_storage() -> None:
+      storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+      await storage.close()
+
+    asyncio.run(reopen_storage())
+
+  def test_signal_handling_degrades_outside_the_main_thread(self) -> None:
+    """Loop signal handling needs the main thread; the helper degrades instead of failing.
+
+    White-box test of the composition root's own helper (AGENTS.md, module boundaries): a worker
+    thread's loop refuses signal handlers, and the context manager must still yield.
+    """
+    yielded = threading.Event()
+
+    def runner() -> None:
+      async def scenario() -> None:
+        # pyright: ignore[reportPrivateUsage] - white-box test, see the docstring
+        with _signal_handlers(lambda: None):
+          yielded.set()
+
+      asyncio.run(scenario())
+
+    thread = threading.Thread(target=runner)
+    thread.start()
+    thread.join(5.0)
+    self.assertFalse(thread.is_alive(), "the signal-handler helper wedged outside the main thread")
+    self.assertTrue(yielded.is_set())
+
+
+def _cleanup_tree(path: Path) -> None:
+  """Remove a temporary tree a test created; missing trees are fine for cleanup."""
+  shutil.rmtree(path, ignore_errors=True)
+
+
+class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
+  """``run_bridge`` maps the fatal coordinator outcomes onto the non-zero process exit code."""
+
+  async def asyncSetUp(self) -> None:
+    self._config_dir = tempfile.mkdtemp()
+    self.addCleanup(_cleanup_tree, Path(self._config_dir))
+    self._storage_dir = Path(tempfile.mkdtemp()) / "omemo"
+    self.addCleanup(_cleanup_tree, self._storage_dir.parent)
+    self._port = _free_port()
+    self._config_path = Path(self._config_dir) / "config.toml"
+    _write_composition_config(self._storage_dir, self._config_path, self._port)
+    self._xmpp_cls = cast("MagicMock", create_autospec(XmppClient))
+    self._xmpp_cls.return_value.connect.return_value = _session(_epoch())
+    self._nats_cls = cast("MagicMock", create_autospec(NatsConnection))
+    self._nats_cls.return_value.validate_expected_stream.return_value = StreamValidationOutcome.valid()
+    self._nats_cls.return_value.publish_once.return_value = _confirmed_attempt()
+    self._nats_cls.return_value.wait_publishable.return_value = None
+
+  async def _run(self) -> int:
+    # Same seam justification as MainEntryPointTest: the composition root sits above both
+    # wrapper seams, and no broker or XMPP server can run hermetically inside a unit test.
+    with (
+      mock.patch.dict(os.environ, {"XAB_CONFIG": str(self._config_path)}),
+      mock.patch("xmpp_api_bridge.main.XmppClient", self._xmpp_cls),
+      mock.patch("xmpp_api_bridge.main.NatsConnection", self._nats_cls),
+    ):
+      return await run_bridge(load_config())
+
+  async def test_an_unexpected_startup_failure_exits_non_zero_after_the_full_shutdown(self) -> None:
+    # The first boundary's publication crashes unexpectedly: a bug escape, not a typed verdict.
+    self._nats_cls.return_value.publish_once.side_effect = RuntimeError("bug escape in the publication path")
+    self.assertEqual(await self._run(), 1)
+    self._xmpp_cls.return_value.disconnect.assert_awaited()
+    self._nats_cls.return_value.close.assert_awaited()
+
+  async def test_a_fatal_bind_failure_exits_non_zero(self) -> None:
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+      blocker.bind(("127.0.0.1", self._port))
+      blocker.listen(1)
+      self.assertEqual(await self._run(), 1)
+    finally:
+      blocker.close()
+    self._nats_cls.return_value.connect.assert_not_awaited()
