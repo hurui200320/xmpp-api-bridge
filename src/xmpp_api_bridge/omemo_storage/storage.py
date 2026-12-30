@@ -83,7 +83,10 @@ All blocking filesystem work runs on worker threads through ``asyncio.to_thread`
 loop; only paths and pure JSON data cross that boundary, never live slixmpp objects. Concurrent stores of
 different keys are independent and each individually atomic. Concurrent stores of the same key are individually
 atomic full-value replacements, so the committed state is never torn; the last completed replacement wins, and
-ordering across keys is the event-publication layer's responsibility, not the storage's.
+ordering across keys is the event-publication layer's responsibility, not the storage's. A worker thread cannot
+be stopped by the caller's cancellation, so ``open`` owns the cancelled-open contract: a cancellation while the
+open is in flight joins the worker, releases the lock the worker acquired, and re-raises (``_release_cancelled_open``).
+A cancelled open therefore leaves the directory lockable and leaks no descriptor, exactly like a failed open.
 
 Public API: ``OmemoStorage``, ``OmemoStorageError``, ``OmemoStorageStateError``, and
 ``OmemoStorageUnavailableError``.
@@ -488,6 +491,38 @@ def _open_state(state_dir: Path) -> int:
   return lock_fd
 
 
+async def _release_cancelled_open(thread_task: asyncio.Task[int]) -> None:
+  """Collect a cancelled open's worker outcome and release the lock the worker acquired.
+
+  The worker thread cannot be stopped (module docstring, Concurrency): it still creates and locks the state
+  directory after the caller's cancellation, and the cancelled await discards its result, so the descriptor,
+  and with it the exclusive lock, would stay held for the remaining process lifetime. The join absorbs further
+  cancellations until the worker finishes (the same retry pattern as the supervision stop, xmpp/keepalive.py)
+  and then releases the acquired lock; the unlock and the descriptor close are non-blocking syscalls, so they
+  run inline. An open that failed on the worker already released its own lock (``_open_state``), and only its
+  exception is collected (and logged) here; the caller re-raises its cancellation afterwards.
+  """
+  while not thread_task.done():
+    try:
+      await asyncio.shield(thread_task)
+    except asyncio.CancelledError:
+      # A further cancellation during the join is absorbed: the join must complete so the acquired lock is
+      # released either way.
+      pass
+    except Exception:
+      # The open failed on the worker while the cancellation was being handled; the outcome is collected
+      # below through exception() instead of replacing the caller's cancellation.
+      break
+  # The task cannot be cancelled: the shield keeps the caller's cancellations away from it, and this helper
+  # holds its only reference.
+  error = thread_task.exception()
+  if error is not None:
+    _LOGGER.error("the OMEMO storage open failed while the open was being cancelled: %s", error)
+    return
+  with contextlib.suppress(OSError):
+    _release_lock(thread_task.result())
+
+
 class OmemoStorage(Storage):
   """Durable file-backed implementation of the library-declared ``omemo.storage.Storage`` interface.
 
@@ -509,9 +544,20 @@ class OmemoStorage(Storage):
 
   @classmethod
   async def open(cls, config: StorageConfig) -> OmemoStorage:
-    """Create or recover the state directory and take the mandatory exclusive lock (40-Health-Probe.md)."""
+    """Create or recover the state directory and take the mandatory exclusive lock (40-Health-Probe.md).
+
+    Cancellation-safe (module docstring, Concurrency): the filesystem work runs on a worker thread the
+    caller's cancellation cannot stop, so a cancelled open joins the worker and releases the lock the
+    worker acquired (``_release_cancelled_open``) instead of leaking the descriptor and leaving the
+    directory locked for the remaining process lifetime.
+    """
     state_dir = Path(config.state_dir)
-    lock_fd = await asyncio.to_thread(_open_state, state_dir)
+    thread_task = asyncio.create_task(asyncio.to_thread(_open_state, state_dir))
+    try:
+      lock_fd = await asyncio.shield(thread_task)
+    except asyncio.CancelledError:
+      await _release_cancelled_open(thread_task)
+      raise
     _LOGGER.debug("OMEMO storage opened and locked at %s", state_dir)
     return cls(state_dir, lock_fd)
 

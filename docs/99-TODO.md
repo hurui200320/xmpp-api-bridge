@@ -296,7 +296,17 @@ run-to-run gap). The third review round's fixes (issue #17 review) made the loss
 enqueue-owned, moved the XMPP activity report to observation time (the composition root's
 callback), and consolidated the drain-failure classification into the shutdown sequence's final
 check; the counted lines shifted negligibly, re-measuring 71.59%, and the threshold stays at 71.5%
-(the same reasoning).
+(the same reasoning). The PR review's verification round (issue #17 review) confirmed and fixed
+five review findings: the composition now reports the first XMPP connection attempt's in-flight
+`RECONNECTING` state and its typed outcome (docs/30-NATS-RPC.md, `BridgeStatus.xmppState`), the
+loss-period coalescing count rides on the establishment observation that ends its period and an
+unresolved period's still-pending count is reported at the drain's exits, the terminal ingestion
+paths isolate the XMPP teardown behind `_close_quietly`, and a cancelled storage open joins its
+worker and releases the lock the worker acquired (omemo_storage's cancelled-open contract) — the
+activity-state window, the drain-exit flushes, and the cancelled-open join have no real-server
+driver and stay unit-covered — re-measuring 71.15%, and the threshold moved to 70.9% (the
+measured total minus the observed run-to-run gap of the environment-dependent disconnect-reason
+classification; the same unit-locked pattern as the previous moves).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

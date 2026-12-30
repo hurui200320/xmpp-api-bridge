@@ -20,6 +20,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -42,6 +43,7 @@ from xmpp_api_bridge.omemo_storage import (
 from xmpp_api_bridge.omemo_storage.storage import (  # pyright: ignore[reportPrivateUsage]
   _LOCK_FILE_NAME,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
   _TEMP_FILE_PREFIX,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+  _open_state,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
   _value_file_name,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
 )
 
@@ -497,6 +499,47 @@ class LockLifecycleTest(_StorageTestCase):
       with self.assertRaises(OmemoStorageUnavailableError):
         await OmemoStorage.open(self._config())
     # The failed open must not leak its descriptor or keep the lock: normal opening still works afterwards.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
+  async def test_a_cancelled_open_releases_the_lock_it_acquired(self) -> None:
+    """A cancelled open leaves a lockable directory and no leaked descriptor (module docstring, Concurrency).
+
+    The worker thread cannot be stopped: after the caller's cancellation it still creates and locks the
+    state directory, and the cancelled await discards its result. The gate below makes the window
+    deterministic: only the worker's scheduling is controlled, while the real ``_open_state`` runs for real
+    on the worker once the test releases it, so no filesystem behavior is substituted. The patch target is
+    the executor seam (outside the AGENTS.md mock allow-list), justified here like the fault injections above.
+    """
+    entered = threading.Event()
+    proceed = threading.Event()
+    real_to_thread = asyncio.to_thread
+
+    async def gated_to_thread(func: Callable[..., int], /, *args: Path) -> int:
+      if func is _open_state:
+
+        def gated_open(state_dir: Path) -> int:
+          entered.set()
+          assert proceed.wait(5.0), "the gated open was never released by the test"
+          return func(state_dir)
+
+        return await real_to_thread(gated_open, *args)
+      return await real_to_thread(func, *args)
+
+    with mock.patch("asyncio.to_thread", gated_to_thread):
+      open_task = asyncio.create_task(OmemoStorage.open(self._config()))
+      deadline = asyncio.get_running_loop().time() + 5.0
+      while not entered.is_set():
+        self.assertLess(asyncio.get_running_loop().time(), deadline, "the gated open never started")
+        await asyncio.sleep(0.01)
+      open_task.cancel()
+      await asyncio.sleep(0)  # the cancellation handler starts and joins the gated worker
+      open_task.cancel()  # a further cancellation during the join is absorbed (the join retry)
+      proceed.set()
+      with self.assertRaises(asyncio.CancelledError):
+        await open_task
+    # The lock was released: the directory can be opened and locked again, so the cancelled open left no
+    # held flock and no leaked descriptor behind.
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", 1)
 

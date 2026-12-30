@@ -314,7 +314,11 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (200, _UP_BODY))
         self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
       finally:
-        os.kill(os.getpid(), signal.SIGINT)
+        # The signal is sent only while the composed run is still active: a task that already
+        # finished restored the platform default handler, and a signal now would raise
+        # KeyboardInterrupt in the test runner instead of failing the assertions below.
+        if not task.done():
+          os.kill(os.getpid(), signal.SIGINT)
       self.assertEqual(await task, 0, "the graceful SIGINT stop must exit with code 0")
       await self._assert_stopped_cleanly(config)
     # The per-test stream is deleted now; releasing the test's own collaborators is next, and the
@@ -342,7 +346,11 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh[0]["streamEpoch"], epoch, "the loss must not select a new epoch")
         self.assertNotEqual(fresh[1]["streamEpoch"], epoch, "the fresh stream must allocate a new epoch")
       finally:
-        os.kill(os.getpid(), signal.SIGINT)
+        # The signal is sent only while the composed run is still active: a task that already
+        # finished restored the platform default handler, and a signal now would raise
+        # KeyboardInterrupt in the test runner instead of failing the assertions below.
+        if not task.done():
+          os.kill(os.getpid(), signal.SIGINT)
       self.assertEqual(await task, 0, "the graceful SIGINT stop must exit with code 0")
       await self._assert_stopped_cleanly(config)
     await self._release_test_collaborators(relay)

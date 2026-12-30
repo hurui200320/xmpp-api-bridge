@@ -18,7 +18,8 @@ owns it:
 - the first PubAck for an XMPP stream boundary (``mark_first_boundary_confirmed``, called by the publication
   layer);
 - XMPP transport activity (``set_xmpp_state``, called by the composition root's transition callback at
-  observation time and by the application coordinator's own lifecycle transitions; the wrapper reports no
+  observation time and by the application coordinator's own lifecycle transitions (the first connection
+  attempt's start and its typed outcome included); the wrapper reports no
   transition for a wrapper-initiated teardown); tracked for diagnostics and the
   future ``status.get`` RPC, but never readiness-affecting;
 - the process-lifetime terminal latches: ``INGESTION_DELIVERY_FAILURE`` (definitive publication failure) and

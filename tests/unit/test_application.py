@@ -511,13 +511,45 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
     self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
     self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    # The typed connect failure ends the in-flight attempt: the activity state is back to
+    # DISCONNECTED (docs/30-NATS-RPC.md, BridgeStatus.xmppState).
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
     harness.coordinator.request_stop()
     await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_the_first_connect_attempt_reports_reconnecting_while_it_is_in_flight(self) -> None:
+    """The connection attempt is in flight while ``connect`` waits (docs/30, BridgeStatus.xmppState).
+
+    The composition reports RECONNECTING for the first connect's wait and DISCONNECTED after its
+    typed outcome; no transition can be observed during the wait itself (client.py's ownership
+    guard forwards stream events only for a session the wrapper owns), so the coordinator's own
+    lifecycle reports are the only activity-state source in that window.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def blocking_connect() -> SessionInfo:
+      entered.set()
+      await asyncio.Event().wait()  # never set: models the connect window
+      raise AssertionError("unreachable: the connect window is never ended by the test")
+
+    harness.xmpp.connect.side_effect = blocking_connect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      await self._wait_until(lambda: entered.is_set(), "the XMPP connect stage was never reached")
+      self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.RECONNECTING)
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
     await self._assert_stopped_cleanly(harness)
 
   async def test_first_boundary_publication_failure_enters_the_terminal_ingestion_path(self) -> None:
     harness = _build_harness(self._storage_dir)
     harness.connection.publish_once.return_value = _rejected_attempt()
+    # A teardown failure must not escalate the latched terminal mode into a fatal exit: the
+    # disconnect is isolated like the shutdown's own stage (``_close_quietly``).
+    harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
     run_task = asyncio.create_task(harness.coordinator.run())
     await self._wait_until(
       lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
@@ -542,17 +574,32 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
     harness.connection.publish_once.return_value = _rejected_attempt()
-    harness.report_transition(
-      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    )
-    await self._wait_until(
-      lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
-      "the definitive publication failure never latched",
-    )
+    # A teardown failure must not escalate the latched terminal mode into a fatal exit (the
+    # disconnect is isolated like the shutdown's own stage), and the loss period the failing
+    # event belongs to never reaches an establishment, so its folded stream ends are reported at
+    # the drain's exit (docs/20-NATS-Producer.md, coalescing rule).
+    harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the first observation is queued, the second is folded into
+      # its loss period, and no establishment ever follows before the drain ends.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      await self._wait_until(
+        lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
+        "the definitive publication failure never latched",
+      )
+
+      def drain_ended() -> bool:
+        drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+        return drain is not None and drain.done()
+
+      await self._wait_until(drain_ended, "the drain never ended on the terminal failure")
     harness.xmpp.disconnect.assert_awaited()
     self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
     self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
     self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
@@ -711,13 +758,23 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """A closed publisher ends the drain with the typed non-terminal failure, without an attempt.
 
     White-box: one drain pass drives the scenario directly, with no live startup drain competing
-    for the inbox.
+    for the inbox. The observation's loss period never reaches an establishment either, so the
+    drain's exit reports its folded stream ends (docs/20-NATS-Producer.md, coalescing rule); the
+    epoch seed stands in for the startup's establishment report the real drain always follows.
     """
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
-    harness.report_transition(StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())))
-    await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    harness.coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the first observation is queued, the second is folded into
+      # its loss period, and no establishment ever follows before the closed publisher ends the
+      # drain.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
+    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_a_failing_xmpp_disconnect_does_not_wedge_the_shutdown(self) -> None:
@@ -997,6 +1054,30 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     observed = await inbox.get()
     self.assertIs(observed.transition, lost)
 
+  async def test_the_inbox_attributes_coalesced_counts_to_their_own_loss_period(self) -> None:
+    """The folded stream ends ride on the observation that ends their period (docs/20).
+
+    A later period's coalescing, which can accumulate while the drain is still suspended on an
+    earlier observation, is never attributed to the earlier period's summary: each establishment
+    carries exactly the attempts folded into the period it ends.
+    """
+    inbox = TransitionInbox()
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True)
+    resumed1 = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    resumed2 = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    inbox.enqueue(lost)  # period 1 opens
+    inbox.enqueue(lost)  # folded into period 1
+    inbox.enqueue(resumed1)  # period 1 closes; its count rides on resumed1
+    inbox.enqueue(lost)  # period 2 opens
+    inbox.enqueue(lost)  # folded into period 2
+    inbox.enqueue(resumed2)  # period 2 closes; its count rides on resumed2
+    self.assertEqual((await inbox.get()).coalesced, 0)
+    self.assertEqual((await inbox.get()).coalesced, 1)
+    self.assertEqual((await inbox.get()).coalesced, 0)
+    self.assertEqual((await inbox.get()).coalesced, 1)
+    # Every period's count was snapshotted onto its own establishment: nothing stays pending.
+    self.assertEqual(inbox.take_coalesced_count(), 0)
+
   async def test_getting_an_establishment_keeps_a_queued_loss_period_open(self) -> None:
     """The loss-period marker follows the observation order, not the drain's progress (docs/20).
 
@@ -1050,6 +1131,32 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
         ["CONNECTED", "DISCONNECTED", "RESUMED"],
       )
       self.assertTrue(any("coalesced 2" in line for line in captured.output), captured.output)
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
+
+  async def test_the_drain_reports_a_loss_period_that_never_reaches_an_establishment(self) -> None:
+    """A still-open loss period's folded stream ends are reported at the drain's exits (docs/20).
+
+    The period's summary normally rides on the establishment that ends it; when the stop request
+    ends the drain first, the pending count is reported at the exit so the folded attempts stay
+    visible in the bridge's logs (docs/20-NATS-Producer.md, coalescing rule).
+    """
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      await self._wait_until(
+        lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+      )
+      lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
+      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+        # Enqueued without yielding: the first observation is queued, the second is folded into
+        # its loss period, and no establishment ever follows before the stop.
+        harness.report_transition(lost)
+        harness.report_transition(lost)
+        harness.coordinator.request_stop()
+        await run_task
+      self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
     finally:
       harness.coordinator.request_stop()
       await run_task
@@ -1161,12 +1268,21 @@ class MainEntryPointTest(unittest.TestCase):
     nats_cls.return_value.wait_publishable.return_value = None
 
     def interrupt_once_established() -> None:
-      # The signal is sent regardless of whether the session was established: a regression that
-      # never reaches the XMPP connect must end the composed run through the preemption path and
-      # fail the assertions below instead of hanging the suite on a run nobody stops. The
+      # The signal is sent only while the composed run is still active (main_done unset): after
+      # main() returned, the loop handlers were restored and the platform default would kill the
+      # test process on SIGTERM (or raise KeyboardInterrupt on SIGINT) instead of failing the
+      # assertions below. The 5s deadline keeps a never-established regression failing through
+      # the preemption path instead of hanging the suite on a run nobody stops; the
       # establishment fact itself is asserted on the main thread after the run returned.
-      established.wait(5.0)
+      deadline = time.monotonic() + 5.0
+      while not established.wait(0.1):
+        if main_done.is_set() or time.monotonic() >= deadline:
+          break
+      if main_done.is_set():
+        return
       time.sleep(0.2)
+      if main_done.is_set():
+        return
       os.kill(os.getpid(), sig)
 
     with (
@@ -1174,12 +1290,14 @@ class MainEntryPointTest(unittest.TestCase):
       mock.patch("xmpp_api_bridge.main.XmppClient", xmpp_cls),
       mock.patch("xmpp_api_bridge.main.NatsConnection", nats_cls),
     ):
+      main_done = threading.Event()
       interrupter = threading.Thread(target=interrupt_once_established)
       interrupter.start()
       try:
         with self.assertRaises(SystemExit) as caught:
           main()
       finally:
+        main_done.set()
         interrupter.join(5.0)
     self.assertTrue(established.is_set(), "the composed bridge never established its XMPP session")
     self.assertEqual(caught.exception.code, 0)
