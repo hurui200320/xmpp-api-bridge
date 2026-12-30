@@ -54,12 +54,18 @@ loss as readiness-unchanged, and liveness never depends on XMPP. Deliberately no
 exhausted recovery, either as process self-termination (the orchestrator's restart policy takes over) or as a
 terminal readiness latch with a new degraded reason. Both forms contradict the current readiness table and the
 liveness rules as written, so deciding requires updating 40-Health-Probe.md and 30-NATS-RPC.md first, plus
-configuration for the exhaustion criteria. The natural home is Phase 0.4 composition (issue #17, fatal-task-failure
-handling); the wrapper's typed transition callback already provides every signal such a policy needs (for example
-the time since the last successful re-establishment). The Phase 0.4.1 composition bounds one consequence of the
-retry loop in the meantime: the repeated stream ends of one loss period are coalesced into a single published
-`DISCONNECTED` (20-NATS-Producer.md, Unified Ingestion and Publication Order), so the loop can neither flood the
-event stream nor grow the ordered path's buffer without bound while publication is suspended.
+configuration for the exhaustion criteria; no phase owns the decision yet. The wrapper's typed transition callback
+already provides every signal such a policy needs (for example the time since the last successful re-establishment).
+The Phase 0.4.1 composition bounds one consequence of the retry loop in the meantime: the repeated stream ends of one
+loss period are coalesced into a single published `DISCONNECTED` (20-NATS-Producer.md, Unified Ingestion and Publication
+Order), so the loop can neither flood the event stream nor grow the ordered path's buffer without bound while
+publication is suspended. What remains unbounded is the flapping shape, a stream that is repeatedly established and
+lost again: every establishment transition is a fact that must be published as observed (20-NATS-Producer.md), and the
+transition inbox can neither block its non-blocking callback nor drop the observation, so only the escalation decision
+above, with its docs updates, can bound that growth. The review round that followed (issue #17 review) derived the
+shutdown drain join bound from the configured publication timeout, aligned the startup validation retry cadence with the
+wrapper's revalidation cadence, and recorded the real storage open in the startup-order assertion; the touched lines are
+integration-covered, re-measuring 71.63%, and the threshold stays at 71.5% (the same run-to-run-gap reasoning).
 
 ## Phase 2: MUC NATS Payload Surface
 

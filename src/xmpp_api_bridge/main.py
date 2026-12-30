@@ -105,6 +105,7 @@ def compose(config: BridgeConfig) -> ApplicationCoordinator:
     connection=connection,
     publisher=publisher,
     storage_config=config.storage,
+    publication=config.publication,
     open_storage=OmemoStorage.open,
     transitions=transitions,
   )

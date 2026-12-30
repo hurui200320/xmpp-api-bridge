@@ -14,8 +14,10 @@ belongs to the connection it was performed on: one that outlives its own connect
 after the replacement connection's availability transition (docs/20-NATS-Producer.md, Publication Failure,
 Readiness, and Recovery). The runtime-status owner cannot distinguish connections, so this gating lives here.
 
-Initial validation versus reconnection: the caller drives ``connect`` and then ``validate_expected_stream``
-so startup can fail fast on an unusable stream; after a reconnect or a client rebuild nobody is there to ask,
+Initial validation versus reconnection: the caller drives ``connect`` and then ``validate_expected_stream``, and
+the composition decides what the outcome means — a definitive stream deviation terminates the startup, while a
+non-definitive outcome is retried by the composition on a fixed cadence (docs/20-NATS-Producer.md, Publication
+Failure, Readiness, and Recovery). After a reconnect or a client rebuild nobody is there to ask,
 so the wrapper revalidates itself in a task. That task retries a failed or crashed validation on a bounded
 fixed cadence (``_REVALIDATION_RETRY_DELAY_SECONDS``) for as long as its connection is still the current one,
 so an operator-fixed cause recovers readiness without another transport transition; every failed attempt is

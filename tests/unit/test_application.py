@@ -37,6 +37,7 @@ from xmpp_api_bridge.application import (
   ApplicationFatalError,
   ObservedTransition,
   TransitionInbox,
+  _drain_join_bound,  # pyright: ignore[reportPrivateUsage] - white-box test
   xmpp_activity_state,
 )
 from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
@@ -177,7 +178,9 @@ def _build_harness(
   """Assemble one coordinator over the real probe listener, storage config, and publication path.
 
   The wrapper seams arrive as spec'd instance mocks (module docstring); the storage opener is the
-  real ``OmemoStorage.open`` unless a test substitutes a failing one at the same seam.
+  real ``OmemoStorage.open`` unless a test substitutes a failing one at the same seam, and both the
+  storage open and the wrapper calls are recorded on ``stage_order`` so the startup-order assertion
+  covers the real stage 2 as well.
   """
   resolved_epoch = epoch if epoch is not None else _epoch()
   resolved_port = port if port is not None else _free_port()
@@ -188,7 +191,8 @@ def _build_harness(
   connection.validate_expected_stream.return_value = StreamValidationOutcome.valid()
   connection.publish_once.return_value = _confirmed_attempt()
   connection.wait_publishable.return_value = None
-  publisher = EventPublisher(connection, _BRIDGE_ID, PublicationRetryConfig(), status)
+  publication = PublicationRetryConfig()
+  publisher = EventPublisher(connection, _BRIDGE_ID, publication, status)
   xmpp = cast("MagicMock", create_autospec(XmppClient, instance=True))
   xmpp.connect.return_value = _session(resolved_epoch)
   transitions: TransitionInbox = TransitionInbox()
@@ -197,6 +201,16 @@ def _build_harness(
   stage_order = MagicMock(spec=object)
   stage_order.attach_mock(connection, "connection")
   stage_order.attach_mock(xmpp, "xmpp")
+  # The storage open is a real collaborator, so its order entry rides on a spec'd async recorder
+  # whose side effect drives the real opener the coordinator received.
+  resolved_open_storage = open_storage if open_storage is not None else OmemoStorage.open
+
+  async def recorded_open_storage(config: StorageConfig) -> OmemoStorage:
+    return await resolved_open_storage(config)
+
+  storage_open = cast("MagicMock", create_autospec(recorded_open_storage))
+  storage_open.side_effect = recorded_open_storage
+  stage_order.attach_mock(storage_open, "storage_open")
   coordinator = ApplicationCoordinator(
     status=status,
     listener=listener,
@@ -204,7 +218,8 @@ def _build_harness(
     connection=connection,
     publisher=publisher,
     storage_config=StorageConfig(state_dir=str(storage_dir)),
-    open_storage=open_storage if open_storage is not None else OmemoStorage.open,
+    publication=publication,
+    open_storage=storage_open,
     transitions=transitions,
   )
   return _Harness(
@@ -269,14 +284,18 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(await _probe(harness.port, _HEALTH), (200, _UP_BODY))
       self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
       names = [str(call) for call in harness.stage_order.mock_calls]
+      # The recorder carries the real storage open next to the two wrapper mocks, so the documented
+      # storage-NATS-XMPP order (docs/40-Health-Probe.md, Listener and Lifecycle) is asserted here;
+      # the listener's stage-1 position is covered by the bind-failure test below.
       self.assertEqual(
-        names[:3],
+        [name.split("(")[0] for name in names[:4]],
         [
-          "call.connection.connect()",
-          "call.connection.validate_expected_stream()",
-          "call.xmpp.connect()",
+          "call.storage_open",
+          "call.connection.connect",
+          "call.connection.validate_expected_stream",
+          "call.xmpp.connect",
         ],
-        "the startup stages must run in the documented NATS-then-XMPP order",
+        "the startup stages must run in the documented order",
       )
       payloads = harness.published_payloads()
       self.assertEqual(len(payloads), 1)
@@ -785,7 +804,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_the_drain_join_fallback_cancels_a_stuck_attempt(self) -> None:
     harness, entered = await self._harness_with_stuck_second_attempt()
-    with mock.patch("xmpp_api_bridge.application._SHUTDOWN_DRAIN_JOIN_SECONDS", 0.2):
+    with mock.patch.object(harness.coordinator, "_shutdown_drain_join_seconds", 0.2):
       run_task = asyncio.create_task(harness.coordinator.run())
       await self._wait_until(
         lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed"
@@ -798,6 +817,17 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       # The bounded fallback cancels the stuck attempt instead of stalling the shutdown.
       await asyncio.wait_for(run_task, 3.0)
     await self._assert_stopped_cleanly(harness)
+
+  def test_the_drain_join_bound_tracks_the_configured_publication_timeout(self) -> None:
+    """The drain join bound covers one in-flight attempt at the configured per-attempt timeout.
+
+    A configured ``publication.timeout_seconds`` above the floor must never be truncated by the
+    shutdown join (application.py constants): the bound is the attempt timeout plus a margin, with
+    the floor keeping the wait above scheduling noise when a small timeout is configured.
+    """
+    self.assertEqual(_drain_join_bound(5.0), 10.0)
+    self.assertEqual(_drain_join_bound(600.0), 605.0)
+    self.assertEqual(_drain_join_bound(0.1), 10.0)
 
   async def test_a_cancelled_run_during_startup_cleans_the_wait_helpers(self) -> None:
     harness = _build_harness(self._storage_dir)

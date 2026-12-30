@@ -74,7 +74,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from xmpp_api_bridge.config import StorageConfig
+from xmpp_api_bridge.config import PublicationRetryConfig, StorageConfig
 from xmpp_api_bridge.events import ConnectionEvent, ConnectionState
 from xmpp_api_bridge.nats_io import (
   EventPublisher,
@@ -90,14 +90,23 @@ from xmpp_api_bridge.xmpp import StreamTransition, XmppClient, XmppClientError
 
 _LOGGER = logging.getLogger(__name__)
 
-# Upper bound for joining the drain task during shutdown. ``EventPublisher.close`` releases the
-# drain's publication-gate suspension, and its in-flight JetStream attempt is bounded by the
-# configured per-attempt timeout; the bound below covers that with margin, and a stall beyond it
-# (a wedged broker, or a pathologically long configured publication timeout) falls back to
-# cancelling the drain so shutdown completes either way. The abandoned event's result was
-# already uncertain during the attempt, and its stable Nats-Msg-Id protects a re-publication in
-# the replacement process (docs/20-NATS-Producer.md, Event Envelope and Identity).
-_SHUTDOWN_DRAIN_JOIN_SECONDS = 10.0
+# Upper bound for joining the drain task during shutdown (``_join_drain``). ``EventPublisher.close``
+# releases the drain's publication-gate suspension, so the only long pole left is the one in-flight
+# JetStream attempt, which is bounded by the configured per-attempt timeout
+# (``PublicationRetryConfig.timeout_seconds``): the bound below covers that attempt with a fixed
+# margin, and the floor keeps the wait above scheduling noise when a small timeout is configured. A
+# stall beyond the bound (a wedged broker) falls back to cancelling the drain so shutdown completes
+# either way; the abandoned event's result was already uncertain during the attempt, and its stable
+# Nats-Msg-Id protects a re-publication in the replacement process (docs/20-NATS-Producer.md, Event
+# Envelope and Identity).
+_MIN_SHUTDOWN_DRAIN_JOIN_SECONDS = 10.0
+_SHUTDOWN_DRAIN_JOIN_MARGIN_SECONDS = 5.0
+
+
+def _drain_join_bound(timeout_seconds: float) -> float:
+  """Derive the shutdown join bound from one attempt's configured timeout (constants above)."""
+  return max(_MIN_SHUTDOWN_DRAIN_JOIN_SECONDS, timeout_seconds + _SHUTDOWN_DRAIN_JOIN_MARGIN_SECONDS)
+
 
 # The stream-validation reasons that prove the deployed stream deviates from the documented event
 # stream (validation.py, validate_stream_facts): they latch the terminal startup failure. Every other
@@ -114,9 +123,11 @@ _DEFINITIVE_STREAM_FAILURES = frozenset(
 )
 
 # Cadence for retrying a non-definitive startup stream validation (module docstring, non-definitive
-# validations). Each failed attempt already costs up to the JetStream request timeout, so the cadence
-# adds little delay to a recovering broker while keeping the retry off the JetStream API's hot path.
-_STARTUP_VALIDATION_RETRY_SECONDS = 5.0
+# validations). It matches the wrapper's own post-reconnection revalidation cadence
+# (nats_io/connection.py, ``_REVALIDATION_RETRY_DELAY_SECONDS``): the same condition gets the same
+# cadence and therefore the same log profile, and each failed attempt already costs up to the
+# JetStream request timeout, so the retry stays off the JetStream API's hot path.
+_STARTUP_VALIDATION_RETRY_SECONDS = 30.0
 
 
 def xmpp_activity_state(transition: StreamTransition) -> XmppState:
@@ -252,6 +263,7 @@ class ApplicationCoordinator:
     connection: NatsConnection,
     publisher: EventPublisher,
     storage_config: StorageConfig,
+    publication: PublicationRetryConfig,
     open_storage: Callable[[StorageConfig], Awaitable[OmemoStorage]],
     transitions: TransitionInbox,
   ) -> None:
@@ -261,6 +273,9 @@ class ApplicationCoordinator:
     self._connection = connection
     self._publisher = publisher
     self._storage_config = storage_config
+    # The drain's shutdown join bound (``_join_drain``): derived from the publication retry config the
+    # publisher itself runs on, so the one in-flight attempt can always finish within the bound.
+    self._shutdown_drain_join_seconds = _drain_join_bound(publication.timeout_seconds)
     self._open_storage = open_storage
     self._transitions = transitions
     self._stop_event = asyncio.Event()
@@ -715,17 +730,18 @@ class ApplicationCoordinator:
       _LOGGER.exception("%s failed during shutdown; continuing the shutdown sequence", description)
 
   async def _join_drain(self) -> None:
-    """Join the drain task after the publisher closed; bounded, with a cancel fallback."""
+    """Join the drain task after the publisher closed; bounded by the derived join bound (``__init__``)."""
     drain = self._drain_task
     if drain is None or drain.done():
       return
     try:
-      await asyncio.wait_for(asyncio.shield(drain), _SHUTDOWN_DRAIN_JOIN_SECONDS)
+      await asyncio.wait_for(asyncio.shield(drain), self._shutdown_drain_join_seconds)
     except TimeoutError:
       # The in-flight attempt exceeded the bound: abandon it (its result was already uncertain
       # during the attempt) and cancel the drain so shutdown completes.
       _LOGGER.warning(
-        "the connection-event drain did not finish within %.1fs; cancelling it", _SHUTDOWN_DRAIN_JOIN_SECONDS
+        "the connection-event drain did not finish within %.1fs; cancelling it",
+        self._shutdown_drain_join_seconds,
       )
       drain.cancel()
       await asyncio.gather(drain, return_exceptions=True)
