@@ -183,8 +183,22 @@ class ApplicationCoordinator:
     shutdown — for an unexpected failure, and lets the documented fatal ``ProbeListenerError``
     propagate the same way; the caller maps either onto a non-zero process exit.
     """
-    await self._start_supervised()
-    await self._supervise()
+    try:
+      await self._start_supervised()
+      await self._supervise()
+    except asyncio.CancelledError:
+      # The caller's cancellation can land between the supervised stages — for example in
+      # ``_start_supervised``'s join of the cancelled stop-wait helper, after the startup had
+      # already created the drain but before ``_supervise`` took over its supervision. The
+      # no-abandoned-tasks rule owns the drain here: cancel and join it before the cancellation
+      # propagates; the started stages stay the caller's cleanup (the cancellation contracts of
+      # the two stages). Cancelling a finished or already-cancelling drain is a no-op, and the
+      # gather on done tasks completes without yielding.
+      drain = self._drain_task
+      if drain is not None:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+      raise
     await self.stop()
 
   def request_stop(self) -> None:
