@@ -55,6 +55,9 @@ from .xmpp_server import (
 _PROBE_READ_SECONDS = 2.0
 _STARTUP_SECONDS = 60.0
 _EVENT_WAIT_SECONDS = 90.0
+# The graceful stop's worst case (XMPP disconnect, bounded drain join, NATS drain) plus the
+# preempted-startup teardown; a stop that outlives the bound falls back to cancelling the task.
+_TEARDOWN_STOP_SECONDS = 30.0
 _HEALTH = b"/health"
 _READY = b"/ready"
 _UP_BODY = b'{"status":"UP"}'
@@ -112,6 +115,7 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self._nats_clients: list[Client] = []
     self._relays: list[TcpRelay] = []
     self._bridge_task: asyncio.Task[int] | None = None
+    self._coordinator: ApplicationCoordinator | None = None
     self._tmp = tempfile.TemporaryDirectory()
     self.addCleanup(self._tmp.cleanup)
     self._storage_dir = Path(self._tmp.name) / "omemo"
@@ -125,10 +129,27 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self._js = jetstream(admin)
 
   async def asyncTearDown(self) -> None:
+    # The composed process must not survive the test as leaked tasks: a run_bridge task that is
+    # still running is stopped through its coordinator's stop request (cancelling the task alone
+    # would skip the uniform teardown and leak the listener, the clients, and the storage lock),
+    # with the cancellation as the last-resort fallback after the bounded wait.
     if self._bridge_task is not None and not self._bridge_task.done():
-      self._bridge_task.cancel()
-      with contextlib.suppress(asyncio.CancelledError):
-        await self._bridge_task
+      if self._coordinator is not None:
+        self._coordinator.request_stop()
+      try:
+        await asyncio.wait_for(asyncio.shield(self._bridge_task), _TEARDOWN_STOP_SECONDS)
+      except TimeoutError:
+        self._bridge_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+          await self._bridge_task
+      except Exception:
+        # The composed run ended with an unexpected failure during the teardown; the task's
+        # outcome was retrieved by this await, and the test's own failure already reports it.
+        pass
+    elif self._bridge_task is not None:
+      # Retrieve a finished task's outcome so no exception stays unretrieved.
+      with contextlib.suppress(BaseException):
+        self._bridge_task.result()
     for relay in self._relays:
       await relay.close()
     for client in self._nats_clients:
@@ -189,6 +210,9 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     task = asyncio.create_task(run_bridge(config, compose=capturing_compose))
     self._bridge_task = task
     await self._wait_probe(config, _READY, 503)
+    # The probe listener only answers once compose constructed the coordinator, so the capture is
+    # populated by the time the first probe succeeded.
+    self._coordinator = captured[0]
     return task, config, relay, captured[0]
 
   async def _settle_server_caps(self, coordinator: ApplicationCoordinator) -> None:

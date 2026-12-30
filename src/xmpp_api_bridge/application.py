@@ -22,14 +22,20 @@ Behavioral contract:
 - A listener bind failure is fatal: the promised operational interface cannot be provided, the
   process logs and terminates (docs/40-Health-Probe.md, Listener and Lifecycle).
 - A typed failure after the listener is up — storage that cannot be opened or locked, a NATS
-  connection that cannot be established, a failed expected-stream validation, an XMPP session
-  that cannot be established, or a first boundary that failed definitively — latches its
-  documented terminal reason (``STARTUP_FAILURE``, or the publisher's own
-  ``INGESTION_DELIVERY_FAILURE``) and keeps the process alive: the probes answer
+  connection that cannot be established (the wrapper's typed ``NatsConnectError``), a definitive
+  expected-stream deviation, an XMPP session that cannot be established, or a first boundary that
+  failed definitively — latches its documented terminal reason (``STARTUP_FAILURE``, or the publisher's
+  own ``INGESTION_DELIVERY_FAILURE``) and keeps the process alive: the probes answer
   ``DOWN``/``NOT_READY`` until a stop request, and recovery is a new process
   (docs/40-Health-Probe.md, State Transitions). On the publication latch the coordinator also
   disconnects the XMPP client: the bridge must not keep reconnecting as though nothing happened
   (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+- A non-definitive startup stream validation is not a verdict about the deployed stream: an
+  unanswered or failed inspection and a missing connection are transport or JetStream-API conditions
+  (validation.py, ValidationFailureReason), so the startup retries them on a fixed cadence instead of
+  latching, keeping the documented startup probe answers (``AWAITING_FIRST_STREAM``, ``UP``) while the
+  condition persists (docs/40-Health-Probe.md, State Transitions, NATS_UNAVAILABLE row). The wait is
+  preempted by the stop request through the startup task's cancellation.
 - An unexpected failure of a supervised task is a bug escape: the full shutdown sequence runs,
   and the typed ``ApplicationFatalError`` makes the process exit non-zero so the orchestrator's
   restart policy takes over (issue #17, fatal-task-failure handling).
@@ -63,7 +69,13 @@ from datetime import UTC, datetime
 
 from xmpp_api_bridge.config import StorageConfig
 from xmpp_api_bridge.events import ConnectionEvent, ConnectionState
-from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection, PublicationFailure
+from xmpp_api_bridge.nats_io import (
+  EventPublisher,
+  NatsConnectError,
+  NatsConnection,
+  PublicationFailure,
+  ValidationFailureReason,
+)
 from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageError
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
 from xmpp_api_bridge.runtime_status import DegradedReason, RuntimeStatus, XmppState
@@ -79,6 +91,25 @@ _LOGGER = logging.getLogger(__name__)
 # already uncertain during the attempt, and its stable Nats-Msg-Id protects a re-publication in
 # the replacement process (docs/20-NATS-Producer.md, Event Envelope and Identity).
 _SHUTDOWN_DRAIN_JOIN_SECONDS = 10.0
+
+# The stream-validation reasons that prove the deployed stream deviates from the documented event
+# stream (validation.py, validate_stream_facts): they latch the terminal startup failure. Every other
+# reason — an unanswered or failed inspection, or no live connection — is a transport or JetStream-API
+# condition rather than a verdict (validation.py, ValidationFailureReason), so it is retried instead of
+# latched; an unknown future reason defaults to the non-latching side for the same reason.
+_DEFINITIVE_STREAM_FAILURES = frozenset(
+  {
+    ValidationFailureReason.MISSING,
+    ValidationFailureReason.SUBJECT_MISMATCH,
+    ValidationFailureReason.UNSUPPORTED_RETENTION,
+    ValidationFailureReason.UNSUPPORTED_STORAGE,
+  }
+)
+
+# Cadence for retrying a non-definitive startup stream validation (module docstring, non-definitive
+# validations). Each failed attempt already costs up to the JetStream request timeout, so the cadence
+# adds little delay to a recovering broker while keeping the retry off the JetStream API's hot path.
+_STARTUP_VALIDATION_RETRY_SECONDS = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,13 +192,20 @@ class ApplicationCoordinator:
     self._stop_event.set()
 
   async def stop(self) -> None:
-    """Run the ordered graceful shutdown; idempotent, and safe at every lifecycle point.
+    """Run the ordered graceful shutdown; idempotent, and driven by ``run``'s own lifecycle.
 
     The sequence serves the stop request, the fatal-task-failure path, and the preempted startup
     alike, so it tolerates every never-started stage: an XMPP client that never connected, a
     publisher with no drain, a connection that never handshook, a listener that never bound, and
     storage that never opened (module docstring, shutdown contract). The idempotence flag goes up
     before any await, so concurrent callers produce exactly one sequence.
+
+    The same flag bounds the method's safety: a concurrent or repeated ``stop()`` returns
+    immediately while the first sequence is still running, and a ``stop()`` that arrives during
+    startup runs its closes before the stages it should have torn down have started. External
+    callers must therefore use ``request_stop`` — which preempts a running startup through the
+    supervised wait — instead of calling ``stop()`` directly; ``run`` is the only production
+    driver, and the suites call ``stop()`` directly only at settled lifecycle points.
     """
     if self._stopped:
       return
@@ -208,6 +246,14 @@ class ApplicationCoordinator:
         await start_task
       except asyncio.CancelledError:
         pass
+      except Exception as exc:
+        # A bug escape during the cancellation cleanup must not skip the uniform shutdown: run it,
+        # then propagate the typed fatal error (module docstring, bug escapes). The documented fatal
+        # bind failure keeps its typed self.
+        await self.stop()
+        if isinstance(exc, ProbeListenerError):
+          raise exc
+        raise ApplicationFatalError("application startup failed unexpectedly") from exc
       return
     error = start_task.exception()
     if error is None:
@@ -232,8 +278,10 @@ class ApplicationCoordinator:
 
     A terminal failure latches its documented reason and returns: the process keeps serving
     probes DOWN until the stop request, and the uniform stop sequence releases whatever had
-    started. Exceptions outside the typed failure classes are bug escapes and propagate to the
-    fatal path instead of being mislabeled as operator-facing outcomes.
+    started. A non-definitive stream validation is not terminal: it retries on a fixed cadence
+    until a conclusive outcome arrives (``_validate_expected_stream``). Exceptions outside the
+    typed failure classes are bug escapes and propagate to the fatal path instead of being
+    mislabeled as operator-facing outcomes.
     """
     # Stage 2: local OMEMO storage recovery and the mandatory exclusive lock. The open runs on a
     # worker thread (omemo_storage's concurrency contract); a cancellation landing inside it
@@ -248,16 +296,15 @@ class ApplicationCoordinator:
     # Stage 3: NATS connect and expected-stream validation, fail fast at startup (docs/20 ...,
     # Publication Failure, Readiness, and Recovery). The connect retries an unreachable server or
     # a rejected handshake under the pinned policy, so a raise means a connection that can never
-    # be established; the wrapper deliberately exposes no nats-py types across its seam, so every
-    # exception here is that terminal outcome.
+    # be established; the wire seam classifies those transport verdicts into the typed
+    # ``NatsConnectError``, and every other exception propagates as a bug escape instead of being
+    # mislabeled as an operator-facing outcome.
     try:
       await self._connection.connect()
-    except Exception as exc:
-      self._enter_terminal_startup_failure(f"the NATS connection could not be established: {exc}")
+    except NatsConnectError as exc:
+      self._enter_terminal_startup_failure(str(exc))
       return
-    outcome = await self._connection.validate_expected_stream()
-    if not outcome.ok:
-      self._enter_terminal_startup_failure(f"the expected event stream failed validation: {outcome.detail}")
+    if not await self._validate_expected_stream():
       return
     # Stage 4: the XMPP session. The wrapper maps every establishment failure onto its typed
     # errors (the xmpp package docstring); other exception types are bug escapes and propagate.
@@ -294,6 +341,33 @@ class ApplicationCoordinator:
       return
     self._drain_task = asyncio.create_task(self._drain_transitions(), name="connection-event-drain")
 
+  async def _validate_expected_stream(self) -> bool:
+    """Drive the startup stream validation to a conclusive outcome (module docstring, stage 3).
+
+    Returns ``True`` when the expected stream validated and the startup may advance. Returns
+    ``False`` after a definitive deviation latched its terminal reason: the deployed stream is not
+    the documented event stream, and recovery requires correcting the cause and a new process
+    (docs/40-Health-Probe.md, State Transitions). A non-definitive outcome — an unanswered or failed
+    inspection, or no live connection — is a transport or JetStream-API condition rather than a
+    verdict about the stream (validation.py, ValidationFailureReason), so it is retried on a fixed
+    cadence until a conclusive outcome arrives; the probes keep answering the documented startup
+    state (``AWAITING_FIRST_STREAM``, ``UP``) while the retry runs, and the stop request preempts
+    the wait through the startup task's cancellation.
+    """
+    while True:
+      outcome = await self._connection.validate_expected_stream()
+      if outcome.ok:
+        return True
+      if outcome.reason in _DEFINITIVE_STREAM_FAILURES:
+        self._enter_terminal_startup_failure(f"the expected event stream failed validation: {outcome.detail}")
+        return False
+      _LOGGER.warning(
+        "the expected event stream is not validated yet (%s); retrying in %.0fs",
+        outcome.detail,
+        _STARTUP_VALIDATION_RETRY_SECONDS,
+      )
+      await asyncio.sleep(_STARTUP_VALIDATION_RETRY_SECONDS)
+
   def _enter_terminal_startup_failure(self, detail: str) -> None:
     """Latch ``STARTUP_FAILURE`` for the process lifetime and keep serving probes DOWN.
 
@@ -313,7 +387,9 @@ class ApplicationCoordinator:
     A drain that ended normally while the ingestion latch is set is the terminal publication
     failure: the process keeps serving probes DOWN until the stop request (module docstring).
     Every other drain end without a stop request is a bug escape: the uniform shutdown runs and
-    the typed fatal error propagates (issue #17, fatal-task-failure handling).
+    the typed fatal error propagates (issue #17, fatal-task-failure handling). A drain that dies
+    unexpectedly together with a stop request is re-classified by the shutdown sequence's final
+    check (``_stop_sequence``), which raises the typed fatal error after the full shutdown.
     """
     drain = self._drain_task
     if drain is None:
@@ -334,7 +410,9 @@ class ApplicationCoordinator:
     stop_wait.cancel()
     await asyncio.gather(stop_wait, return_exceptions=True)
     if self._stop_event.is_set():
-      # A stop request (with or without a concurrent drain end): the graceful shutdown owns it.
+      # A stop request (with or without a concurrent drain end): the graceful shutdown owns it. A
+      # concurrent drain death with an unexpected exception is re-classified by the shutdown
+      # sequence's final check instead of being swallowed here.
       return
     if drain.cancelled():
       # Nothing cancels the drain except the shutdown itself, which runs after this method: a
@@ -467,24 +545,48 @@ class ApplicationCoordinator:
     closes before the NATS connection (docs/20 ..., Unified Ingestion and Publication Order):
     the publisher's close is what releases callers suspended on the publication gate, so the
     drain joined next finishes its in-flight attempt or converts to the typed shutdown failure.
-    A failing disconnect must not wedge the shutdown — the wrapper's own teardown guarantees
-    complete the close regardless — so the remaining stages always run.
+    Every stage runs even when an earlier one failed (``_close_quietly``), and a drain that died
+    unexpectedly during the shutdown raises the typed fatal error after the full sequence
+    (module docstring, bug escapes).
     """
     self._status.mark_shutting_down()
     # The stop event doubles as the drain's wake-up: a drain suspended on an empty inbox returns
     # instead of waiting for the bounded join fallback below (the drain loop documents the
     # abandoned-observation rule).
     self._stop_event.set()
-    try:
-      await self._xmpp.disconnect()
-    except Exception:
-      _LOGGER.exception("XMPP disconnect failed during shutdown; continuing the shutdown sequence")
+    await self._close_quietly("XMPP disconnect", self._xmpp.disconnect)
+    # The wrapper's teardown restores its lifecycle state even when the close failed, so the
+    # reported activity state is accurate for the future status.get RPC (runtime_status.py).
+    self._status.set_xmpp_state(XmppState.DISCONNECTED)
     self._publisher.close()
     await self._join_drain()
-    await self._connection.close()
-    await self._listener.stop()
+    await self._close_quietly("NATS connection close", self._connection.close)
+    await self._close_quietly("probe listener stop", self._listener.stop)
     if self._storage is not None:
-      await self._storage.close()
+      await self._close_quietly("OMEMO storage close", self._storage.close)
+    # A drain that ended with an unexpected exception during the shutdown is a bug escape: the
+    # full sequence above completed, and the typed fatal error makes the process exit non-zero so
+    # the orchestrator's restart policy takes over (module docstring). A cancelled drain is the
+    # shutdown's own join fallback, not a bug, and a clean end (the stop wake-up or the
+    # publisher's typed shutdown failure) carries no exception to inspect.
+    drain = self._drain_task
+    if drain is not None and drain.done() and not drain.cancelled():
+      error = drain.exception()
+      if error is not None:
+        raise ApplicationFatalError("the connection-event drain failed during shutdown") from error
+
+  async def _close_quietly(self, description: str, close: Callable[[], Awaitable[None]]) -> None:
+    """Run one shutdown stage, isolating its failure so the remaining stages always run.
+
+    A failing stage must not wedge the shutdown (``_stop_sequence``): the collaborators' own
+    teardown guarantees still complete independently of this call, and the log keeps the failure
+    loud for the operator. A cancellation is not a stage failure and propagates, so a cancelled
+    shutdown keeps its outcome (``XmppClient.disconnect``, ``NatsConnection.close``).
+    """
+    try:
+      await close()
+    except Exception:
+      _LOGGER.exception("%s failed during shutdown; continuing the shutdown sequence", description)
 
   async def _join_drain(self) -> None:
     """Join the drain task after the publisher closed; bounded, with a cancel fallback."""
@@ -507,3 +609,8 @@ class ApplicationCoordinator:
       drain.cancel()
       await asyncio.gather(drain, return_exceptions=True)
       raise
+    except Exception:
+      # The drain died unexpectedly while the shutdown was joining it: a bug escape. Log it loudly
+      # and keep closing; the sequence's final check raises the typed fatal error after the full
+      # shutdown (module docstring, bug escapes).
+      _LOGGER.exception("the connection-event drain failed during shutdown")

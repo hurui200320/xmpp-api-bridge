@@ -131,9 +131,25 @@ class ConnectOptionsTest(unittest.IsolatedAsyncioTestCase):
     client_cls = cast("MagicMock", create_autospec(Client))
     client_cls.return_value = client
     with mock.patch.object(wire, "Client", client_cls):
-      with self.assertRaises(NatsError):
+      with self.assertRaises(wire.NatsConnectError) as caught:
         await _connect(_config())
     # A handshake error that aborts connect() leaves the transport to the caller; the seam must clean it up.
+    client.close.assert_awaited_once_with()
+    # The verdict is classified into the seam's typed error with the nats-py cause attached, so no
+    # nats-py type crosses the seam and the original failure stays diagnosable.
+    self.assertIs(caught.exception.__cause__, client.connect.side_effect)
+
+  async def test_a_non_transport_connect_failure_propagates_unclassified(self) -> None:
+    # An exception outside the transport-verdict classes (for example a programming defect surfacing
+    # from nats-py) is not an operator-facing outcome: it propagates unchanged as a bug escape, with
+    # the half-open transport still cleaned up.
+    client = _specd_client()
+    client.connect.side_effect = RuntimeError("nats-py API changed")
+    client_cls = cast("MagicMock", create_autospec(Client))
+    client_cls.return_value = client
+    with mock.patch.object(wire, "Client", client_cls):
+      with self.assertRaises(RuntimeError):
+        await _connect(_config())
     client.close.assert_awaited_once_with()
 
   async def test_a_cancelled_connect_closes_the_client_and_reraises(self) -> None:

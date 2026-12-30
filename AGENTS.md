@@ -154,12 +154,13 @@ underscore-prefixed names and package-internal entry points.
 - Minimal probe ownership: only the `probe/` package parses bounded HTTP requests and writes probe responses. It reads
   one typed runtime-status snapshot through a public provider interface; it does not call NATS, XMPP, business logic,
   OMEMO storage, or NATS/HTTP convenience operations to assemble its own readiness decision.
-- Constructor wiring: only the composition root (`main.py`, the `compose` function) creates the probe listener, opens
-  and locks the local
-  OMEMO storage, and constructs the storage backend, NATS client/wire wrappers, and the XMPP client wrapper
+- Constructor wiring: only the composition root (`main.py`, the `compose` function) creates the probe listener and
+  constructs the storage backend, NATS client/wire wrappers, and the XMPP client wrapper
   (`XmppClient`; the wrapper itself builds a fresh slixmpp client per connect, see the `src/xmpp_api_bridge/xmpp`
-  package docstring), injecting every collaborator into the application coordinator (`application.py`). Every other
-  component receives its collaborators through constructor parameters, never by
+  package docstring). It injects every collaborator, including the `OmemoStorage.open` opener, into the
+  application coordinator (`application.py`); the coordinator drives the actual storage open and lock during the
+  staged startup, because the listener must be up first (docs/40-Health-Probe.md, Listener and Lifecycle). Every
+  other component receives its collaborators through constructor parameters, never by
   acquiring them itself.
 - Underscore means internal: a leading underscore marks names that belong to their module or class
   (`self._connection`, module-private helpers). Other modules MUST NOT import or call them; sharing at package

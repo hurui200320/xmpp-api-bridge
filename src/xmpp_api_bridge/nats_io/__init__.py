@@ -6,7 +6,7 @@ or nats-py error types. This slice (issue #11) owns the connection lifecycle, th
 validation, the publication gate and rebuild, the ordered event publication (ConnectionEvent), and the
 runtime-status reporting for the conditions it owns; RPC subscriptions arrive with their own slices.
 
-Package-public names: ``NatsConnection``, ``EventPublisher``, ``PublicationFailure``,
+Package-public names: ``NatsConnection``, ``NatsConnectError``, ``EventPublisher``, ``PublicationFailure``,
 ``StreamValidationOutcome``, and ``ValidationFailureReason``. The ``wire``, ``validation``,
 ``connection``, and ``publish`` modules are package-internal: cross-package callers import only from
 ``xmpp_api_bridge.nats_io``; the white-box tests of this package may import the modules directly
@@ -16,9 +16,11 @@ Package-public names: ``NatsConnection``, ``EventPublisher``, ``PublicationFailu
 from xmpp_api_bridge.nats_io.connection import NatsConnection
 from xmpp_api_bridge.nats_io.publish import EventPublisher, PublicationFailure
 from xmpp_api_bridge.nats_io.validation import StreamValidationOutcome, ValidationFailureReason
+from xmpp_api_bridge.nats_io.wire import NatsConnectError
 
 __all__ = [
   "NatsConnection",
+  "NatsConnectError",
   "EventPublisher",
   "PublicationFailure",
   "StreamValidationOutcome",

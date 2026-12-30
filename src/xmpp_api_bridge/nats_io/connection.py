@@ -131,9 +131,12 @@ class NatsConnection:
     Under the pinned reconnection policy the wire seam's connect keeps retrying an unreachable server or a
     rejected handshake (the errors are reported through the error callback), so this call returns only once
     a server has accepted the connection; startup waits in its documented startup state meanwhile
-    (docs/40-Health-Probe.md, State Transitions). The runtime status is touched only after the connection is
-    established, and the connection-state callbacks are inert until then, so retry noise from a handshake
-    that has not completed cannot report a connection that was never made.
+    (docs/40-Health-Probe.md, State Transitions). A transport verdict that does escape surfaces as the
+    typed ``NatsConnectError`` (wire.connect); every other exception is a bug escape and propagates
+    unchanged, so callers can distinguish operator-facing failures from defects. The runtime status is
+    touched only after the connection is established, and the connection-state callbacks are inert until
+    then, so retry noise from a handshake that has not completed cannot report a connection that was never
+    made.
 
     The wrapper is single-use and one connect at a time: a concurrent, repeated, or post-close call raises
     RuntimeError, and a close that runs while the handshake is still in flight wins — the completed

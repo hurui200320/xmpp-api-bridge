@@ -36,7 +36,7 @@ from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatal
 from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
 from xmpp_api_bridge.events import ConnectionState
 from xmpp_api_bridge.main import _signal_handlers, main, run_bridge  # pyright: ignore[reportPrivateUsage] - white-box test
-from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection, wire
+from xmpp_api_bridge.nats_io import EventPublisher, NatsConnectError, NatsConnection, wire
 from xmpp_api_bridge.nats_io.validation import StreamValidationOutcome, ValidationFailureReason
 from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageUnavailableError
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
@@ -226,12 +226,15 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     The degraded reason after the stop is the caller's scenario's own (a latched terminal reason
     takes precedence over SHUTTING_DOWN, docs/40-Health-Probe.md), so this asserts only the
-    invariant every stop shares: readiness is withdrawn.
+    invariant every stop shares: readiness is withdrawn. The XMPP activity state is the
+    composition's own diagnostic bookkeeping: the wrapper reports no transition for its own
+    teardown, so the stop sequence must have recorded the disconnection.
     """
     harness.xmpp.disconnect.assert_awaited()
     harness.connection.close.assert_awaited()
     self.assertTrue(await _refused(harness.port), "the probe listener is still serving after shutdown")
     self.assertFalse(harness.status.snapshot().is_ready)
+    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
     storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
     await storage.close()
     await assert_quiescent(self)
@@ -325,7 +328,11 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_nats_connect_failure_latches_startup_failure(self) -> None:
     harness = _build_harness(self._storage_dir)
-    harness.connection.connect.side_effect = RuntimeError("no route to host")
+    # The wire seam classifies transport verdicts into its typed error; a non-retried handshake
+    # failure is one of them and latches the terminal startup failure.
+    harness.connection.connect.side_effect = NatsConnectError(
+      "the NATS connection could not be established: handshake aborted"
+    )
     run_task = asyncio.create_task(harness.coordinator.run())
     await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
     self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
@@ -333,6 +340,26 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
+
+  async def test_an_unexpected_nats_connect_failure_is_a_fatal_bug_escape(self) -> None:
+    """An exception outside the seam's transport-verdict classes propagates as a bug escape.
+
+    The wire seam classifies only nats-py transport verdicts into ``NatsConnectError``; a
+    programming defect (a library API change, a bug in the wrapper) must reach the fatal path —
+    the full shutdown, then a non-zero exit — instead of being mislabeled as an operator-facing
+    ``STARTUP_FAILURE`` latch (application.py, module docstring).
+    """
+    harness = _build_harness(self._storage_dir)
+    harness.connection.connect.side_effect = RuntimeError("nats-py API changed")
+    with self.assertRaises(ApplicationFatalError):
+      await harness.coordinator.run()
+    # The full shutdown ran before the error propagated, and nothing latched a terminal reason.
+    harness.connection.close.assert_awaited()
+    self.assertEqual(harness.degraded(), DegradedReason.SHUTTING_DOWN)
+    self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
 
   async def test_stream_validation_failure_latches_startup_failure(self) -> None:
     harness = _build_harness(self._storage_dir)
@@ -346,6 +373,69 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
+
+  async def test_a_non_definitive_stream_validation_failure_retries_without_latching(self) -> None:
+    """An unanswered inspection is a transport condition, not a stream verdict (C1; validation.py).
+
+    The startup retries a non-definitive validation on its cadence instead of latching, keeps the
+    documented startup probe answers while waiting, and proceeds once a validation succeeds.
+    """
+    harness = _build_harness(self._storage_dir)
+    outcomes = iter(
+      [
+        StreamValidationOutcome.invalid(
+          ValidationFailureReason.INSPECTION_UNAUTHORIZED,
+          "the stream-info request for stream 'evt-stream' went unanswered",
+        ),
+        StreamValidationOutcome.invalid(
+          ValidationFailureReason.INSPECTION_UNAUTHORIZED,
+          "the stream-info request for stream 'evt-stream' went unanswered",
+        ),
+        StreamValidationOutcome.valid(),
+      ]
+    )
+    harness.connection.validate_expected_stream.side_effect = lambda: next(outcomes)
+    with mock.patch("xmpp_api_bridge.application._STARTUP_VALIDATION_RETRY_SECONDS", 0.05):
+      run_task = asyncio.create_task(harness.coordinator.run())
+      try:
+        await self._wait_until(
+          lambda: harness.connection.validate_expected_stream.await_count >= 1, "the first validation never ran"
+        )
+        # While the non-definitive outcome is retried, the startup state stays UP / NOT_READY and
+        # the terminal reason is never latched (the answer is identical once the retry succeeds,
+        # because readiness stays unsatisfied without the Phase 0 RPC subscriptions).
+        self.assertEqual(await _probe(harness.port, _HEALTH), (200, _UP_BODY))
+        self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
+        self.assertIsNot(harness.degraded(), DegradedReason.STARTUP_FAILURE)
+        await self._wait_until(
+          lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the successful validation never completed"
+        )
+        self.assertGreaterEqual(harness.connection.validate_expected_stream.await_count, 3)
+      finally:
+        harness.coordinator.request_stop()
+        await run_task
+      await self._assert_stopped_cleanly(harness)
+
+  async def test_a_definitive_stream_validation_failure_after_a_retry_latches(self) -> None:
+    """A definitive deviation is terminal even when it follows non-definitive retries (C1)."""
+    harness = _build_harness(self._storage_dir)
+    outcomes = iter(
+      [
+        StreamValidationOutcome.invalid(
+          ValidationFailureReason.NOT_CONNECTED, "the wrapper is not connected; nothing was inspected or validated"
+        ),
+        StreamValidationOutcome.invalid(ValidationFailureReason.MISSING, "no stream named 'evt-stream' exists"),
+      ]
+    )
+    harness.connection.validate_expected_stream.side_effect = lambda: next(outcomes)
+    with mock.patch("xmpp_api_bridge.application._STARTUP_VALIDATION_RETRY_SECONDS", 0.05):
+      run_task = asyncio.create_task(harness.coordinator.run())
+      await self._wait_until(lambda: harness.degraded() is DegradedReason.STARTUP_FAILURE, "the latch never landed")
+      self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
+      harness.xmpp.connect.assert_not_awaited()
+      harness.coordinator.request_stop()
+      await run_task
+      await self._assert_stopped_cleanly(harness)
 
   async def test_xmpp_authentication_failure_latches_startup_failure(self) -> None:
     harness = _build_harness(self._storage_dir)
@@ -451,15 +541,46 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await storage.close()
     await assert_quiescent(self)
 
+  async def test_a_bug_escape_during_preempted_startup_cleanup_still_shuts_down(self) -> None:
+    """A cleanup failure of the cancelled startup must not skip the uniform shutdown (M2).
+
+    The stop request cancels the startup task; when the cancellation cleanup itself raises (a bug
+    escape in a stage's teardown), the uniform stop sequence still runs and the typed fatal error
+    propagates instead of the raw exception leaking past an unterminated process.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def connect_with_failing_cleanup() -> None:
+      entered.set()
+      try:
+        await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+      except asyncio.CancelledError:
+        raise RuntimeError("bug escape in the NATS connect cleanup") from None
+
+    harness.connection.connect.side_effect = connect_with_failing_cleanup
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    harness.coordinator.request_stop()
+    with self.assertRaises(ApplicationFatalError):
+      await run_task
+    # The full shutdown ran despite the cleanup bug escape: the started stages are released.
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
   async def test_a_publisher_closed_during_startup_is_a_bug_escape(self) -> None:
     """The non-terminal publication failure is unreachable at startup; it propagates fatally."""
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
     with self.assertRaises(ApplicationFatalError):
       await harness.coordinator.run()
-    # The session had been established before the publication, so the shutdown disconnected it.
-    harness.xmpp.disconnect.assert_awaited()
-    await assert_quiescent(self)
+    # The full shutdown ran: the session had been established before the publication, so it was
+    # disconnected, and the listener and the storage lock were released.
+    await self._assert_stopped_cleanly(harness)
 
   async def test_a_cancelled_drain_is_a_bug_escape(self) -> None:
     harness = _build_harness(self._storage_dir)
@@ -517,6 +638,66 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # The sequence continued past the failing disconnect and released every other dependency.
     harness.connection.close.assert_awaited()
     await self._assert_stopped_cleanly(harness)
+
+  async def test_a_failing_nats_close_does_not_wedge_the_shutdown(self) -> None:
+    """A failing closing stage must not skip the remaining stages (M3)."""
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed")
+    harness.connection.close.side_effect = RuntimeError("nats-py close machinery bug")
+    harness.coordinator.request_stop()
+    await run_task
+    # The sequence continued past the failing close and released the listener and the storage lock.
+    self.assertTrue(await _refused(harness.port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_drain_failure_during_shutdown_still_completes_and_exits_fatal(self) -> None:
+    """A drain bug escape racing the shutdown must not wedge or swallow the stop (M3).
+
+    The shutdown sequence runs to completion (every stage released) even though the drain died
+    with an unexpected exception while it was being joined, and the typed fatal error then makes
+    the process exit non-zero instead of reporting a graceful stop.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+    calls = {"count": 0}
+
+    async def publish_side_effect(**_kwargs: object) -> wire.PublishAttempt:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        return _confirmed_attempt()
+      entered.set()
+      # The attempt outlives the stop request's start, then dies as a bug escape: the join observes
+      # the exception and the sequence must continue instead of propagating it from the join.
+      await asyncio.sleep(0.2)
+      raise RuntimeError("bug escape in the publication path")
+
+    harness.connection.publish_once.side_effect = publish_side_effect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+    )
+    harness.transitions.put_nowait(
+      ObservedTransition(
+        received_at=datetime.now(UTC),
+        transition=StreamTransition(
+          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
+        ),
+      )
+    )
+    await self._wait_until(lambda: entered.is_set(), "the drain never entered the failing attempt")
+    harness.coordinator.request_stop()
+    with self.assertRaises(ApplicationFatalError):
+      await run_task
+    # The full shutdown completed before the fatal error propagated.
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
 
   async def _harness_with_stuck_second_attempt(self) -> tuple[_Harness, asyncio.Event]:
     """A running harness whose second publication attempt never returns (the join-fallback setup)."""
@@ -777,13 +958,22 @@ class MainEntryPointTest(unittest.TestCase):
         main()
     self.assertEqual(caught.exception.code, 1)
 
-  def test_main_composes_the_bridge_and_stops_on_sigint(self) -> None:
-    """The real entry point runs the whole composition and exits 0 after a real SIGINT.
+  def test_main_composes_the_bridge_and_stops_on_signals(self) -> None:
+    """The real entry point runs the whole composition and exits 0 after a real signal.
 
-    The wrapper classes are replaced at their seams (AGENTS.md, "Mock hygiene"): main composes
-    strictly above the XMPP and NATS wrapper seams, and no broker or XMPP server can run
-    hermetically inside this unit test. The real probe listener, storage, publisher, and
-    coordinator all run.
+    Both installed signals (SIGINT and SIGTERM) drive the same graceful stop through the
+    composition root's handlers (issue #17).
+    """
+    for sig in (signal.SIGINT, signal.SIGTERM):
+      with self.subTest(signal=sig.name):
+        self._composed_stop_exits_zero_after_signal(sig)
+
+  def _composed_stop_exits_zero_after_signal(self, sig: signal.Signals) -> None:
+    """One composed signal-stop run: the wrapper classes are replaced at their seams.
+
+    The seams are the declared ones (AGENTS.md, "Mock hygiene"): main composes strictly above the
+    XMPP and NATS wrapper seams, and no broker or XMPP server can run hermetically inside this
+    unit test. The real probe listener, storage, publisher, and coordinator all run.
     """
     epoch = _epoch()
     established = threading.Event()
@@ -806,7 +996,7 @@ class MainEntryPointTest(unittest.TestCase):
     def interrupt_once_established() -> None:
       self.assertTrue(established.wait(5.0), "the composed bridge never established its XMPP session")
       time.sleep(0.2)
-      os.kill(os.getpid(), signal.SIGINT)
+      os.kill(os.getpid(), sig)
 
     with (
       mock.patch.dict(os.environ, {"XAB_CONFIG": str(self._config_path)}),
@@ -908,6 +1098,10 @@ class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(await self._run(), 1)
     self._xmpp_cls.return_value.disconnect.assert_awaited()
     self._nats_cls.return_value.close.assert_awaited()
+    # The full shutdown released the listener and the storage lock for the next process.
+    self.assertTrue(await _refused(self._port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+    await storage.close()
 
   async def test_a_fatal_bind_failure_exits_non_zero(self) -> None:
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -918,3 +1112,4 @@ class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
     finally:
       blocker.close()
     self._nats_cls.return_value.connect.assert_not_awaited()
+    self.assertFalse(self._storage_dir.exists(), "the storage was opened despite the fatal bind failure")
