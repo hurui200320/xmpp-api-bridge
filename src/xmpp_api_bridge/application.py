@@ -13,8 +13,9 @@ owns what happens around those collaborators:
   Publication Order, Event Envelope and Identity); XMPP events are never derived from NATS
   callbacks;
 - the runtime-status conditions the composition owns: the storage-ready mark, the XMPP activity
-  state, and the terminal startup latch (runtime_status.py assigns every other condition to its
-  owning layer);
+  state (the composition root's transition callback reports it at observation time, and the
+  coordinator's own lifecycle transitions report theirs), and the terminal startup latch
+  (runtime_status.py assigns every other condition to its owning layer);
 - the shutdown and failure handling of issue #17.
 
 Behavioral contract:
@@ -52,9 +53,10 @@ Behavioral contract:
   that arrives during startup preempts it: the startup task is cancelled and the same uniform
   sequence tears down every stage that had started.
 
-The transition callback that the composition root registers on the XMPP wrapper only enqueues the
-observation: the callback contract (``StreamTransition``, values.py) forbids blocking and
-re-entering wrapper APIs. The inbox owns the observation time and the loss-period coalescing
+The transition callback that the composition root registers on the XMPP wrapper reports the XMPP
+activity state (a synchronous, non-blocking status setter, ``xmpp_activity_state`` below) and
+enqueues the observation: the callback contract (``StreamTransition``, values.py) forbids blocking
+and re-entering wrapper APIs. The inbox owns the observation time and the loss-period coalescing
 (``TransitionInbox`` below; docs/20-NATS-Producer.md, Unified Ingestion and Publication Order), and
 one drain task consumes it in arrival order, so the epoch bookkeeping and the ordered publication
 are serialized by construction.
@@ -62,8 +64,8 @@ are serialized by construction.
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event
 loop"); the wrapper callbacks already run there.
 
-Public API: ``ObservedTransition``, ``TransitionInbox``, ``ApplicationFatalError``, and
-``ApplicationCoordinator``.
+Public API: ``ObservedTransition``, ``TransitionInbox``, ``ApplicationFatalError``,
+``xmpp_activity_state``, and ``ApplicationCoordinator``.
 """
 
 import asyncio
@@ -117,6 +119,23 @@ _DEFINITIVE_STREAM_FAILURES = frozenset(
 _STARTUP_VALIDATION_RETRY_SECONDS = 5.0
 
 
+def xmpp_activity_state(transition: StreamTransition) -> XmppState:
+  """Map one reported stream transition onto the XMPP transport activity condition (runtime_status.py).
+
+  The composition root's transition callback reports the activity state at observation time
+  (``main.compose``): ``BridgeStatus.xmppState`` describes the transport as it is
+  (docs/30-NATS-RPC.md), so a publication-ordered report would go stale for as long as the ordered
+  path is suspended. The mapping exists for diagnostics and the future ``status.get`` RPC and never
+  affects readiness (docs/40-Health-Probe.md, State Transitions). Every stream end the wrapper
+  reports today carries a scheduled recovery (``StreamTransition``, values.py), so
+  ``RECONNECTING`` is the observed mapping; the plain-DISCONNECTED branch is the defensive mapping
+  for a report without one.
+  """
+  if transition.state is ConnectionState.DISCONNECTED:
+    return XmppState.RECONNECTING if transition.recovery_scheduled else XmppState.DISCONNECTED
+  return XmppState.CONNECTED
+
+
 @dataclass(frozen=True, slots=True)
 class ObservedTransition:
   """One XMPP stream transition with the moment it was observed.
@@ -139,10 +158,12 @@ class TransitionInbox:
   records the observation time and never waits; ``get`` is the drain's single consumption point,
   so the epoch bookkeeping and the ordered publication stay serialized by construction (module
   docstring). The queue holds every observation without dropping it, with one documented
-  exception (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order): while a
-  ``DISCONNECTED`` observation is queued or was the last one handed to the drain and no
-  establishment transition followed it, the observations describe one loss period, and a further
-  ``DISCONNECTED`` is coalesced into the pending one instead of being queued. The wrapper's
+  exception (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order): while the most
+  recent enqueued observation is a ``DISCONNECTED`` and no establishment transition has been
+  enqueued since, the observations describe one loss period, and a further ``DISCONNECTED`` is
+  coalesced into the pending one instead of being queued. The marker follows the observation order
+  alone and is not touched by ``get``, so handing an establishment to the drain while a
+  ``DISCONNECTED`` is still queued keeps the period open. The wrapper's
   recovery re-enters the transition path for every re-establishment attempt that dies before its
   session was established (keepalive.py), so without the coalescing a permanently failing
   recovery would queue and publish one loss event per attempt and grow the ordered path's buffer
@@ -189,10 +210,14 @@ class TransitionInbox:
     )
 
   async def get(self) -> ObservedTransition:
-    """Hand the oldest observation to the drain; the loss-period marker follows the handoff."""
-    observed = await self._queue.get()
-    self._loss_pending = observed.transition.state is ConnectionState.DISCONNECTED
-    return observed
+    """Hand the oldest observation to the drain.
+
+    ``_loss_pending`` is owned by ``enqueue`` and follows the observation order, not the drain's
+    progress: handing an establishment that was queued ahead of a pending ``DISCONNECTED`` must
+    keep the loss period open, or the period's next stream end would be queued as a duplicate
+    ``DISCONNECTED`` instead of being coalesced.
+    """
+    return await self._queue.get()
 
   def take_coalesced_count(self) -> int:
     """Return and reset how many redundant stream ends were coalesced since the previous call."""
@@ -346,11 +371,10 @@ class ApplicationCoordinator:
           raise
       except Exception as exc:
         # A bug escape during the cancellation cleanup must not skip the uniform shutdown: run it,
-        # then propagate the typed fatal error (module docstring, bug escapes). The documented fatal
-        # bind failure keeps its typed self.
+        # then propagate the typed fatal error (module docstring, bug escapes). The documented
+        # fatal bind failure never reaches this path: it completes the startup task before the
+        # wait returns, and the completed-task branch below re-raises it as its typed self.
         await self.stop()
-        if isinstance(exc, ProbeListenerError):
-          raise exc
         raise ApplicationFatalError("application startup failed unexpectedly") from exc
       return
     error = start_task.exception()
@@ -411,7 +435,13 @@ class ApplicationCoordinator:
     except XmppClientError as exc:
       self._enter_terminal_startup_failure(f"the XMPP session could not be established: {exc}")
       return
-    self._status.set_xmpp_state(XmppState.CONNECTED)
+    # The wrapper reports the first establishment through connect's return value, never through
+    # the transition callback (values.py). A transition of the just-established session can
+    # however be observed before this line runs (in the window between the wrapper's return and
+    # this resumption, the callback has already reported it), and that report is the newer
+    # observation: only the still-initial activity state is filled here.
+    if self._status.snapshot().xmpp_state is XmppState.DISCONNECTED:
+      self._status.set_xmpp_state(XmppState.CONNECTED)
     self._current_epoch = session.stream_epoch
     # Stage 5: the first stream boundary on the ordered path. Its PubAck ends the startup phase:
     # the publisher marks the confirmed boundary on the status owner (publish.py), which moves the
@@ -484,10 +514,10 @@ class ApplicationCoordinator:
 
     A drain that ended normally while the ingestion latch is set is the terminal publication
     failure: the process keeps serving probes DOWN until the stop request (module docstring).
-    Every other drain end without a stop request is a bug escape: the uniform shutdown runs and
-    the typed fatal error propagates (issue #17, fatal-task-failure handling). A drain that dies
-    unexpectedly together with a stop request is re-classified by the shutdown sequence's final
-    check (``_stop_sequence``), which raises the typed fatal error after the full shutdown.
+    Every other drain end without a stop request is a bug escape: the uniform shutdown runs, and
+    the shutdown sequence's final check raises the typed fatal error from the drain's exception
+    (issue #17, fatal-task-failure handling). A drain that dies unexpectedly together with a stop
+    request is classified by the same final check after the full shutdown.
     """
     drain = self._drain_task
     if drain is None:
@@ -528,8 +558,10 @@ class ApplicationCoordinator:
       # treating it as a bug escape keeps the classification total.
       await self.stop()
       raise ApplicationFatalError("the connection-event drain ended without a failure or a shutdown")
+    # A drain that died with an unexpected exception is a bug escape: the uniform stop sequence
+    # releases every stage, and its final check raises the typed fatal error from this exception
+    # (``_stop_sequence``), so this method adds no second classification of the same drain.
     await self.stop()
-    raise ApplicationFatalError("the connection-event drain failed unexpectedly") from error
 
   # The transition drain: the composition's event-production path.
 
@@ -580,7 +612,6 @@ class ApplicationCoordinator:
             coalesced,
           )
       event = self._build_connection_event(observed)
-      self._report_xmpp_state(observed.transition)
       try:
         await self._publisher.publish(event)
       except PublicationFailure as failure:
@@ -628,21 +659,6 @@ class ApplicationCoordinator:
       received_at=observed.received_at,
     )
 
-  def _report_xmpp_state(self, transition: StreamTransition) -> None:
-    """Report the XMPP transport activity condition the composition owns (runtime_status.py).
-
-    XMPP activity never affects readiness (docs/40-Health-Probe.md, State Transitions); the
-    mapping exists for diagnostics and the future status.get RPC. Every stream end the wrapper
-    reports today carries a scheduled recovery (``StreamTransition``, values.py), so
-    ``RECONNECTING`` is the observed mapping; the plain-DISCONNECTED branch is the defensive
-    mapping for a report without one.
-    """
-    if transition.state is ConnectionState.DISCONNECTED:
-      state = XmppState.RECONNECTING if transition.recovery_scheduled else XmppState.DISCONNECTED
-    else:
-      state = XmppState.CONNECTED
-    self._status.set_xmpp_state(state)
-
   # Shutdown.
 
   async def _stop_sequence(self) -> None:
@@ -655,8 +671,8 @@ class ApplicationCoordinator:
     the publisher's close is what releases callers suspended on the publication gate, so the
     drain joined next finishes its in-flight attempt or converts to the typed shutdown failure.
     Every stage runs even when an earlier one failed (``_close_quietly``), and a drain that died
-    unexpectedly during the shutdown raises the typed fatal error after the full sequence
-    (module docstring, bug escapes).
+    with an unexpected exception (before the shutdown began or while it was being joined) raises
+    the typed fatal error after the full sequence (module docstring, bug escapes).
     """
     self._status.mark_shutting_down()
     # The stop event doubles as the drain's wake-up: a drain suspended on an empty inbox returns
@@ -673,16 +689,17 @@ class ApplicationCoordinator:
     await self._close_quietly("probe listener stop", self._listener.stop)
     if self._storage is not None:
       await self._close_quietly("OMEMO storage close", self._storage.close)
-    # A drain that ended with an unexpected exception during the shutdown is a bug escape: the
-    # full sequence above completed, and the typed fatal error makes the process exit non-zero so
-    # the orchestrator's restart policy takes over (module docstring). A cancelled drain is the
-    # shutdown's own join fallback, not a bug, and a clean end (the stop wake-up or the
-    # publisher's typed shutdown failure) carries no exception to inspect.
+    # A drain that ended with an unexpected exception is a bug escape, whether it died before the
+    # shutdown began (classified here on the caller's behalf, ``_supervise``) or while the
+    # shutdown was joining it: the full sequence above completed, and the typed fatal error makes
+    # the process exit non-zero so the orchestrator's restart policy takes over (module docstring).
+    # A cancelled drain is the shutdown's own join fallback, not a bug, and a clean end (the stop
+    # wake-up or the publisher's typed shutdown failure) carries no exception to inspect.
     drain = self._drain_task
     if drain is not None and drain.done() and not drain.cancelled():
       error = drain.exception()
       if error is not None:
-        raise ApplicationFatalError("the connection-event drain failed during shutdown") from error
+        raise ApplicationFatalError("the connection-event drain failed unexpectedly") from error
 
   async def _close_quietly(self, description: str, close: Callable[[], Awaitable[None]]) -> None:
     """Run one shutdown stage, isolating its failure so the remaining stages always run.

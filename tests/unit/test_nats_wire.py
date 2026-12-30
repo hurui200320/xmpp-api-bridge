@@ -152,6 +152,20 @@ class ConnectOptionsTest(unittest.IsolatedAsyncioTestCase):
         await _connect(_config())
     client.close.assert_awaited_once_with()
 
+  async def test_a_non_retried_oserror_handshake_is_classified(self) -> None:
+    # The classification covers the whole transport-verdict family: nats-py re-raises some OSError
+    # verdicts (a handshake PermissionError in nats-py 2.17) instead of retrying them, and the
+    # seam maps those onto the typed error exactly like nats.errors.Error.
+    client = _specd_client()
+    client.connect.side_effect = PermissionError("authentication failed")
+    client_cls = cast("MagicMock", create_autospec(Client))
+    client_cls.return_value = client
+    with mock.patch.object(wire, "Client", client_cls):
+      with self.assertRaises(wire.NatsConnectError) as caught:
+        await _connect(_config())
+    client.close.assert_awaited_once_with()
+    self.assertIs(caught.exception.__cause__, client.connect.side_effect)
+
   async def test_a_cancelled_connect_closes_the_client_and_reraises(self) -> None:
     # Under the pinned policy nats-py's connect() retries inside the library; a caller abandoning startup
     # cancels it, and the half-open transport must be closed before the cancellation propagates.

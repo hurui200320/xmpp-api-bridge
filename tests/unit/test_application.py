@@ -37,6 +37,7 @@ from xmpp_api_bridge.application import (
   ApplicationFatalError,
   ObservedTransition,
   TransitionInbox,
+  xmpp_activity_state,
 )
 from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
 from xmpp_api_bridge.events import ConnectionState
@@ -154,6 +155,16 @@ class _Harness:
 
   def degraded(self) -> DegradedReason | None:
     return self.status.snapshot().degraded_reason
+
+  def report_transition(self, transition: StreamTransition, *, received_at: datetime | None = None) -> None:
+    """Receive one wrapper transition the way production does (``main.compose``'s callback).
+
+    The activity state is reported at observation time (``xmpp_activity_state``) and the
+    observation is enqueued for the drain; the entry-point test drives the real callback, so this
+    helper only mirrors its two-line wiring for the harness-driven suites.
+    """
+    self.status.set_xmpp_state(xmpp_activity_state(transition))
+    self.transitions.enqueue(transition, received_at=received_at)
 
 
 def _build_harness(
@@ -279,6 +290,36 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       await run_task
     # The graceful stop withdrew readiness through SHUTTING_DOWN (no terminal latch in this run).
     self.assertEqual(harness.degraded(), DegradedReason.SHUTTING_DOWN)
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_a_transition_observed_before_the_startup_report_wins(self) -> None:
+    """The startup's CONNECTED report only fills the still-initial activity state.
+
+    A transition can be observed before the coordinator reports the established session (the
+    callback reports at observation time, ``main.compose``), and that report is the newer
+    observation: the stage-4 write must not overwrite it with a stale CONNECTED.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    def connect_side_effect(timeout_seconds: float = 30.0) -> SessionInfo:
+      # Models an observation racing the startup's own report. In production the window sits
+      # between the wrapper's return and the coordinator's resumption; the effect on the stage-4
+      # write is the same.
+      harness.report_transition(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+      )
+      return _session(_epoch())
+
+    harness.xmpp.connect.side_effect = connect_side_effect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      await self._wait_until(
+        lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+      )
+      self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.RECONNECTING)
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
     await self._assert_stopped_cleanly(harness)
 
   async def test_graceful_stop_releases_the_drain_without_the_bounded_fallback(self) -> None:
@@ -482,9 +523,8 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
     harness.connection.publish_once.return_value = _rejected_attempt()
-    harness.transitions.enqueue(
-      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-      received_at=datetime.now(UTC),
+    harness.report_transition(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     )
     await self._wait_until(
       lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
@@ -505,9 +545,8 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
-    harness.transitions.enqueue(
-      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-      received_at=datetime.now(UTC),
+    harness.report_transition(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     )
     with self.assertRaises(ApplicationFatalError):
       await run_task
@@ -657,10 +696,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
-    harness.transitions.enqueue(
-      StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())),
-      received_at=datetime.now(UTC),
-    )
+    harness.report_transition(StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())))
     await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
     await assert_quiescent(self)
@@ -716,9 +752,8 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await self._wait_until(
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
-    harness.transitions.enqueue(
-      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-      received_at=datetime.now(UTC),
+    harness.report_transition(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     )
     await self._wait_until(lambda: entered.is_set(), "the drain never entered the failing attempt")
     harness.coordinator.request_stop()
@@ -755,9 +790,8 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       await self._wait_until(
         lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed"
       )
-      harness.transitions.enqueue(
-        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-        received_at=datetime.now(UTC),
+      harness.report_transition(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
       )
       await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
       harness.coordinator.request_stop()
@@ -807,9 +841,8 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
   async def test_a_cancelled_stop_joins_the_drain_before_propagating(self) -> None:
     harness, entered = await self._harness_with_stuck_second_attempt()
     await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
-    harness.transitions.enqueue(
-      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-      received_at=datetime.now(UTC),
+    harness.report_transition(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     )
     await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
     stop_task = asyncio.create_task(harness.coordinator.stop())
@@ -856,23 +889,15 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       )
       # The observation time is recorded at enqueue: thirty seconds before the publication below.
       observed_at = datetime.now(UTC) - timedelta(seconds=30)
-      inbox = harness.transitions
-      inbox.enqueue(
+      harness.report_transition(
         StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True),
         received_at=observed_at,
       )
-      inbox.enqueue(
-        StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch0)),
-        received_at=datetime.now(UTC),
+      harness.report_transition(StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch0)))
+      harness.report_transition(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
       )
-      inbox.enqueue(
-        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
-        received_at=datetime.now(UTC),
-      )
-      inbox.enqueue(
-        StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(epoch1)),
-        received_at=datetime.now(UTC),
-      )
+      harness.report_transition(StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(epoch1)))
       await self._wait_until(
         lambda: harness.connection.publish_once.await_count >= 5, "the transitions were never published"
       )
@@ -942,6 +967,32 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     observed = await inbox.get()
     self.assertIs(observed.transition, lost)
 
+  async def test_getting_an_establishment_keeps_a_queued_loss_period_open(self) -> None:
+    """The loss-period marker follows the observation order, not the drain's progress (docs/20).
+
+    Handing a ``RESUMED`` to the drain while a ``DISCONNECTED`` is still queued behind it must
+    not close the period: the period's next stream end is coalesced into the queued observation
+    instead of being published as a duplicate ``DISCONNECTED``.
+    """
+    inbox = TransitionInbox()
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    inbox.enqueue(lost, received_at=datetime.now(UTC))
+    handed = await inbox.get()
+    self.assertIs(handed.transition, lost)
+    # The loss period is open while the drain publishes the first stream end; the recovery
+    # succeeds and the re-established stream is lost again before the drain reaches either.
+    inbox.enqueue(resumed, received_at=datetime.now(UTC))
+    inbox.enqueue(lost, received_at=datetime.now(UTC))
+    handed = await inbox.get()
+    self.assertIs(handed.transition, resumed)
+    # The queued stream end still owns its open loss period: the next failed attempt's stream end
+    # is coalesced into it instead of being queued as a duplicate.
+    inbox.enqueue(lost, received_at=datetime.now(UTC))
+    self.assertEqual(inbox.take_coalesced_count(), 1)
+    handed = await inbox.get()
+    self.assertIs(handed.transition, lost)
+
   async def test_one_loss_period_publishes_one_event_and_logs_the_coalesced_count(self) -> None:
     """A stream-end retry storm collapses to the period's first published DISCONNECTED event."""
     harness = _build_harness(self._storage_dir)
@@ -956,10 +1007,10 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
         # Enqueued without yielding, so every stream end lands while the period's first
         # observation is still pending: the coalescing is deterministic, not a race.
-        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
-        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
-        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
-        harness.transitions.enqueue(resumed, received_at=datetime.now(UTC))
+        harness.report_transition(lost)
+        harness.report_transition(lost)
+        harness.report_transition(lost)
+        harness.report_transition(resumed)
         await self._wait_until(
           lambda: harness.connection.publish_once.await_count >= 3, "the loss period was never published"
         )
@@ -973,18 +1024,16 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       harness.coordinator.request_stop()
       await run_task
 
-  async def test_xmpp_activity_reporting_maps_transitions(self) -> None:
-    harness = _build_harness(self._storage_dir)
-    # White-box test of the composition's own reporting rule (AGENTS.md, module boundaries).
-    report = harness.coordinator._report_xmpp_state  # pyright: ignore[reportPrivateUsage]
-    report(StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())))
-    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
-    report(StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(_epoch())))
-    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
-    report(StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True))
-    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.RECONNECTING)
-    report(StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=False))
-    self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
+  def test_xmpp_activity_state_maps_transitions(self) -> None:
+    """The activity mapping is a pure function of the transition (``xmpp_activity_state``)."""
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    fresh = StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(_epoch()))
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True)
+    plain_lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=False)
+    self.assertEqual(xmpp_activity_state(resumed), XmppState.CONNECTED)
+    self.assertEqual(xmpp_activity_state(fresh), XmppState.CONNECTED)
+    self.assertEqual(xmpp_activity_state(lost), XmppState.RECONNECTING)
+    self.assertEqual(xmpp_activity_state(plain_lost), XmppState.DISCONNECTED)
 
   async def test_the_epoch_guards_fail_loudly_on_impossible_reports(self) -> None:
     harness = _build_harness(self._storage_dir)

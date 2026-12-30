@@ -17,9 +17,9 @@ owns it:
   exists; deliberately absent during Phase 0, which is why the real composition cannot become READY);
 - the first PubAck for an XMPP stream boundary (``mark_first_boundary_confirmed``, called by the publication
   layer);
-- XMPP transport activity (``set_xmpp_state``, called by the application coordinator from the XMPP wrapper's
-  transition reports and its own lifecycle transitions, since the wrapper reports no transition for a
-  wrapper-initiated teardown); tracked for diagnostics and the
+- XMPP transport activity (``set_xmpp_state``, called by the composition root's transition callback at
+  observation time and by the application coordinator's own lifecycle transitions; the wrapper reports no
+  transition for a wrapper-initiated teardown); tracked for diagnostics and the
   future ``status.get`` RPC, but never readiness-affecting;
 - the process-lifetime terminal latches: ``INGESTION_DELIVERY_FAILURE`` (definitive publication failure) and
   ``STARTUP_FAILURE`` (terminal storage or startup failure after listener startup);

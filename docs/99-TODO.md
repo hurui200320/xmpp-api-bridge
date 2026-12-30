@@ -286,7 +286,11 @@ then added the transition inbox's loss-period coalescing, the caller-cancellatio
 the preempted startup's join window, and the signal-handler restoration — the coalescing drop
 branch and the join-window re-raise again have no real-server driver and stay unit-covered —
 re-measuring 71.58%, and the threshold stays at 71.5% (still the measured total minus the same
-run-to-run gap).
+run-to-run gap). The third review round's fixes (issue #17 review) made the loss-period marker
+enqueue-owned, moved the XMPP activity report to observation time (the composition root's
+callback), and consolidated the drain-failure classification into the shutdown sequence's final
+check; the counted lines shifted negligibly, re-measuring 71.59%, and the threshold stays at 71.5%
+(the same reasoning).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

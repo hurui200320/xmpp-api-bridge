@@ -14,10 +14,11 @@ application failure (a bind failure, or an unexpected supervised-task failure). 
 application failure (docs/40-Health-Probe.md, State Transitions) is not an exit: the process
 keeps serving probes DOWN until a stop request.
 
-The XMPP transition callback only enqueues the observation: the callback contract
-(``StreamTransition``, values.py) forbids blocking, and the coordinator's drain task owns the
-event mapping and the ordered publication; the observation time and the loss-period coalescing
-are the inbox's own contract (``TransitionInbox``, application.py).
+The XMPP transition callback reports the transport activity state at observation time (a
+synchronous, non-blocking status setter, ``xmpp_activity_state`` in application.py) and enqueues
+the observation: the callback contract (``StreamTransition``, values.py) forbids blocking, and the
+coordinator's drain task owns the event mapping and the ordered publication; the observation time
+and the loss-period coalescing are the inbox's own contract (``TransitionInbox``, application.py).
 """
 
 import asyncio
@@ -28,7 +29,12 @@ from collections.abc import Callable, Generator
 from types import FrameType
 from typing import Any
 
-from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError, TransitionInbox
+from xmpp_api_bridge.application import (
+  ApplicationCoordinator,
+  ApplicationFatalError,
+  TransitionInbox,
+  xmpp_activity_state,
+)
 from xmpp_api_bridge.config import BridgeConfig, ConfigurationError, load_config
 from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection
 from xmpp_api_bridge.omemo_storage import OmemoStorage
@@ -85,6 +91,10 @@ def compose(config: BridgeConfig) -> ApplicationCoordinator:
   transitions = TransitionInbox()
 
   def on_stream_transition(transition: StreamTransition) -> None:
+    # Observation-time reporting: BridgeStatus.xmppState describes the transport as it is
+    # (docs/30-NATS-RPC.md), so the setter runs here instead of in the publication-ordered drain
+    # (xmpp_activity_state, application.py). Both calls are synchronous and never block.
+    status.set_xmpp_state(xmpp_activity_state(transition))
     transitions.enqueue(transition)
 
   xmpp = XmppClient(config.xmpp, inbound_budgets=config.xml.inbound, on_stream_transition=on_stream_transition)
