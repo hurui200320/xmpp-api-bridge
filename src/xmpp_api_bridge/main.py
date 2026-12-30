@@ -14,9 +14,10 @@ application failure (a bind failure, or an unexpected supervised-task failure). 
 application failure (docs/40-Health-Probe.md, State Transitions) is not an exit: the process
 keeps serving probes DOWN until a stop request.
 
-The XMPP transition callback only records the observation time and enqueues the observation:
-the callback contract (``StreamTransition``, values.py) forbids blocking, and the coordinator's
-drain task owns the event mapping and the ordered publication (module docstring, application.py).
+The XMPP transition callback only enqueues the observation: the callback contract
+(``StreamTransition``, values.py) forbids blocking, and the coordinator's drain task owns the
+event mapping and the ordered publication; the observation time and the loss-period coalescing
+are the inbox's own contract (``TransitionInbox``, application.py).
 """
 
 import asyncio
@@ -24,9 +25,10 @@ import contextlib
 import logging
 import signal
 from collections.abc import Callable, Generator
-from datetime import UTC, datetime
+from types import FrameType
+from typing import Any
 
-from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError, ObservedTransition
+from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError, TransitionInbox
 from xmpp_api_bridge.config import BridgeConfig, ConfigurationError, load_config
 from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection
 from xmpp_api_bridge.omemo_storage import OmemoStorage
@@ -38,6 +40,11 @@ _LOGGER = logging.getLogger(__name__)
 
 _EXIT_OK = 0
 _EXIT_FAILURE = 1
+
+# The handler shapes ``signal.getsignal`` returns (``None`` only for a handler installed outside
+# Python, which cannot be restored) and ``signal.signal`` accepts; the previous handler is
+# restored through them when the composition's loop handlers come down.
+_SignalHandler = Callable[[int, FrameType | None], Any] | signal.Handlers | int
 
 # Every line names its time, level, and logger, so operators can correlate bridge output with
 # the probe answers and the NATS/XMPP servers.
@@ -75,10 +82,10 @@ def compose(config: BridgeConfig) -> ApplicationCoordinator:
   listener = ProbeListener(config.probe, status)
   connection = NatsConnection(config.nats, config.bridge_id, status)
   publisher = EventPublisher(connection, config.bridge_id, config.publication, status)
-  transitions: asyncio.Queue[ObservedTransition] = asyncio.Queue()
+  transitions = TransitionInbox()
 
   def on_stream_transition(transition: StreamTransition) -> None:
-    transitions.put_nowait(ObservedTransition(received_at=datetime.now(UTC), transition=transition))
+    transitions.enqueue(transition)
 
   xmpp = XmppClient(config.xmpp, inbound_budgets=config.xml.inbound, on_stream_transition=on_stream_transition)
   return ApplicationCoordinator(
@@ -120,20 +127,30 @@ def _signal_handlers(request_stop: Callable[[], None]) -> Generator[None]:
   Loop signal handling needs the main thread; where it is unavailable (a non-main-thread caller,
   or a platform without loop signal support) the platform defaults stay and graceful signaling is
   simply absent — the deployment platform is POSIX (the storage lock, the single-loop contract),
-  so this is an environment accommodation, not a production path.
+  so this is an environment accommodation, not a production path. The handlers that were
+  installed before this call are restored on exit: ``loop.remove_signal_handler`` resets a signal
+  to its platform default instead of the previous handler, so the previous handler captured from
+  ``signal.getsignal`` is re-installed after the loop's bookkeeping is cleared.
   """
   loop = asyncio.get_running_loop()
-  installed: list[signal.Signals] = []
+  installed: list[tuple[signal.Signals, _SignalHandler | None]] = []
   try:
     for sig in (signal.SIGINT, signal.SIGTERM):
       try:
+        previous = signal.getsignal(sig)
         loop.add_signal_handler(sig, request_stop)
-        installed.append(sig)
       except (NotImplementedError, RuntimeError, ValueError) as exc:
         # NotImplementedError: no loop signal support; ValueError/RuntimeError: signal handling
         # outside the main thread. The constants above are valid signals, so nothing else raises.
         _LOGGER.debug("signal %s cannot be handled gracefully (%s); the platform default stays", sig.name, exc)
+        continue
+      installed.append((sig, previous))
     yield
   finally:
-    for sig in installed:
+    for sig, previous in installed:
       loop.remove_signal_handler(sig)
+      # getsignal returns None only for a handler installed outside Python, which cannot be
+      # restored; every other value (a callable, or the SIG_DFL/SIG_IGN constants) is a valid
+      # signal.signal handler argument.
+      if previous is not None:
+        signal.signal(sig, previous)

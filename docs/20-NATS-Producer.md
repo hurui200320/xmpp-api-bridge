@@ -180,6 +180,14 @@ while any publish is unconfirmed, including ordinary successful publications. Th
 itself alter readiness. Connection boundary events use exactly the same path; a new stream boundary always precedes
 observations assigned to its `streamEpoch`.
 
+A re-establishment attempt that fails before its session was established is a stream end of its own
+([10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 0), so a permanently failing recovery reports `DISCONNECTED` once per
+attempt. Consecutive `DISCONNECTED` observations with no intervening establishment describe one loss period: the
+composition publishes the period's first observation and coalesces the repeated stream ends behind it, so the retry loop
+can neither flood the event stream with duplicate loss events nor buffer them without bound while publication is
+suspended. The published event carries the period's first reason and observation time; the coalesced attempts stay
+visible in the bridge's logs. All other transitions are published as observed.
+
 During graceful shutdown the composition root closes the ordered publication path (the event publisher) before it
 closes the NATS connection wrapper. Callers suspended on the publication gate are released only by the publisher's
 close; the connection wrapper's close clears the gate without waking waiters, so closing the connection first would

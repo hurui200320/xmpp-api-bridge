@@ -32,7 +32,12 @@ from unittest import mock
 from unittest.mock import MagicMock, create_autospec
 
 from support.quiescence import assert_quiescent
-from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError, ObservedTransition
+from xmpp_api_bridge.application import (
+  ApplicationCoordinator,
+  ApplicationFatalError,
+  ObservedTransition,
+  TransitionInbox,
+)
 from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
 from xmpp_api_bridge.events import ConnectionState
 from xmpp_api_bridge.main import _signal_handlers, main, run_bridge  # pyright: ignore[reportPrivateUsage] - white-box test
@@ -134,7 +139,7 @@ class _Harness:
   connection: MagicMock
   publisher: EventPublisher
   listener: ProbeListener
-  transitions: asyncio.Queue[ObservedTransition]
+  transitions: TransitionInbox
   storage_dir: Path
   port: int
   # Parent mock carrying the two wrapper mocks, so cross-wrapper call order is assertable.
@@ -175,7 +180,7 @@ def _build_harness(
   publisher = EventPublisher(connection, _BRIDGE_ID, PublicationRetryConfig(), status)
   xmpp = cast("MagicMock", create_autospec(XmppClient, instance=True))
   xmpp.connect.return_value = _session(resolved_epoch)
-  transitions: asyncio.Queue[ObservedTransition] = asyncio.Queue()
+  transitions: TransitionInbox = TransitionInbox()
   # The parent mock records cross-wrapper call order; object is the widest spec the recorder
   # needs, and the hygiene gate requires every construction to pin one.
   stage_order = MagicMock(spec=object)
@@ -328,8 +333,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_nats_connect_failure_latches_startup_failure(self) -> None:
     harness = _build_harness(self._storage_dir)
-    # The wire seam classifies transport verdicts into its typed error; a non-retried handshake
-    # failure is one of them and latches the terminal startup failure.
+    # The wire seam classifies a transport verdict that escapes the pinned-policy connect retry into
+    # its typed error, and such an escape latches the terminal startup failure. The common
+    # refused-connection and rejected-handshake failures retry inside nats-py's connect and keep the
+    # documented startup state instead (NatsConnectError docstring).
     harness.connection.connect.side_effect = NatsConnectError(
       "the NATS connection could not be established: handshake aborted"
     )
@@ -475,13 +482,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
     harness.connection.publish_once.return_value = _rejected_attempt()
-    harness.transitions.put_nowait(
-      ObservedTransition(
-        received_at=datetime.now(UTC),
-        transition=StreamTransition(
-          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-        ),
-      )
+    harness.transitions.enqueue(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+      received_at=datetime.now(UTC),
     )
     await self._wait_until(
       lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
@@ -502,13 +505,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
-    harness.transitions.put_nowait(
-      ObservedTransition(
-        received_at=datetime.now(UTC),
-        transition=StreamTransition(
-          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-        ),
-      )
+    harness.transitions.enqueue(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+      received_at=datetime.now(UTC),
     )
     with self.assertRaises(ApplicationFatalError):
       await run_task
@@ -538,6 +537,46 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.connection.close.assert_awaited()
     self.assertTrue(await _refused(harness.port))
     storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_landing_in_the_preempted_join_propagates(self) -> None:
+    """The caller's cancellation must survive the preempted startup's join window.
+
+    A cancellation landing while ``run()`` awaits the cancelled startup's completion is the
+    caller's, not the preemption's own: the startup is joined to completion either way, and the
+    caller's cancellation is re-raised instead of being absorbed into a normal, fully torn-down
+    return (the count baseline distinguishes the sources, ``_start_supervised``).
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+    join_started = asyncio.Event()
+
+    async def slow_cleanup_connect() -> None:
+      entered.set()
+      try:
+        await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+      except asyncio.CancelledError:
+        # Announce the preemption's join window: run() is parked awaiting this task's
+        # cancellation cleanup, which the stretch below keeps open for the caller's cancel.
+        join_started.set()
+        await asyncio.sleep(0.2)
+        raise
+
+    harness.connection.connect.side_effect = slow_cleanup_connect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    harness.coordinator.request_stop()
+    await join_started.wait()  # the caller's cancellation now lands inside the join window
+    run_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await run_task
+    # The started stages stay the caller's cleanup (the documented cancellation contract).
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
     await storage.close()
     await assert_quiescent(self)
 
@@ -618,11 +657,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
-    harness.transitions.put_nowait(
-      ObservedTransition(
-        received_at=datetime.now(UTC),
-        transition=StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())),
-      )
+    harness.transitions.enqueue(
+      StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch())),
+      received_at=datetime.now(UTC),
     )
     await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
@@ -679,13 +716,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await self._wait_until(
       lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
     )
-    harness.transitions.put_nowait(
-      ObservedTransition(
-        received_at=datetime.now(UTC),
-        transition=StreamTransition(
-          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-        ),
-      )
+    harness.transitions.enqueue(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+      received_at=datetime.now(UTC),
     )
     await self._wait_until(lambda: entered.is_set(), "the drain never entered the failing attempt")
     harness.coordinator.request_stop()
@@ -722,13 +755,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       await self._wait_until(
         lambda: harness.degraded() is DegradedReason.NATS_UNAVAILABLE, "the startup never completed"
       )
-      harness.transitions.put_nowait(
-        ObservedTransition(
-          received_at=datetime.now(UTC),
-          transition=StreamTransition(
-            state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-          ),
-        )
+      harness.transitions.enqueue(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+        received_at=datetime.now(UTC),
       )
       await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
       harness.coordinator.request_stop()
@@ -778,13 +807,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
   async def test_a_cancelled_stop_joins_the_drain_before_propagating(self) -> None:
     harness, entered = await self._harness_with_stuck_second_attempt()
     await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
-    harness.transitions.put_nowait(
-      ObservedTransition(
-        received_at=datetime.now(UTC),
-        transition=StreamTransition(
-          state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-        ),
-      )
+    harness.transitions.enqueue(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+      received_at=datetime.now(UTC),
     )
     await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
     stop_task = asyncio.create_task(harness.coordinator.stop())
@@ -831,34 +856,22 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       )
       # The observation time is recorded at enqueue: thirty seconds before the publication below.
       observed_at = datetime.now(UTC) - timedelta(seconds=30)
-      queue = harness.transitions
-      queue.put_nowait(
-        ObservedTransition(
-          received_at=observed_at,
-          transition=StreamTransition(
-            state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True
-          ),
-        )
+      inbox = harness.transitions
+      inbox.enqueue(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True),
+        received_at=observed_at,
       )
-      queue.put_nowait(
-        ObservedTransition(
-          received_at=datetime.now(UTC),
-          transition=StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch0)),
-        )
+      inbox.enqueue(
+        StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch0)),
+        received_at=datetime.now(UTC),
       )
-      queue.put_nowait(
-        ObservedTransition(
-          received_at=datetime.now(UTC),
-          transition=StreamTransition(
-            state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True
-          ),
-        )
+      inbox.enqueue(
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+        received_at=datetime.now(UTC),
       )
-      queue.put_nowait(
-        ObservedTransition(
-          received_at=datetime.now(UTC),
-          transition=StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(epoch1)),
-        )
+      inbox.enqueue(
+        StreamTransition(state=ConnectionState.RECONNECTED_FRESH, session=_session(epoch1)),
+        received_at=datetime.now(UTC),
       )
       await self._wait_until(
         lambda: harness.connection.publish_once.await_count >= 5, "the transitions were never published"
@@ -881,6 +894,81 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.kwargs["subject"], _EXPECTED_SUBJECT)
         self.assertEqual(call.kwargs["message_id"], payloads[index]["eventId"])
       self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.CONNECTED)
+    finally:
+      harness.coordinator.request_stop()
+      await run_task
+
+  async def test_the_inbox_coalesces_one_loss_period_into_its_first_observation(self) -> None:
+    """Consecutive DISCONNECTED observations are one loss period (docs/20, coalescing rule).
+
+    The period's first observation is the one queued, with its reason and observation time; the
+    recovery machinery's repeated stream ends are counted for the drain's summary log. An
+    establishment transition ends the period, so the next stream end is a real transition of its
+    own and is queued again.
+    """
+    inbox = TransitionInbox()
+    first_lost_at = datetime.now(UTC)
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
+    inbox.enqueue(lost, received_at=first_lost_at)
+    inbox.enqueue(
+      StreamTransition(
+        state=ConnectionState.DISCONNECTED,
+        reason="stream closed before a session was established",
+        recovery_scheduled=True,
+      ),
+      received_at=datetime.now(UTC),
+    )
+    inbox.enqueue(
+      StreamTransition(
+        state=ConnectionState.DISCONNECTED, reason="transport failure without a reason", recovery_scheduled=True
+      ),
+      received_at=datetime.now(UTC),
+    )
+    self.assertEqual(inbox.take_coalesced_count(), 2)
+    observed = await inbox.get()
+    self.assertIs(observed.transition, lost)
+    self.assertEqual(observed.received_at, first_lost_at)
+    # The handoff keeps the period open: further stream ends are still coalesced.
+    inbox.enqueue(lost, received_at=datetime.now(UTC))
+    self.assertEqual(inbox.take_coalesced_count(), 1)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    inbox.enqueue(resumed, received_at=datetime.now(UTC))
+    self.assertEqual(inbox.take_coalesced_count(), 0)
+    observed = await inbox.get()
+    self.assertIs(observed.transition, resumed)
+    # The establishment closed the period: the next stream end is queued as a real transition.
+    inbox.enqueue(lost, received_at=datetime.now(UTC))
+    self.assertEqual(inbox.take_coalesced_count(), 0)
+    observed = await inbox.get()
+    self.assertIs(observed.transition, lost)
+
+  async def test_one_loss_period_publishes_one_event_and_logs_the_coalesced_count(self) -> None:
+    """A stream-end retry storm collapses to the period's first published DISCONNECTED event."""
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    try:
+      await self._wait_until(
+        lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+      )
+      epoch = harness.xmpp.connect.return_value.stream_epoch
+      lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
+      resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch))
+      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+        # Enqueued without yielding, so every stream end lands while the period's first
+        # observation is still pending: the coalescing is deterministic, not a race.
+        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
+        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
+        harness.transitions.enqueue(lost, received_at=datetime.now(UTC))
+        harness.transitions.enqueue(resumed, received_at=datetime.now(UTC))
+        await self._wait_until(
+          lambda: harness.connection.publish_once.await_count >= 3, "the loss period was never published"
+        )
+      payloads = harness.published_payloads()
+      self.assertEqual(
+        [payload["connection"]["state"] for payload in payloads],
+        ["CONNECTED", "DISCONNECTED", "RESUMED"],
+      )
+      self.assertTrue(any("coalesced 2" in line for line in captured.output), captured.output)
     finally:
       harness.coordinator.request_stop()
       await run_task
@@ -994,7 +1082,11 @@ class MainEntryPointTest(unittest.TestCase):
     nats_cls.return_value.wait_publishable.return_value = None
 
     def interrupt_once_established() -> None:
-      self.assertTrue(established.wait(5.0), "the composed bridge never established its XMPP session")
+      # The signal is sent regardless of whether the session was established: a regression that
+      # never reaches the XMPP connect must end the composed run through the preemption path and
+      # fail the assertions below instead of hanging the suite on a run nobody stops. The
+      # establishment fact itself is asserted on the main thread after the run returned.
+      established.wait(5.0)
       time.sleep(0.2)
       os.kill(os.getpid(), sig)
 
@@ -1010,6 +1102,7 @@ class MainEntryPointTest(unittest.TestCase):
           main()
       finally:
         interrupter.join(5.0)
+    self.assertTrue(established.is_set(), "the composed bridge never established its XMPP session")
     self.assertEqual(caught.exception.code, 0)
     xmpp_cls.return_value.disconnect.assert_awaited()
     nats_cls.return_value.close.assert_awaited()
@@ -1035,6 +1128,37 @@ class MainEntryPointTest(unittest.TestCase):
       await storage.close()
 
     asyncio.run(reopen_storage())
+
+  def test_signal_handlers_restore_the_previous_handlers(self) -> None:
+    """The context manager restores the handlers that were installed before it.
+
+    ``loop.remove_signal_handler`` resets a signal to its platform default instead of the
+    previous handler, so the helper must re-install what ``signal.getsignal`` captured; a
+    regression here would leave SIGTERM at SIG_DFL and terminate an embedding process.
+    """
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    received: list[int] = []
+
+    def custom(signum: int, frame: object) -> None:
+      received.append(signum)
+
+    signal.signal(signal.SIGTERM, custom)
+    try:
+
+      async def scenario() -> None:
+        with _signal_handlers(lambda: None):
+          pass
+
+      asyncio.run(scenario())
+      # The loop's handler was removed and the caller's own handler is back in place; asserted
+      # before the signal is sent, so a broken restore fails the test instead of the process.
+      self.assertIs(signal.getsignal(signal.SIGTERM), custom)
+      os.kill(os.getpid(), signal.SIGTERM)
+      self.assertEqual(received, [signal.SIGTERM])
+    finally:
+      signal.signal(signal.SIGTERM, previous_term)
+      signal.signal(signal.SIGINT, previous_int)
 
   def test_signal_handling_degrades_outside_the_main_thread(self) -> None:
     """Loop signal handling needs the main thread; the helper degrades instead of failing.

@@ -56,7 +56,10 @@ terminal readiness latch with a new degraded reason. Both forms contradict the c
 liveness rules as written, so deciding requires updating 40-Health-Probe.md and 30-NATS-RPC.md first, plus
 configuration for the exhaustion criteria. The natural home is Phase 0.4 composition (issue #17, fatal-task-failure
 handling); the wrapper's typed transition callback already provides every signal such a policy needs (for example
-the time since the last successful re-establishment).
+the time since the last successful re-establishment). The Phase 0.4.1 composition bounds one consequence of the
+retry loop in the meantime: the repeated stream ends of one loss period are coalesced into a single published
+`DISCONNECTED` (20-NATS-Producer.md, Unified Ingestion and Publication Order), so the loop can neither flood the
+event stream nor grow the ordered path's buffer without bound while publication is suspended.
 
 ## Phase 2: MUC NATS Payload Surface
 
@@ -278,7 +281,12 @@ disconnect-reason classification). This is the first threshold move below its pr
 review added counted startup and shutdown branches whose only drivers are the scripted white-box
 unit tests (the same unit-locked pattern as the 58.3% and 62.3% holds), and with the measured
 total below the previous threshold the old gate would fail on every run, so the threshold follows
-the measured total minus the gap.
+the measured total minus the gap. The composed-application review verification (issue #17 review)
+then added the transition inbox's loss-period coalescing, the caller-cancellation re-raise inside
+the preempted startup's join window, and the signal-handler restoration — the coalescing drop
+branch and the join-window re-raise again have no real-server driver and stay unit-covered —
+re-measuring 71.58%, and the threshold stays at 71.5% (still the measured total minus the same
+run-to-run gap).
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

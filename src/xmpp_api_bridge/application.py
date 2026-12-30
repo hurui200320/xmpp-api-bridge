@@ -22,14 +22,16 @@ Behavioral contract:
 - A listener bind failure is fatal: the promised operational interface cannot be provided, the
   process logs and terminates (docs/40-Health-Probe.md, Listener and Lifecycle).
 - A typed failure after the listener is up — storage that cannot be opened or locked, a NATS
-  connection that cannot be established (the wrapper's typed ``NatsConnectError``), a definitive
-  expected-stream deviation, an XMPP session that cannot be established, or a first boundary that
-  failed definitively — latches its documented terminal reason (``STARTUP_FAILURE``, or the publisher's
-  own ``INGESTION_DELIVERY_FAILURE``) and keeps the process alive: the probes answer
-  ``DOWN``/``NOT_READY`` until a stop request, and recovery is a new process
-  (docs/40-Health-Probe.md, State Transitions). On the publication latch the coordinator also
-  disconnects the XMPP client: the bridge must not keep reconnecting as though nothing happened
-  (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
+  connection that cannot be established (the wrapper's typed ``NatsConnectError``; under the pinned
+  reconnection policy the common refused-connection and rejected-handshake failures are retried
+  inside nats-py's connect through the error callback and keep the documented startup state, so
+  only a non-retried escape latches), a definitive expected-stream deviation, an XMPP session that
+  cannot be established, or a first boundary that failed definitively — latches its documented
+  terminal reason (``STARTUP_FAILURE``, or the publisher's own ``INGESTION_DELIVERY_FAILURE``) and
+  keeps the process alive: the probes answer ``DOWN``/``NOT_READY`` until a stop request, and
+  recovery is a new process (docs/40-Health-Probe.md, State Transitions). On the publication latch
+  the coordinator also disconnects the XMPP client: the bridge must not keep reconnecting as though
+  nothing happened (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
 - A non-definitive startup stream validation is not a verdict about the deployed stream: an
   unanswered or failed inspection and a missing connection are transport or JetStream-API conditions
   (validation.py, ValidationFailureReason), so the startup retries them on a fixed cadence instead of
@@ -50,15 +52,18 @@ Behavioral contract:
   that arrives during startup preempts it: the startup task is cancelled and the same uniform
   sequence tears down every stage that had started.
 
-The transition callback that the composition root registers on the XMPP wrapper only records the
-observation time and enqueues: the callback contract (``StreamTransition``, values.py) forbids
-blocking and re-entering wrapper APIs. One drain task consumes the queue in arrival order, so the
-epoch bookkeeping and the ordered publication are serialized by construction.
+The transition callback that the composition root registers on the XMPP wrapper only enqueues the
+observation: the callback contract (``StreamTransition``, values.py) forbids blocking and
+re-entering wrapper APIs. The inbox owns the observation time and the loss-period coalescing
+(``TransitionInbox`` below; docs/20-NATS-Producer.md, Unified Ingestion and Publication Order), and
+one drain task consumes it in arrival order, so the epoch bookkeeping and the ordered publication
+are serialized by construction.
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event
 loop"); the wrapper callbacks already run there.
 
-Public API: ``ObservedTransition``, ``ApplicationFatalError``, and ``ApplicationCoordinator``.
+Public API: ``ObservedTransition``, ``TransitionInbox``, ``ApplicationFatalError``, and
+``ApplicationCoordinator``.
 """
 
 import asyncio
@@ -116,15 +121,84 @@ _STARTUP_VALIDATION_RETRY_SECONDS = 5.0
 class ObservedTransition:
   """One XMPP stream transition with the moment it was observed.
 
-  The composition root's callback enqueues these; the callback contract of ``StreamTransition``
-  (values.py) forbids blocking, so recording the time and putting the value on the queue is the
-  whole callback body. ``received_at`` is taken at enqueue time, so an event published after a
-  suspension on the ordered path still carries the observation moment instead of the publication
-  moment (docs/20-NATS-Producer.md, Event Envelope and Identity).
+  The composition root's callback enqueues these through the inbox; the callback contract of
+  ``StreamTransition`` (values.py) forbids blocking, so recording the time and putting the value
+  on the queue is the whole enqueue path. ``received_at`` is taken at enqueue time, so an event
+  published after a suspension on the ordered path still carries the observation moment instead
+  of the publication moment (docs/20-NATS-Producer.md, Event Envelope and Identity).
   """
 
   received_at: datetime
   transition: StreamTransition
+
+
+class TransitionInbox:
+  """The rendezvous between the XMPP wrapper's transition callback and the coordinator's drain.
+
+  The callback contract (``StreamTransition``, values.py) forbids blocking, so ``enqueue``
+  records the observation time and never waits; ``get`` is the drain's single consumption point,
+  so the epoch bookkeeping and the ordered publication stay serialized by construction (module
+  docstring). The queue holds every observation without dropping it, with one documented
+  exception (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order): while a
+  ``DISCONNECTED`` observation is queued or was the last one handed to the drain and no
+  establishment transition followed it, the observations describe one loss period, and a further
+  ``DISCONNECTED`` is coalesced into the pending one instead of being queued. The wrapper's
+  recovery re-enters the transition path for every re-establishment attempt that dies before its
+  session was established (keepalive.py), so without the coalescing a permanently failing
+  recovery would queue and publish one loss event per attempt and grow the ordered path's buffer
+  without bound while publication is suspended; with it, the ordered path carries one
+  ``DISCONNECTED`` per loss period — the period's first observation, with its reason and
+  observation time — and ``take_coalesced_count`` reports how many redundant observations were
+  folded away for the drain's summary log. A stream that keeps flapping between an established
+  and a lost state still queues every real establishment transition; the retry-loop escalation
+  policy for that shape remains deferred (docs/99-TODO.md, XMPP Recovery Exhaustion Escalation
+  Policy).
+
+  Public API: ``enqueue``, ``get``, and ``take_coalesced_count``.
+  """
+
+  def __init__(self) -> None:
+    self._queue: asyncio.Queue[ObservedTransition] = asyncio.Queue()
+    # True while the observations describe one loss period: a DISCONNECTED was enqueued or handed
+    # to the drain and no establishment transition followed it yet.
+    self._loss_pending = False
+    self._coalesced = 0
+
+  def enqueue(self, transition: StreamTransition, *, received_at: datetime | None = None) -> None:
+    """Record one observed transition at its observation time, coalescing a redundant stream end.
+
+    Never blocks (the callback contract of ``StreamTransition``, values.py). ``received_at``
+    defaults to the current bridge-local time and lets a test pin the observation moment.
+    """
+    if transition.state is ConnectionState.DISCONNECTED:
+      if self._loss_pending:
+        # One loss period: the pending observation already carries the loss fact, the epoch of
+        # the stream that ended, and the period's first reason; this attempt's stream end adds
+        # nothing the published projection needs (docs/20 ..., Unified Ingestion and Publication
+        # Order, coalescing rule).
+        self._coalesced += 1
+        return
+      self._loss_pending = True
+    else:
+      self._loss_pending = False
+    self._queue.put_nowait(
+      ObservedTransition(
+        received_at=received_at if received_at is not None else datetime.now(UTC),
+        transition=transition,
+      )
+    )
+
+  async def get(self) -> ObservedTransition:
+    """Hand the oldest observation to the drain; the loss-period marker follows the handoff."""
+    observed = await self._queue.get()
+    self._loss_pending = observed.transition.state is ConnectionState.DISCONNECTED
+    return observed
+
+  def take_coalesced_count(self) -> int:
+    """Return and reset how many redundant stream ends were coalesced since the previous call."""
+    count = self._coalesced
+    self._coalesced = 0
+    return count
 
 
 class ApplicationFatalError(RuntimeError):
@@ -154,7 +228,7 @@ class ApplicationCoordinator:
     publisher: EventPublisher,
     storage_config: StorageConfig,
     open_storage: Callable[[StorageConfig], Awaitable[OmemoStorage]],
-    transitions: asyncio.Queue[ObservedTransition],
+    transitions: TransitionInbox,
   ) -> None:
     self._status = status
     self._listener = listener
@@ -255,11 +329,21 @@ class ApplicationCoordinator:
       # A stop request preempted startup: cancel it (the cancellation lands in the stage's await,
       # whose own teardown contracts apply — the XMPP wrapper's cancelled connect, the NATS wire
       # seam's cancelled handshake) and let the uniform stop below tear the stages down.
+      joiner = asyncio.current_task()
+      caller_cancellations = joiner.cancelling() if joiner is not None else 0
       start_task.cancel()
       try:
         await start_task
       except asyncio.CancelledError:
-        pass
+        # The preemption's own cancellation of the startup, or the caller's cancellation landing
+        # in this join window: join the startup to completion either way, then re-raise only the
+        # caller's — the count baseline distinguishes the two sources the same way the
+        # supervisor's stop() does (keepalive.py), so an absorbed caller cancellation can never
+        # turn a cancelled run() into a normal return.
+        await asyncio.gather(start_task, return_exceptions=True)
+        joiner = asyncio.current_task()
+        if joiner is not None and joiner.cancelling() > caller_cancellations:
+          raise
       except Exception as exc:
         # A bug escape during the cancellation cleanup must not skip the uniform shutdown: run it,
         # then propagate the typed fatal error (module docstring, bug escapes). The documented fatal
@@ -456,9 +540,10 @@ class ApplicationCoordinator:
     the JetStream sequence is the bridge's committed observation order (docs/20 ...,
     Unified Ingestion and Publication Order). The publication returns only after the event's
     PubAck — the ordered path's backpressure — so observations queue in the inbox while an event
-    is unconfirmed; the queue holds them without dropping, because connection observations are
-    facts that must be published in order, and the stream-transition rate is bounded by the
-    wrapper's recovery machinery.
+    is unconfirmed. The inbox's loss-period coalescing (``TransitionInbox``; docs/20 ...) keeps a
+    permanently failing recovery from queueing and publishing one loss event per attempt; every
+    other transition queues without dropping, because it is a fact that must be published in
+    order.
 
     The wait for the next observation also listens for the stop event: a shutdown must wake a
     drain suspended on an empty queue instead of joining it only after the bounded fallback
@@ -484,6 +569,16 @@ class ApplicationCoordinator:
         await asyncio.gather(get_task, return_exceptions=True)
         return
       observed = get_task.result()
+      if observed.transition.state is not ConnectionState.DISCONNECTED:
+        # The establishment ends the loss period: one summary line reports the stream ends the
+        # inbox folded into the period's published DISCONNECTED event (docs/20 ..., coalescing
+        # rule); the count resets so the next period reports only its own.
+        coalesced = self._transitions.take_coalesced_count()
+        if coalesced:
+          _LOGGER.warning(
+            "coalesced %d redundant DISCONNECTED stream-end observations behind the published loss event",
+            coalesced,
+          )
       event = self._build_connection_event(observed)
       self._report_xmpp_state(observed.transition)
       try:

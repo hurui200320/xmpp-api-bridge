@@ -46,11 +46,15 @@ EventCallback = Callable[[], Awaitable[None]]
 class NatsConnectError(Exception):
   """The NATS connection could not be established: an operator-facing connect verdict.
 
-  ``connect`` classifies the verdicts that escape nats-py's connect under the pinned reconnection
-  policy — ``nats.errors.Error`` and ``OSError`` subclasses, which cover a non-retried handshake
-  ``PermissionError``, TLS and timeout failures — into this typed error, so no nats-py type crosses
-  the seam (module docstring). Every other exception is not a transport verdict: it propagates
-  unchanged as a bug escape instead of being mislabeled as an operator-facing outcome.
+  ``connect`` classifies the verdicts that escape nats-py's connect into this typed error, so no
+  nats-py type crosses the seam (module docstring). Under the pinned reconnection policy the
+  transport and handshake failures — ``nats.errors.Error`` and ``OSError`` subclasses: refused
+  connections, rejected handshakes, TLS and timeout failures — are retried inside nats-py's
+  connect and reported through the error callback, so they keep the documented startup state
+  instead of leaving the call; the classification covers the escapes that remain, the verdicts
+  nats-py re-raises instead of retrying (for example ``PermissionError``). Every other exception
+  is not a transport verdict: it propagates unchanged as a bug escape instead of being mislabeled
+  as an operator-facing outcome.
   """
 
 
@@ -143,7 +147,9 @@ async def connect(
   attempt can be cleaned up: on a non-retried handshake error or caller cancellation nats-py leaves the
   transport to the caller, and the leaked socket would surface only as a ResourceWarning after the
   caller's event loop is gone. The transport verdicts that do escape are classified into
-  ``NatsConnectError``; every other exception propagates unchanged as a bug escape.
+  ``NatsConnectError``; under the pinned policy the refused-connection and rejected-handshake failures
+  retry inside the library and never escape, so an operator-facing verdict here means a non-retried
+  escape (see ``NatsConnectError``). Every other exception propagates unchanged as a bug escape.
   """
   client = Client()
   try:
@@ -161,9 +167,13 @@ async def connect(
       closed_cb=closed_cb,
     )
   except (NatsError, OSError) as exc:
-    # A transport or handshake verdict: nats.errors.Error subclasses and OSError subclasses (a
-    # non-retried handshake PermissionError, TLS and timeout failures) are operator-facing outcomes,
-    # classified into the seam's typed error so no nats-py type crosses the seam (module docstring).
+    # A transport or handshake verdict: nats.errors.Error subclasses and OSError subclasses are
+    # operator-facing outcomes, classified into the seam's typed error so no nats-py type crosses
+    # the seam (module docstring). Under the pinned reconnection policy nats-py retries these
+    # classes inside connect() through the error callback, so the verdicts that reach this
+    # handler are the ones nats-py re-raises instead of retrying (for example PermissionError);
+    # the common misconfigurations keep retrying and never surface here (NatsConnectError
+    # docstring).
     with contextlib.suppress(Exception):
       await client.close()
     raise NatsConnectError(f"the NATS connection could not be established: {exc}") from exc
