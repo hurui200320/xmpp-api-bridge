@@ -62,7 +62,10 @@ operator's configuration and TLS authentication. From these two facts:
 - Do not defend: a malicious or buggy server's out-of-process capabilities (dropping, altering, duplicating,
   or withholding stanzas; fabricating message content or origins) and a compromised transport (TLS
   termination is the trust boundary). Validate where the protocol gives us a check — acknowledgement
-  accounting closes the stream on inconsistency — but never build mechanisms premised on a hostile server.
+  accounting closes the stream on inconsistency — but never build mechanisms premised on hostility: the
+  Defend bullet's premise is arbitrary peer input (a buggy server sends the same bytes), so defending
+  what the peer sends is never "building against a hostile server", and the out-of-process items above
+  stay undefended however hostile the server is.
 
 Review discipline: when a proposed defense cannot be classified by the two bullets above, resolve the
 boundary question first (in the issue or docs) instead of merging a preventive mechanism "just in case".

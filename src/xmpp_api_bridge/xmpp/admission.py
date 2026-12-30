@@ -272,8 +272,16 @@ class SecuredStreamParser:
     # drain that produced it, so the channel is empty again at every drain boundary — the boundary
     # enforces this itself, dropping any leftover with a warning
     # (admission_client.py, ``AdmissionClientXMPP.clear_rejected_original_tags``) — and a fresh stream
-    # starts from a fresh parser (admission_client.py, ``init_parser``). A parser swapped in mid-drain
-    # cannot desync the pairing either:
+    # starts from a fresh parser (admission_client.py, ``init_parser``). The pairing is keyed on the
+    # substitute's tag and channel order, not on the element itself, so the gate's filter must be the
+    # first inbound filter the substitute reaches and none before it may drop or retag the element: a
+    # dropped substitute leaves its tag at the head of the channel for the next substitute of the same
+    # drain to pop, misclassifying that rejection (a stale counted tag advances the sequence, a stale
+    # stream-error tag condemns a live stream) — a skew the drain-end boundary cannot see. slixmpp 1.18
+    # registers no inbound filter besides the gate's own on this client (xep_0077's registration
+    # filter is the library's only other one, and the bridge never registers that plugin), so the
+    # premise holds today; a future inbound filter ahead of the gate must re-derive the pairing first,
+    # like the swap argument below. A parser swapped in mid-drain cannot desync the pairing either:
     # slixmpp's only mid-drain replacement (the SASL success handler, slixmpp 1.18 feature_mechanisms)
     # resets the stream-depth bookkeeping in the same call, so the swapped-out parser's next
     # root-level end event aborts the drain before it dispatches. Only the direct children of that
