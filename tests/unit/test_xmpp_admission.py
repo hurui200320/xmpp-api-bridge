@@ -1,4 +1,5 @@
-"""Unit tests for the secure inbound XML admission (src/xmpp_api_bridge/xmpp/admission.py).
+"""Unit tests for the secure inbound XML admission (src/xmpp_api_bridge/xmpp/admission.py and
+src/xmpp_api_bridge/xmpp/admission_client.py).
 
 Two layers drive the real implementation, no mocks: direct parser tests exercise the secured stream
 parser's verdicts byte by byte, and socket tests drive the real slixmpp client stack against the fake
@@ -14,6 +15,7 @@ import unittest
 from defusedxml.common import DTDForbidden
 from defusedxml.ElementTree import ParseError
 from pydantic import SecretStr
+from slixmpp import ClientXMPP
 from slixmpp.xmlstream.stanzabase import StanzaBase
 
 from support.quiescence import assert_quiescent
@@ -21,23 +23,22 @@ from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
 from xmpp_api_bridge.xmpp import XmppClient, XmppConnectionError
 
 # White-box tests exercise package-internal names (AGENTS.md, "Underscore means internal").
-from xmpp_api_bridge.xmpp.admission import (
-  REJECTED_ELEMENT_TAG,
-  StanzaViolationReason,
-  _SecuredStreamParser,  # pyright: ignore[reportPrivateUsage]
-)
+from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG, SecuredStreamParser, StanzaViolationReason
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
+from xmpp_api_bridge.xmpp.stream_management import stream_management_gate
+from xmpp_api_bridge.xmpp.stream_management_client import StreamManagementClientXMPP
 
 from .fake_xmpp_server import FakeXmppServer, _ScriptedPeer  # pyright: ignore[reportPrivateUsage]
 
 
-def _parser(**overrides: int) -> _SecuredStreamParser:
+def _parser(**overrides: int) -> SecuredStreamParser:
   """One secured parser with small budgets so attacks stay tiny; overrides tune single budgets."""
   values = {"max_stanza_bytes": 512, "max_depth": 4, "max_attributes": 6, "max_extensions": 3}
   values.update(overrides)
-  return _SecuredStreamParser(InboundXmlBudgets(**values))
+  return SecuredStreamParser(InboundXmlBudgets(**values))
 
 
-def _drain(parser: _SecuredStreamParser) -> list[tuple[str, str]]:
+def _drain(parser: SecuredStreamParser) -> list[tuple[str, str]]:
   return [(event, element.tag) for event, element in parser.read_events()]
 
 
@@ -133,6 +134,46 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertEqual(rejection.from_addr, "srv.unit.test/x")
     self.assertFalse(parser.take_stream_fatal())
     self.assertIsNone(parser.take_rejection())  # the verdict is single-shot
+
+  def test_condemned_stanza_records_its_original_tag_on_the_side_channel(self) -> None:
+    # The rejection fact travels in-process (issue #33): the substitute element is attribute-free
+    # and inert, and take_rejected_original_tag hands the gate the Clark tag the wire actually
+    # carried — once per condemned stanza, then nothing.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    parser.feed(b"<message xmlns='jabber:client' id='big' type='chat'><body>")
+    _ = _drain(parser)
+    parser.feed(b"x" * 600)
+    _ = _drain(parser)  # the pumped body; the verdict settles only at the closing tag
+    parser.feed(b"</body></message>")
+    substitutes = [element for event, element in parser.read_events() if event == "end"]
+    substitute = substitutes[-1]
+    self.assertEqual(substitute.tag, REJECTED_ELEMENT_TAG)
+    self.assertEqual(substitute.attrib, {})
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}message")
+    self.assertIsNone(parser.take_rejected_original_tag())
+    # The verdict channel is independent of the tag channel: the reply path still sees the verdict.
+    rejection = parser.take_rejection()
+    assert rejection is not None
+    self.assertEqual(rejection.stanza_id, "big")
+
+  def test_side_channel_hands_one_tag_per_condemned_stanza_in_wire_order(self) -> None:
+    # Two condemned stanzas sharing one drain each record their own tag, oldest first (the gate
+    # pops them at each substitute's dispatch), and the pops never touch the reply path's verdicts.
+    parser = _parser()
+    parser.feed(b"<s:stream xmlns:s='jabber:client'>")
+    _ = _drain(parser)
+    message = b"<message xmlns='jabber:client' id='m1' from='srv.unit.test/f'><a><b><c><d>x</d></c></b></a></message>"
+    iq = b"<iq xmlns='jabber:client' id='q1' from='srv.unit.test/f' type='get'><a><b><c><d>x</d></c></b></a></iq>"
+    parser.feed(message + iq)
+    _ = _drain(parser)
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}message")
+    self.assertEqual(parser.take_rejected_original_tag(), "{jabber:client}iq")
+    self.assertIsNone(parser.take_rejected_original_tag())
+    first, second = parser.take_rejection(), parser.take_rejection()
+    assert first is not None and second is not None
+    self.assertEqual((first.stanza_id, second.stanza_id), ("m1", "q1"))
 
   def test_non_ascii_stanza_name_bills_its_wire_bytes(self) -> None:
     # The closing tag's width is billed in bytes, not characters (module docstring): the one-character
@@ -355,6 +396,128 @@ class SecuredStreamParserTest(unittest.TestCase):
     self.assertIs(first.reason, StanzaViolationReason.DEPTH)
     self.assertIs(second.reason, StanzaViolationReason.DEPTH)
     self.assertIsNone(parser.take_rejection())
+
+
+class AdmissionClientSeamTest(unittest.TestCase):
+  """Direct client-seam tests without a stream: the read seams behave before any parser exists."""
+
+  def test_original_tag_channel_is_empty_before_the_first_parser(self) -> None:
+    # The gate pops only after init_parser installed the parser (issue #33); before that the
+    # client seam reports an empty channel instead of touching the missing parser.
+    client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
+    self.assertIsNone(client.take_rejected_original_tag())
+    # The drain boundary's clear behaves the same way before any parser exists.
+    self.assertEqual(client.clear_rejected_original_tags(), [])
+
+
+class DrainParserSwapTest(unittest.TestCase):
+  """The side channel stays balanced across slixmpp's mid-drain parser replacement (issue #33).
+
+  slixmpp's SASL success handler (feature_mechanisms, slixmpp 1.18) is the only caller that
+  replaces the parser while a ``data_received`` drain is dispatching; the balance argument this
+  pins lives on the side channel (admission.py, ``_rejected_original_tags``). The test drives the
+  seam directly: a synchronous inbound filter stands in for the SASL success handler, which needs
+  authenticated SASL state to reach.
+  """
+
+  def test_rejected_element_after_a_mid_drain_parser_swap_never_reaches_the_gate(self) -> None:
+    client = StreamManagementClientXMPP("probe@unit.test", "pw", InboundXmlBudgets(max_stanza_bytes=200))
+    client.register_plugin("xep_0198")  # pyright: ignore[reportUnknownMemberType]
+    gate = stream_management_gate(client)
+    # A resumption identity the swap window must neither destroy nor carry into a later stream.
+    gate.config["sm_id"] = "stale-session"
+
+    swapped: list[bool] = []
+    dispatched: list[str] = []
+
+    def swap_parser_mid_drain(stanza: StanzaBase) -> StanzaBase:
+      # Stands in for slixmpp's SASL success handler: synchronous, mid-drain, at an element's own
+      # dispatch, before the parser is asked for its next event.
+      if stanza.xml.tag == "{urn:unit.test}swap":
+        swapped.append(True)
+        client.init_parser()
+      return stanza
+
+    def record_dispatch(stanza: StanzaBase) -> StanzaBase:
+      dispatched.append(stanza.xml.tag)
+      return stanza
+
+    client.add_filter("in", swap_parser_mid_drain)
+    client.add_filter("in", record_dispatch)
+
+    # connection_made installs the stream's first parser; without a transport the test installs it
+    # itself (slixmpp's data_received drops bytes while self.parser is None).
+    client.init_parser()
+    client.data_received(
+      b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+    )
+    # One drain: the marker swaps the parser, then the oversized <stream:error> is condemned by the
+    # swapped-OUT parser. Its substitute must never dispatch — the reset depth bookkeeping aborts
+    # the drain at its own end event — so the gate never consults the replacement's empty channel,
+    # and the pending tag dies with the parser instead of being misread later.
+    client.data_received(
+      b"<swap xmlns='urn:unit.test'/>"
+      b"<stream:error><text xmlns='urn:ietf:params:xml:ns:xmpp-streams'>" + b"x" * 200 + b"</text></stream:error>"
+    )
+
+    self.assertEqual(swapped, [True])
+    # The substitute never reached slixmpp's stanza pipeline: the reset bookkeeping dispatches only
+    # the condemned element's direct children at the shifted root boundary and never its root, and a
+    # child is never replaced by a substitute (admission.py, the ``_rejected_original_tags`` field
+    # comment).
+    self.assertNotIn(REJECTED_ELEMENT_TAG, dispatched)
+    # Pin the dispatch shape the balance argument relies on (docs/99-TODO.md): the <text> child of
+    # the oversized <stream:error> dispatches as a top-level stanza before the root's end event
+    # aborts the drain; a slixmpp upgrade that changes this shape requires re-deriving the pairing.
+    self.assertIn("{urn:ietf:params:xml:ns:xmpp-streams}text", dispatched)
+    self.assertEqual(gate.sm_id, "stale-session")
+    self.assertFalse(gate._condemned)  # pyright: ignore[reportPrivateUsage]
+
+
+class DrainBoundaryChannelTest(unittest.TestCase):
+  """The drain boundary enforces the rejection side channel's balance invariant (issue #33 review).
+
+  No current code path leaves a tag on the channel across a drain (admission.py, the
+  ``_rejected_original_tags`` field comment), so the test injects the leftover to pin the boundary's
+  reaction: the stale fact is dropped with a warning instead of surviving into the next drain, where
+  a later substitute or a forged marker element could consume it.
+  """
+
+  def test_leftover_tag_is_dropped_at_the_drain_boundary_with_a_warning(self) -> None:
+    client = AdmissionClientXMPP("probe@unit.test", "pw", InboundXmlBudgets())
+    client.init_parser()
+    admission = client._admission  # pyright: ignore[reportPrivateUsage]
+    assert admission is not None
+    admission._rejected_original_tags.append("{jabber:client}message")  # pyright: ignore[reportPrivateUsage]
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as captured:
+      client.data_received(
+        b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+      )
+    self.assertTrue(any("kept unconsumed tags" in line for line in captured.output))
+    # The stale tag is gone: the next drain starts from an empty channel instead of misclassifying
+    # its first vetoed element (or a forged marker element) with the leftover.
+    self.assertEqual(list(admission._rejected_original_tags), [])  # pyright: ignore[reportPrivateUsage]
+
+
+class ForeignClientVetoedMarkerTest(unittest.TestCase):
+  """A vetoed-tag element is inert on a client without the admission layer (issue #33 review).
+
+  The xep_0198 registry override (stream_management.py) instantiates the wrapper's plugin for every
+  registration, but the side channel lives on the admission client: the gate's guard must treat a
+  foreign client's channel as empty instead of raising into the unguarded dispatch.
+  """
+
+  def test_vetoed_tag_element_never_raises_on_a_foreign_client(self) -> None:
+    client = ClientXMPP("probe@unit.test", "pw")
+    client.register_plugin("xep_0198")  # pyright: ignore[reportUnknownMemberType]
+    client.init_parser()
+    # Both marker shapes in one drain: the dispatch runs the guard's empty-channel path twice and
+    # the drain completes — the pre-guard implementation raised AttributeError here instead.
+    client.data_received(
+      b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' id='1' version='1.0'>"
+      b"<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{jabber:client}message'/>"
+      b"<vetoed xmlns='urn:xmpp-api-bridge:internal:admission'/>"
+    )
 
 
 class AdmissionSocketTest(unittest.IsolatedAsyncioTestCase):

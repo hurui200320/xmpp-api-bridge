@@ -283,7 +283,7 @@ slixmpp 1.18's `tostring` (`xmlstream/tostring.py`) contains a duplicated prefix
 top-level stream element — including slixmpp's own stock stream errors — serializes with a doubled stream
 prefix and reaches the wire as a malformed `<stream:stream:error>`. The admission layer bypasses the stanza
 serializer for its own stream-error closes by writing the RFC 6120 element raw
-(`src/xmpp_api_bridge/xmpp/admission.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
+(`src/xmpp_api_bridge/xmpp/admission_client.py`, `close_stream_with_error`); slixmpp's stock parse-error close still
 goes through the broken serializer.
 
 Impact on the wire: the doubled prefix puts two colons into the element name, which violates namespace
@@ -296,6 +296,25 @@ an upstream issue and only tracked here.
 Worth reporting upstream and revisiting on the next slixmpp upgrade: if the serializer is fixed, the raw write
 in `close_stream_with_error` can be dropped and slixmpp's stock parse-error close regains a well-formed wire
 form.
+
+## Upstream slixmpp Mid-Drain Parser Swap Resets Stream-Depth Bookkeeping
+
+slixmpp 1.18's SASL success handler (`features/feature_mechanisms/mechanisms.py`, `_handle_success`) calls
+`init_parser` synchronously in the middle of a `data_received` drain, and `init_parser` (`xmlstream.py`) resets
+`xml_depth` and `xml_root` in the same call. slixmpp's event loop keeps iterating the swapped-out parser's event
+generator, so bytes a server pipelines onto the old stream after `<success/>` are read against the reset
+bookkeeping: the next root-level element opens as a new stream root, its direct children dispatch as top-level
+stanzas through the full stanza pipeline (inbound filters and handlers) at the shifted boundary, and its
+root-level end event is read as the stream root closing and aborts the transport. A conforming server never
+sends anything between its `<success/>` and the client's replacement stream header, so the shape is only
+reachable from a protocol-violating peer. The abort is loud, but it is not clean: the dispatched children run
+as stanzas of the old, pre-restart stream before it, so the defect is recorded rather than worked around.
+
+The admission side channel's pairing relies on the abort half of this behavior; the balance argument lives on
+the channel's field comment (`src/xmpp_api_bridge/xmpp/admission.py`, `_rejected_original_tags`), and
+`DrainParserSwapTest` pins it. Worth reporting upstream and revisiting on the next slixmpp upgrade: if the swap
+ever starts preserving the depth bookkeeping, pipelined old-stream elements would dispatch normally again, and
+the side channel's pairing must be re-derived before the pinned test's assumptions hold.
 
 ## Upstream slixmpp XEP-0199 Keepalive Scheduling Defects
 
@@ -479,7 +498,7 @@ long-run measurement shows the accumulation matters.
 
 The admission layer answers every rejected stanza with a `resource-constraint` stanza error where the protocol
 permits one (20-NATS-Producer.md, Inbound XML Admission) and records one WARNING log line per rejection
-(`src/xmpp_api_bridge/xmpp/admission.py`, `_reply_rejection`). Depth, attribute, and extension violations can
+(`src/xmpp_api_bridge/xmpp/admission_client.py`, `_reply_rejection`). Depth, attribute, and extension violations can
 condemn stanzas far below `max_stanza_bytes`: a minimal depth-violating stanza is tens of bytes on the wire while
 each reply is one to two hundred, so a remote entity pumping such stanzas through the server obtains a bounded but
 repeated reply amplification and a log record per rejected stanza. The behavior matches the documented contract;

@@ -40,7 +40,7 @@ from slixmpp.plugins.xep_0030 import XEP_0030
 from slixmpp.plugins.xep_0115 import XEP_0115
 
 from xmpp_api_bridge.config import InboundXmlBudgets, TlsMode, XmppConfig
-from xmpp_api_bridge.xmpp.admission import AdmissionClientXMPP
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.errors import (
   XmppAuthenticationError,
   XmppClientError,
@@ -418,8 +418,9 @@ class XmppClient:
     """Build a fresh slixmpp client from XmppConfig (the factory seam of this wrapper).
 
     The client is a ``StreamManagementClientXMPP``: slixmpp's inbound parser is replaced by the
-    secure admission layer (see ``admission.py`` for its contract), with the budgets this wrapper
-    received, and the XEP-0198 handled gate rides on the same client (stream_management.py).
+    secure admission layer (see ``admission.py``/``admission_client.py`` for its contract), with the
+    budgets this wrapper received, and the XEP-0198 handled gate rides on the same client
+    (stream_management.py).
     """
     config = self._config
     jid = f"{config.jid}/{config.resource}" if config.resource is not None else config.jid

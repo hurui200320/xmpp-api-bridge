@@ -405,7 +405,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -436,7 +436,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -467,7 +467,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -503,7 +503,7 @@ class InconsistentAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -778,7 +778,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h=_MAX_SEQ)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -806,7 +806,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h="1_0")
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -834,7 +834,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_omit_h=True)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -863,7 +863,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     server = await self.start_server(post_bind=scripted, resume_answer_h="9" * 4301)
     client = self.client(server)
     await client.connect()
-    with self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs:
+    with self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs:
       await self.wait_until(
         lambda: (
           [transition.state for transition in self.transitions]
@@ -904,7 +904,7 @@ class ResumedPeerAckTest(StreamManagementTestCase):
     with (
       self.assertNoLogs("asyncio", level="ERROR"),
       self.assertNoLogs("slixmpp.xmlstream.stanzabase", level="ERROR"),
-      self.assertLogs("xmpp_api_bridge.xmpp.admission", level="WARNING") as logs,
+      self.assertLogs("xmpp_api_bridge.xmpp.admission_client", level="WARNING") as logs,
     ):
       await self.wait_until(
         lambda: (
@@ -1251,7 +1251,7 @@ class UnsolicitedResumedTest(StreamManagementTestCase):
       await client.connect(timeout_seconds=5.0)
     # The close is the gate's unusable-input rule (stream_management.py, _handle_resumed), not an
     # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
-    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream
+    # negotiation off (admission_client.py, _handle_stream_features), so the attempt fails as a stream
     # that closed before a session was established instead of racing a SASL-layer verdict.
     self.assertIn("stream closed before a session was established", str(caught.exception))
     self.assertEqual(server.connections, 1)
@@ -1563,8 +1563,8 @@ class PluginLifecycleTest(StreamManagementTestCase):
 class RejectedElementClassificationTest(StreamManagementTestCase):
   """A rejected element counts only when the wire carried a counted stanza (issue #16 review fixes).
 
-  The admission layer's vetoed substitute keeps the original Clark tag in its ``original-tag``
-  attribute (admission.py), and the gate classifies by it: the XEP-0198 sequence may only claim
+  The gate classifies a rejected element through the admission layer's in-process side channel
+  (admission_client.py, ``take_rejected_original_tag``; issue #33): the XEP-0198 sequence may only claim
   stanzas the server itself counts, and a rejected ``<stream:error>`` must reach the gate's
   condemned-stream rule instead of being silently dropped (verified gaps).
   """
@@ -1599,9 +1599,9 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
       await self.wait_enabled()
       # An oversized <stream:error> followed by the footer: the admission layer vetoes the element,
       # so the library's handler never sees it and the gate's own classification must run the
-      # condemned-stream rule (the vetoed substitute keeps the original tag) — otherwise the
-      # recovery would try to resume a session the server destroyed with the stream error (docs/20,
-      # Inbound XML Admission).
+      # condemned-stream rule (the gate reads the rejection's original tag from the side channel) —
+      # otherwise the recovery would try to resume a session the server destroyed with the stream
+      # error (docs/20, Inbound XML Admission).
       await peer.send(
         "<stream:error><text xmlns='urn:ietf:params:xml:ns:xmpp-streams'>"
         + "x" * 500
@@ -1666,11 +1666,194 @@ class RejectedElementClassificationTest(StreamManagementTestCase):
     # The condemned stream never resumed: no <resume> carries the destroyed session's identity.
     self.assertEqual(server.sm_resume_requests, [])
     await self.wait_until(lambda: server.sm_enable_count >= 2, message="the fresh stream never re-enabled SM")
+    # The enable answer crosses the socket asynchronously: the server-side counter can already count
+    # the <enable/> while the client has not processed <enabled/> yet (observed as a suite flake), so
+    # wait for the client's own state before reading it.
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the fresh enable never recorded its SM id")
     gate = self.gate()
-    self.assertIsNotNone(gate.sm_id)
     self.assertNotEqual(gate.sm_id, first_sm_id[0])
     self.assertEqual(gate.handled, 0)
     self.assertEqual(gate.pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+
+class ForgedMarkerInertTest(StreamManagementTestCase):
+  """A peer-forged admission marker element is inert (issue #33).
+
+  The gate classifies rejections through the admission layer's in-process side channel, never
+  through peer-visible XML: an admitted element in the marker namespace — with either forged
+  ``original-tag`` shape or none at all — pops nothing and changes no gate state.
+  """
+
+  # The exact shapes the issue's verified reproduction drives against a negotiated stream: the
+  # attribute is present (a real substitute no longer carries it), and the gate must not read it.
+  _FORGED_COUNTED = "<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{jabber:client}message'/>"
+  _FORGED_STREAM_ERROR = (
+    "<vetoed xmlns='urn:xmpp-api-bridge:internal:admission' original-tag='{http://etherx.jabber.org/streams}error'/>"
+  )
+
+  async def test_forged_counted_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The counted-stanza shape: classified from peer XML, the gate would enqueue a handled entry,
+      # advance handled to 1, and emit <a h='1'/> while the server sent no stanza at all (verified).
+      await peer.send(self._FORGED_COUNTED)
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The client's only acknowledgement is the answer to the server's request: the durable prefix
+    # never moved. (A settle window keeps the assertion from passing on the first ack of a sequence
+    # that would have run ahead.)
+    await self.wait_for_acks([0])
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [0])
+    gate = self.gate()
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    self.assertIsNotNone(gate.sm_id)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_stream_error_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+      # The stream-error shape: classified from peer XML, the gate would run the peer-stream-error
+      # rule — discard_resumption_state clears sm_id and condemns the gate while the stream stays
+      # open, and the wrapper answers no <r/> afterwards (verified).
+      await peer.send(self._FORGED_STREAM_ERROR)
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The enable round's answer may still be in flight when connect returns; the capture must wait
+    # for the client to have processed it, or the identity comparison races its own baseline.
+    await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+    gate = self.gate()
+    sm_id = gate.sm_id
+    await self.wait_for_acks([0])
+    # No state change: the resumption identity is intact, the stream never ended, and the
+    # acknowledgement request was answered normally.
+    self.assertEqual(gate.sm_id, sm_id)
+    # White-box: the condemnation flag is exactly the state the forgery must not set (issue #33).
+    self.assertFalse(gate._condemned)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(self.transitions, [])
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_stream_error_marker_in_the_reconnection_window_keeps_resumption(self) -> None:
+    first_sm_id: list[str] = []
+
+    async def scripted(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 1:
+        return
+      await self.wait_enabled()
+      await self.wait_until(lambda: self.gate().sm_id is not None, message="the enable never recorded its SM id")
+      sm_id = self.gate().sm_id
+      assert sm_id is not None
+      first_sm_id.append(sm_id)
+      # Abrupt transport loss with the SM session alive: sm_id survives the loss exactly while the
+      # inbound direction is not negotiated, which is the window the forged marker lands in.
+      peer.writer.close()
+
+    async def pre_bind(peer: _ScriptedPeer) -> None:
+      if self.scripted_server().connections != 2:
+        return
+      # The forged marker in the reconnection negotiation: the peer-stream-error rule would destroy
+      # the resumption identity here and force a fresh enable; the forged element must be admitted
+      # garbage instead, so the recovery resumes the live session (verified).
+      await peer.send(self._FORGED_STREAM_ERROR)
+
+    server = await self.start_server(pre_bind=pre_bind, post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    await self.wait_until(
+      lambda: (
+        [transition.state for transition in self.transitions] == [ConnectionState.DISCONNECTED, ConnectionState.RESUMED]
+      ),
+      message="the recovery never resumed past the forged marker",
+      timeout_seconds=10.0,
+    )
+    # The same SM session resumed: the forged marker neither destroyed nor desynced it, and it was
+    # never counted (a fresh enable would have restarted both the session and the counters).
+    gate = self.gate()
+    self.assertEqual(gate.sm_id, first_sm_id[0])
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_marker_next_to_a_real_rejection_steals_nothing(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # One drain: the forged marker first, then a genuinely oversized message. A classification
+      # that read peer XML would either count the forgery or let it steal the real rejection's tag
+      # from the channel; the acknowledgement must say exactly one stanza was handled.
+      oversized = (
+        f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
+      )
+      await peer.send(self._FORGED_COUNTED + oversized)
+      await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_for_acks([1, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_attribute_free_forged_marker_changes_no_gate_state(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The exact shape a real substitute now carries: no attributes at all. There is nothing on
+      # the element to classify from, so the marker must be inert through the empty side channel.
+      await peer.send("<vetoed xmlns='urn:xmpp-api-bridge:internal:admission'/>")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server)
+    await client.connect()
+    # The client's only acknowledgement is the answer to the server's request: the durable prefix
+    # never moved. (A settle window keeps the assertion from passing on the first ack of a sequence
+    # that would have run ahead.)
+    await self.wait_for_acks([0])
+    await asyncio.sleep(0.05)
+    self.assertEqual(self.scripted_server().sm_client_acks, [0])
+    gate = self.gate()
+    self.assertEqual(gate.handled, 0)
+    self.assertEqual(gate.pending_tokens(), ())
+    # The stream-error rule never ran either: the enable round's resumption identity is intact.
+    self.assertIsNotNone(gate.sm_id)
+    rtt = await client.ping(timeout_seconds=2.0)
+    self.assertGreaterEqual(rtt, 0.0)
+
+  async def test_forged_marker_after_a_real_rejection_steals_nothing(self) -> None:
+    async def scripted(peer: _ScriptedPeer) -> None:
+      await self.wait_enabled()
+      # The mirror order of the theft test above: the genuinely oversized message first, then the
+      # forged marker in the same drain. The substitute's own dispatch must already have consumed
+      # the rejection's tag, so the marker pops nothing and the acknowledgement still says exactly
+      # one stanza was handled.
+      oversized = (
+        f"<message from='peer@srv.unit.test/x' to='probe@srv.unit.test' type='chat'><body>{'x' * 500}</body></message>"
+      )
+      await peer.send(oversized + self._FORGED_COUNTED)
+      await self.wait_until(lambda: self.gate().handled >= 1, message="the rejected stanza was never counted")
+      await peer.send(f"<r xmlns='{_SM_NAMESPACE}' />")
+
+    server = await self.start_server(post_bind=scripted)
+    client = self.client(server, budgets=InboundXmlBudgets(max_stanza_bytes=200))
+    await client.connect()
+    await self.wait_for_acks([1, 1])
+    self.assertEqual(self.gate().handled, 1)
+    self.assertEqual(self.gate().pending_tokens(), ())
     rtt = await client.ping(timeout_seconds=2.0)
     self.assertGreaterEqual(rtt, 0.0)
 
@@ -1691,7 +1874,7 @@ class UnsolicitedRoundAnswerTest(StreamManagementTestCase):
       await client.connect(timeout_seconds=5.0)
     # The close is the gate's outstanding-round rule (stream_management.py, _handle_enabled), not an
     # establishment-guard verdict: it runs wherever the element arrives, and the close latches the
-    # negotiation off (admission.py, _handle_stream_features), so the attempt fails as a stream that
+    # negotiation off (admission_client.py, _handle_stream_features), so the attempt fails as a stream that
     # closed before a session was established.
     self.assertIn("stream closed before a session was established", str(caught.exception))
     self.assertEqual(server.connections, 1)

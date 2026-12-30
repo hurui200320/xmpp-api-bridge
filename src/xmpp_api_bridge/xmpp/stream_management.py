@@ -23,12 +23,15 @@ Gate semantics (docs/10-XMPP-Roadmap.md, Phase 0):
   (docs/20, Inbound XML Admission), so a completion or commit landing inside a condemned or closed stream's
   window is a typed no-op — and the acknowledgement is queued through the client's send path, so
   it reaches the wire after the rejection and protocol replies whose settlement it reports.
-  "Counted stanza" is decided by what the wire carried: an admission-rejected element enqueues an
+  "Counted stanza" is decided by what the wire carried, through the admission layer's in-process
+  side channel (admission_client.py, ``take_rejected_original_tag``) that this gate pops at the vetoed
+  substitute's own dispatch, never through peer-visible XML: a peer-forged marker element pops
+  nothing and is inert (issue #33). A rejected element enqueues an
   entry only when its original tag is one of the client-namespace message/presence/iq tags the
   server itself counts (``_COUNTED_STANZA_TAGS``) — any other rejected element (an oversized
   ``<stream:features>``, a non-stanza top-level element) would claim a stanza the server never sent
   and desync the sequence for the rest of the SM session (verified) — and a rejected
-  ``<stream:error>`` reaches the gate's peer-stream-error rule through the same tag, because the
+  ``<stream:error>`` reaches the gate's peer-stream-error rule through the same channel, because the
   library's handler never sees the vetoed substitute. That rule runs in every negotiation window,
   not only while the inbound direction is negotiated: the resumption identity (``sm_id``) survives
   a transport loss exactly while ``enabled_in`` is False, and a stream error the peer sends during
@@ -138,7 +141,7 @@ schedules the footer-writing ``_end_stream_wait`` as a task, and a latch set onl
 step would leave a one-turn window in which a commit queued its cumulative acknowledgement behind the
 closing tag (verified); the ``_end_stream_wait`` override stays as the backstop for callers that reach
 the library seam directly, and the peer's footer latches through the drain seam's footer branch
-(admission.py ``stream_footer_seen``). The closing-transport guard in ``send_ack`` bounds the
+(admission_client.py ``stream_footer_seen``). The closing-transport guard in ``send_ack`` bounds the
 footer-less teardown window instead: a commit landing while the keepalive abort is closing the
 transport writes nothing. The keepalive
 half-open teardown writes no footer at all: it aborts the transport without the closing tag
@@ -180,6 +183,7 @@ from slixmpp.stanza import Iq, Message, Presence, StreamError, StreamFeatures
 from slixmpp.xmlstream import StanzaBase
 
 from xmpp_api_bridge.xmpp.admission import REJECTED_ELEMENT_TAG
+from xmpp_api_bridge.xmpp.admission_client import AdmissionClientXMPP
 from xmpp_api_bridge.xmpp.stream_management_rounds import handle_sm_feature_rounds
 from xmpp_api_bridge.xmpp.values import InboundStanzaToken
 
@@ -274,7 +278,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     # holds, nothing may follow the stream error on the wire (docs/20, Inbound XML Admission): the
     # drain seam completes nothing, a commit is a typed ``False``, and an acknowledgement request is
     # not answered. The flag is the gate's single source for that rule — every path that latches the
-    # admission layer's close (admission.py, ``_closing``) funnels through the same discard, so the
+    # admission layer's close (admission_client.py, ``_closing``) funnels through the same discard, so the
     # gate reads its own flag instead of the layer's latch.
     self._condemned = False
     # The clean-end-of-stream flag (module docstring, the write latch): set by
@@ -291,10 +295,32 @@ class PublicationAwareStreamManagement(XEP_0198):
     deliberately does not call it. Counted stanzas enqueue one entry each; the counter moves only
     when a completed prefix unblocks (``_advance_prefix``). The rejected-``<stream:error>`` rule
     runs before the ``enabled_in`` gate (module docstring, "Counted stanza"): the resumption
-    identity lives exactly in the windows where the inbound direction is not negotiated.
+    identity lives exactly in the windows where the inbound direction is not negotiated. The
+    rejection fact travels through the admission layer's in-process side channel, never through
+    peer-visible XML (module docstring, "Counted stanza"; issue #33).
     """
-    if stanza.xml.tag == REJECTED_ELEMENT_TAG and stanza.xml.get("original-tag") == _STREAM_ERROR_TAG:
-      self._on_peer_stream_error(stanza)
+    if stanza.xml.tag == REJECTED_ELEMENT_TAG:
+      # A condemned element the admission layer swapped out (admission.py): the substitute is
+      # inert, and its original Clark tag comes from the side channel — popped exactly here, at
+      # the substitute's own dispatch (admission.py, the channel's balance invariant). A
+      # vetoed-tag element the peer sent itself pops nothing and falls through both rules below
+      # as inert (issue #33).
+      client = self.xmpp
+      # The registry override (module docstring) instantiates this plugin for every xep_0198
+      # registration, but the side channel lives on the admission client (admission_client.py): a foreign
+      # client has no channel to consult, so its vetoed-tag element is inert instead of raising
+      # into the unguarded dispatch (issue #33 review).
+      original_tag = client.take_rejected_original_tag() if isinstance(client, AdmissionClientXMPP) else None
+      if original_tag == _STREAM_ERROR_TAG:
+        self._on_peer_stream_error(stanza)
+      elif self.enabled_in and original_tag in _COUNTED_STANZA_TAGS:
+        # Only an element the server itself counts — a message, presence, or iq in the client
+        # namespace — may enqueue a handled entry, because the sequence would otherwise claim a
+        # stanza the server never sent and desync against its count for the rest of the SM
+        # session (verified). The rejection reply of a counted stanza is issued or dropped
+        # before the drain ends, so the drain seam is the completion point (docs/20, Inbound
+        # XML Admission).
+        self._gate_enqueue(publication_backed=False)
       return stanza
     if not self.enabled_in:
       return stanza
@@ -302,17 +328,6 @@ class PublicationAwareStreamManagement(XEP_0198):
       # IQ handling completes inside the XMPP layer (module docstring), so only message and
       # presence are publication-backed.
       self._gate_enqueue(publication_backed=not isinstance(stanza, Iq))
-    elif stanza.xml.tag == REJECTED_ELEMENT_TAG:
-      # A condemned element the admission layer swapped out (admission.py): only an element the
-      # server itself counts — a message, presence, or iq in the client namespace — may enqueue a
-      # handled entry, because the sequence would otherwise claim a stanza the server never sent
-      # and desync against its count for the rest of the SM session (verified). A rejected
-      # ``<stream:error>`` took the peer-stream-error rule above, before this gate. The rejection
-      # reply of a counted stanza is issued or dropped before the drain ends, so the drain seam is
-      # the completion point (docs/20, Inbound XML Admission).
-      original_tag = stanza.xml.get("original-tag")
-      if original_tag in _COUNTED_STANZA_TAGS:
-        self._gate_enqueue(publication_backed=False)
     return stanza
 
   def _gate_enqueue(self, *, publication_backed: bool) -> None:
@@ -403,7 +418,7 @@ class PublicationAwareStreamManagement(XEP_0198):
     """Latch the clean end of the current stream; nothing may follow its closing tag (module docstring).
 
     The latch's callers (the client subclass's ``disconnect`` override, its ``_end_stream_wait``
-    backstop, and the drain seam's footer branch via admission.py ``stream_footer_seen``) and its
+    backstop, and the drain seam's footer branch via admission_client.py ``stream_footer_seen``) and its
     effects — the write paths suppressed exactly as under the condemnation flag while the
     resumption state is kept — are the module docstring's rules (the write latch; docs/20, Inbound
     XML Admission; docs/10-XMPP-Roadmap.md, Phase 0).

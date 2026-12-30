@@ -47,6 +47,31 @@ code, look for bugs from the following perspectives:
 
 This project has automated checks for linting and formatting, during review, focus on actual logic instead of formatting.
 
+## Trust and defense boundaries
+
+Inbound XMPP data is untrusted input — RFC 6120 lets the peer send arbitrary bytes, and a buggy server sends
+garbage without malice. The c2s server itself, however, is a deployment-time trust decision owned by the
+operator's configuration and TLS authentication. From these two facts:
+
+- Defend: anything inbound that can crash the process, wedge the event loop, or silently corrupt bridge
+  state — framing and budget violations, inconsistent peer bookkeeping, and any peer element that would flip
+  an internal state machine (counters, identities, latches). The reaction is either inert handling or a loud
+  typed close (stream error / `status=ERROR` reply), never a silent state change. Internal facts must not be
+  read out of peer-visible data; they travel in-process (for example the admission rejection side channel,
+  the gate's outstanding-round marker).
+- Do not defend: a malicious or buggy server's out-of-process capabilities (dropping, altering, duplicating,
+  or withholding stanzas; fabricating message content or origins) and a compromised transport (TLS
+  termination is the trust boundary). Validate where the protocol gives us a check — acknowledgement
+  accounting closes the stream on inconsistency — but never build mechanisms premised on hostility: the
+  Defend bullet's premise is arbitrary peer input (a buggy server sends the same bytes), so defending
+  what the peer sends is never "building against a hostile server", and the out-of-process items above
+  stay undefended however hostile the server is.
+
+Review discipline: when a proposed defense cannot be classified by the two bullets above, resolve the
+boundary question first (in the issue or docs) instead of merging a preventive mechanism "just in case".
+Extra mechanisms for hypothetical attackers (rate limits, alerting, config knobs) are scope creep unless a
+documented requirement demands them.
+
 ## Internal architecture invariants
 
 These constraints come from the design discussion (see Reference) and must hold in the implementation.
