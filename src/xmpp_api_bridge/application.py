@@ -227,11 +227,22 @@ class ApplicationCoordinator:
     callers must therefore use ``request_stop`` — which preempts a running startup through the
     supervised wait — instead of calling ``stop()`` directly; ``run`` is the only production
     driver, and the suites call ``stop()`` directly only at settled lifecycle points.
+
+    A cancellation landing inside the sequence (for example a caller cancelling during the drain
+    join) puts the flag back down as the cancellation propagates: every stage of the sequence is
+    idempotent, so a later ``stop()`` re-runs it and finishes whatever the cancelled one left
+    unreleased.
     """
     if self._stopped:
       return
     self._stopped = True
-    await self._stop_sequence()
+    try:
+      await self._stop_sequence()
+    except asyncio.CancelledError:
+      # A cancelled sequence must not block a retry: the flag comes back down so a later stop() can
+      # finish the release (every stage of the sequence is idempotent).
+      self._stopped = False
+      raise
 
   # Startup.
 
@@ -324,8 +335,9 @@ class ApplicationCoordinator:
       self._enter_terminal_startup_failure(f"the OMEMO storage could not be opened and locked: {exc}")
       return
     self._status.mark_storage_ready()
-    # Stage 3: NATS connect and expected-stream validation, fail fast at startup (docs/20 ...,
-    # Publication Failure, Readiness, and Recovery). The connect retries an unreachable server or
+    # Stage 3: NATS connect and expected-stream validation (docs/20-NATS-Producer.md, Publication
+    # Failure, Readiness, and Recovery; the outcome classification lives in
+    # ``_validate_expected_stream``). The connect retries an unreachable server or
     # a rejected handshake under the pinned policy, so a raise means a connection that can never
     # be established; the wire seam classifies those transport verdicts into the typed
     # ``NatsConnectError``, and every other exception propagates as a bug escape instead of being
@@ -538,6 +550,12 @@ class ApplicationCoordinator:
       event = self._build_connection_event(observed)
       try:
         await self._publisher.publish(event)
+      except asyncio.CancelledError:
+        # The drain's own cancellation landing inside the publication (the shutdown join fallback's
+        # stuck-attempt case) is still a drain exit: report the loss period it leaves unresolved
+        # before propagating (``_report_pending_coalesced``; the loop docstring's cancellation exit).
+        self._report_pending_coalesced()
+        raise
       except PublicationFailure as failure:
         if not failure.terminal:
           # The publisher was closed by shutdown: the event stays unconfirmed by design

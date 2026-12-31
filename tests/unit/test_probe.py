@@ -2,10 +2,12 @@
 
 Every test drives the real listener over real loopback TCP with real asyncio clients; the only substitute is
 the read-only status seam the listener itself declares (AGENTS.md, "Mock hygiene"): a static provider
-returning one fixed snapshot, or the real ``RuntimeStatus`` owner. No unittest.mock object appears in this
-module. Timing tests use sub-second configured deadlines with generous margins, and the client reader
-tolerates connection resets so assertions stay deterministic (the listener's close protocol makes responses
-reliable; a reset can only follow an already-delivered response or a response-less close).
+returning one fixed snapshot, or the real ``RuntimeStatus`` owner. The one exception is the cancellation
+test's gated fault injection into the event loop's own sleep (``asyncio.tasks.sleep``, justified at the
+patch site), which parks the serving start deterministically — the same pattern as the storage suite's
+gated executor seam. Timing tests use sub-second configured deadlines with generous margins, and the client
+reader tolerates connection resets so assertions stay deterministic (the listener's close protocol makes
+responses reliable; a reset can only follow an already-delivered response or a response-less close).
 
 Contract references point at docs/40-Health-Probe.md.
 """
@@ -16,6 +18,7 @@ import unittest
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from unittest import mock
 
 from xmpp_api_bridge.config import ProbeConfig
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
@@ -627,6 +630,48 @@ class ListenerLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await listener.stop()
     with self.assertRaises(ConnectionRefusedError):
       await asyncio.open_connection("127.0.0.1", port)
+
+  async def test_a_cancelled_start_leaves_a_releasable_server(self) -> None:
+    """A cancelled start must not leak the bound listening socket (the staged startup's preemption).
+
+    The composition's stop preemption cancels the startup task while ``start`` is in flight
+    (application.py, ``_start_supervised``). CPython's ``create_server`` serves the sockets and then
+    awaits one loop iteration before returning, so a cancellation landing there discards the created
+    server while its socket stays bound and ``stop`` could no longer reach it. ``start`` therefore
+    binds with ``start_serving=False`` and takes ownership of the server before awaiting the serving
+    start (start docstring); this test parks exactly that await and proves ``stop`` releases the port.
+    """
+    port = _free_port()
+    listener = ProbeListener(
+      ProbeConfig(listen_address="127.0.0.1", listen_port=port), _StaticProvider(_snapshot(None))
+    )
+    real_sleep = asyncio.tasks.sleep
+    reached = asyncio.Event()
+    gate = {"armed": True}
+
+    async def gated_sleep(delay: float, result: object = None) -> object:
+      # The patch target is the event loop's own sleep (outside the AGENTS.md mock allow-list),
+      # justified like the storage suite's gated executor seam: it parks the serving start's
+      # one-loop-iteration yield so the cancellation lands deterministically inside it. It parks at
+      # most once and then passes every call through.
+      if delay == 0 and gate["armed"]:
+        gate["armed"] = False
+        reached.set()
+        await asyncio.Event().wait()  # never set: the test cancels the parked start instead
+      return await real_sleep(delay, result)
+
+    with mock.patch("asyncio.tasks.sleep", gated_sleep):
+      start_task = asyncio.create_task(listener.start())
+      await asyncio.wait_for(reached.wait(), 5.0)
+      start_task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await start_task
+    # The instance holds the bound server even though start never returned, so stop can release it.
+    self.assertIsNotNone(listener._server)  # pyright: ignore[reportPrivateUsage] - white-box test
+    await listener.stop()
+    with self.assertRaises(ConnectionRefusedError):
+      await asyncio.open_connection("127.0.0.1", port)
+    await listener.stop()
 
   async def test_stop_waits_for_in_flight_handlers_and_leaves_no_tasks(self) -> None:
     listener = ProbeListener(

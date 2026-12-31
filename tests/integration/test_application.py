@@ -205,14 +205,16 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     def capturing_compose(parsed: BridgeConfig) -> ApplicationCoordinator:
       coordinator = compose(parsed)
       captured.append(coordinator)
+      # Record the handle on the test as soon as the coordinator exists: a failed startup wait
+      # (``_wait_probe`` below) must still leave ``asyncTearDown`` a coordinator to request the
+      # graceful stop on, instead of falling back to the cancellation that skips the uniform
+      # teardown (the tearDown docstring).
+      self._coordinator = coordinator
       return coordinator
 
     task = asyncio.create_task(run_bridge(config, compose=capturing_compose))
     self._bridge_task = task
     await self._wait_probe(config, _READY, 503)
-    # The probe listener only answers once compose constructed the coordinator, so the capture is
-    # populated by the time the first probe succeeded.
-    self._coordinator = captured[0]
     return task, config, relay, captured[0]
 
   async def _settle_server_caps(self, coordinator: ApplicationCoordinator) -> None:

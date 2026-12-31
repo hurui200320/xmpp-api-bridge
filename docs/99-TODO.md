@@ -307,7 +307,16 @@ worker and releases the lock the worker acquired (omemo_storage's cancelled-open
 activity-state window, the drain-exit flushes, and the cancelled-open join have no real-server
 driver and stay unit-covered — re-measuring 71.15%, and the threshold moved to 70.9% (the
 measured total minus the observed run-to-run gap of the environment-dependent disconnect-reason
-classification; the same unit-locked pattern as the previous moves).
+classification; the same unit-locked pattern as the previous moves). The issue #17 re-review
+round (this PR's second verification pass) made the probe listener's start cancellation-safe
+(the instance takes ownership of the bound server before the serving start is awaited, so a stop
+preemption landing there can no longer leak the bound listening socket; probe/listener.py's
+`start` docstring), made a cancelled shutdown sequence retryable (a cancelled `stop` puts the
+idempotence flag back down so a later `stop` finishes the release), completed the drain's
+cancellation exit (a cancellation landing inside a publication reports the loss period it leaves
+unresolved), and recorded the composed coordinator on the integration test before the startup
+wait so a failed wait can still stop it gracefully; the touched lines are integration-counted,
+re-measuring 71.09%, and the threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

@@ -31,9 +31,12 @@ Lifecycle
 =========
 
 ``start`` binds the listener; a bind failure raises ``ProbeListenerError`` and is fatal at the composition root
-(docs/40-Health-Probe.md, Listener and Lifecycle). ``stop`` stops admission, closes the listening socket, and
-waits for the in-flight handlers, whose per-connection ``read_timeout_seconds`` deadline bounds the drain; it
-is idempotent. A listener instance is single-use: a stopped listener cannot be started again.
+(docs/40-Health-Probe.md, Listener and Lifecycle). A cancelled start leaves nothing the caller cannot release:
+the instance holds the bound server before the serving start is awaited, so ``stop`` closes it even though
+``start`` never returned (the staged startup's stop preemption cancels this stage, application.py). ``stop``
+stops admission, closes the listening socket, and waits for the in-flight handlers, whose per-connection
+``read_timeout_seconds`` deadline bounds the drain; it is idempotent. A listener instance is single-use: a
+stopped listener cannot be started again.
 
 Public API: ``ProbeListener`` and ``ProbeListenerError``.
 """
@@ -171,25 +174,41 @@ class ProbeListener:
     return (self._config.listen_address, self._config.listen_port)
 
   async def start(self) -> None:
-    """Bind the listener; a bind failure is fatal (``ProbeListenerError``), per docs/40-Health-Probe.md."""
+    """Bind the listener and start serving; a bind failure is fatal (``ProbeListenerError``), per docs/40.
+
+    Cancellation-safe (the staged startup's stop preemption cancels this stage, application.py): the
+    server is bound with ``start_serving=False`` and the instance takes ownership of it (``_server``)
+    before the serving start is awaited, so a cancellation during the serving start leaves a server
+    ``stop`` can release instead of a bound listening socket nothing references. (CPython's
+    ``create_server`` serves the sockets and then awaits one loop iteration before returning; a
+    cancellation landing there discards the created server while its socket stays bound.) A
+    serving-start failure after a successful bind propagates loudly: it can only be a pathological
+    selector failure on a just-bound socket, and the composition's fatal path releases the listener
+    either way.
+    """
     if self._started:
       raise ProbeListenerError("a probe listener instance cannot be started twice")
     self._admission_closed = False
     try:
-      self._server = await asyncio.start_server(
+      server = await asyncio.start_server(
         self._on_connection,
         self._config.listen_address,
         self._config.listen_port,
         # The stream limit enforces max_request_bytes on the request-head read (module docstring, wire
-        # contract); the kernel backlog is bounded by the same admission limit.
+        # contract); the kernel backlog is bounded by the same admission limit. start_serving=False
+        # removes create_server's post-serving await (start docstring); the serving start is awaited
+        # below, after the instance already holds the server.
         limit=self._config.max_request_bytes,
         backlog=self._config.max_pending_connections,
+        start_serving=False,
       )
     except OSError as exc:
       raise ProbeListenerError(
         f"cannot bind the probe listener on {self._config.listen_address}:{self._config.listen_port}: {exc}"
       ) from exc
+    self._server = server
     self._started = True
+    await server.start_serving()
 
   async def stop(self) -> None:
     """Stop admission, close the listening socket, and drain the in-flight handlers; idempotent."""

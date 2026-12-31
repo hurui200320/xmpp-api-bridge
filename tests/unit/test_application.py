@@ -857,6 +857,38 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.connection.publish_once.side_effect = publish_side_effect
     return harness, entered
 
+  async def test_a_cancelled_publish_reports_the_pending_loss_period(self) -> None:
+    """Cancellation landing inside a publication is still a drain exit reporting the loss period.
+
+    The shutdown join fallback cancels the drain while it is inside ``publish`` (the bounded join's
+    stuck-attempt case, ``_join_drain``); the loop docstring's cancellation exit must still report
+    the coalesced stream ends of the loss period the drain leaves unresolved.
+    """
+    harness, entered = await self._harness_with_stuck_second_attempt()
+    await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the first observation is queued, the second is folded into its
+      # loss period, and the drain is cancelled while publishing the first event.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      await self._wait_until(lambda: entered.is_set(), "the drain never entered the stuck attempt")
+      drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+      assert drain is not None
+      drain.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await drain
+    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
+    # The cancelled drain left its started stages running; the caller (a process teardown) releases
+    # them, and nothing the coordinator created may remain.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
   async def test_the_drain_join_fallback_cancels_a_stuck_attempt(self) -> None:
     harness, entered = await self._harness_with_stuck_second_attempt()
     with mock.patch.object(harness.coordinator, "_shutdown_drain_join_seconds", 0.2):
@@ -938,14 +970,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
     assert drain is not None
     self.assertTrue(drain.done(), "the cancelled stop abandoned the drain it was joining")
-    # A cancelled stop leaves the flag set, so the caller cleans up what the sequence had not
-    # reached; the cancellation contract itself is the behavior under test here.
-    await harness.connection.close()
-    await harness.listener.stop()
-    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage]
-    assert storage is not None
-    await storage.close()
-    await assert_quiescent(self)
+    # A cancelled stop put the idempotence flag back down (stop docstring), so a retry re-runs the
+    # sequence and finishes what the cancelled one left unreleased; every stage is idempotent.
+    await harness.coordinator.stop()
+    await self._assert_stopped_cleanly(harness)
 
 
 class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
@@ -1329,7 +1357,7 @@ class MainEntryPointTest(unittest.TestCase):
 
     ``loop.remove_signal_handler`` resets a signal to its platform default instead of the
     previous handler, so the helper must re-install what ``signal.getsignal`` captured; a
-    regression here would leave SIGTERM at SIG_DFL and terminate an embedding process.
+    regression here would leave a signal at SIG_DFL and terminate an embedding process.
     """
     previous_int = signal.getsignal(signal.SIGINT)
     previous_term = signal.getsignal(signal.SIGTERM)
@@ -1339,6 +1367,7 @@ class MainEntryPointTest(unittest.TestCase):
       received.append(signum)
 
     signal.signal(signal.SIGTERM, custom)
+    signal.signal(signal.SIGINT, custom)
     try:
 
       async def scenario() -> None:
@@ -1346,11 +1375,15 @@ class MainEntryPointTest(unittest.TestCase):
           pass
 
       asyncio.run(scenario())
-      # The loop's handler was removed and the caller's own handler is back in place; asserted
-      # before the signal is sent, so a broken restore fails the test instead of the process.
+      # The loop's handlers were removed and the caller's own handlers are back in place; asserted
+      # before the signals are sent, so a broken restore fails the test instead of the process.
+      # Both installed signals are asserted: a regression on either would leave it at SIG_DFL and
+      # terminate an embedding process.
       self.assertIs(signal.getsignal(signal.SIGTERM), custom)
+      self.assertIs(signal.getsignal(signal.SIGINT), custom)
       os.kill(os.getpid(), signal.SIGTERM)
-      self.assertEqual(received, [signal.SIGTERM])
+      os.kill(os.getpid(), signal.SIGINT)
+      self.assertEqual(received, [signal.SIGTERM, signal.SIGINT])
     finally:
       signal.signal(signal.SIGTERM, previous_term)
       signal.signal(signal.SIGINT, previous_int)
