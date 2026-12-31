@@ -89,7 +89,7 @@ def compose(config: BridgeConfig) -> ApplicationCoordinator:
   def on_stream_transition(transition: StreamTransition) -> None:
     # Observation-time reporting: BridgeStatus.xmppState describes the transport as it is
     # (docs/30-NATS-RPC.md), so the setter runs here instead of in the publication-ordered drain
-    # (xmpp_activity_state, application.py). Both calls are synchronous and never block.
+    # (xmpp_activity_state, transitions.py). Both calls are synchronous and never block.
     status.set_xmpp_state(xmpp_activity_state(transition))
     transitions.enqueue(transition)
 

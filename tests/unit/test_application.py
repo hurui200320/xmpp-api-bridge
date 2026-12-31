@@ -1144,11 +1144,20 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     inbox.enqueue(lost)  # period 2 opens
     inbox.enqueue(lost)  # folded into period 2
     inbox.enqueue(resumed2)  # period 2 closes; its count rides on resumed2
-    self.assertEqual((await inbox.get()).coalesced, 0)
-    self.assertEqual((await inbox.get()).coalesced, 1)
-    self.assertEqual((await inbox.get()).coalesced, 0)
-    self.assertEqual((await inbox.get()).coalesced, 1)
-    # Every period's count was snapshotted onto its own establishment: nothing stays pending.
+    handed = await inbox.get()
+    self.assertEqual(handed.coalesced, 0)
+    inbox.release(handed)
+    handed = await inbox.get()
+    self.assertEqual(handed.coalesced, 1)
+    inbox.release(handed)
+    handed = await inbox.get()
+    self.assertEqual(handed.coalesced, 0)
+    inbox.release(handed)
+    handed = await inbox.get()
+    self.assertEqual(handed.coalesced, 1)
+    inbox.release(handed)
+    # Every period's count was snapshotted onto its own establishment and left with the consumed
+    # observation: nothing stays pending for the exit report.
     self.assertEqual(inbox.take_coalesced_count(), 0)
 
   async def test_getting_an_establishment_keeps_a_queued_loss_period_open(self) -> None:
@@ -1257,6 +1266,69 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
       await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
+    self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    await assert_quiescent(self)
+
+  async def test_the_stop_exit_reports_counts_of_a_discarded_dequeued_observation(self) -> None:
+    """A stop racing the handoff still reports the discarded observation's folded stream ends.
+
+    The inbox keeps a handed-out observation's count charged until the drain consumes it
+    (``TransitionInbox.release``): when the stop request wins the race between the inbox ``get``
+    completing and the drain reading the result, the dequeued establishment is discarded
+    unpublished and must not take its period's folded count out of the bridge's logs
+    (docs/20-NATS-Producer.md, coalescing rule). White-box direct drive, like the dropped
+    observation exit test above; the loss event itself was published one attempt earlier.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    epoch = _epoch()
+    coordinator._current_epoch = epoch  # pyright: ignore[reportPrivateUsage] - white-box test
+
+    class _StopArmedAfterTheFirstPublish:
+      """A stop event the drain's own publication arms.
+
+      The next iteration's inbox ``get`` then completes in the same turn the stop does, so the
+      establishment observation is dequeued and discarded before the drain reads it — the exact
+      race the release contract covers.
+      """
+
+      def __init__(self) -> None:
+        self.armed = False
+
+      async def wait(self) -> None:
+        if not self.armed:
+          await asyncio.Event().wait()
+        await asyncio.sleep(0)
+
+      def is_set(self) -> bool:
+        return self.armed
+
+      def set(self) -> None:
+        self.armed = True
+
+    stop_event = _StopArmedAfterTheFirstPublish()
+    coordinator._stop_event = cast("asyncio.Event", stop_event)  # pyright: ignore[reportPrivateUsage] - white-box test
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch))
+    calls = {"count": 0}
+
+    async def publish_side_effect(**_kwargs: object) -> wire.PublishAttempt:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        # The loss event's publication closes the period: the establishment that carries its
+        # folded count queues behind it, and the stop arms for the drain's next iteration.
+        harness.report_transition(resumed)
+        stop_event.armed = True
+      return _confirmed_attempt()
+
+    harness.connection.publish_once.side_effect = publish_side_effect
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: one queued stream end, one folded into its period, and the
+      # establishment that closes the period carries the folded count on it.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(calls["count"], 1, "the stop exit published the discarded establishment")
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 

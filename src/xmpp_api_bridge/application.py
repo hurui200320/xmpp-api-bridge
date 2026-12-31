@@ -540,6 +540,9 @@ class ApplicationCoordinator:
           self._report_pending_coalesced()
           return
         observed = get_task.result()
+        # The drain took the observation over (transitions.py, ``release``): its folded count
+        # leaves the exit report's reach, and a drain exit from here on cannot report it again.
+        self._transitions.release(observed)
       except asyncio.CancelledError:
         # A cancellation landing in the iteration's cleanup awaits — the join of the cancelled
         # stop-wait sibling, or of the abandoned get — is still a drain exit: report the loss
@@ -587,10 +590,11 @@ class ApplicationCoordinator:
 
     A loss period's summary rides on the establishment observation that ends it (docs/20 ...,
     Unified Ingestion and Publication Order, coalescing rule); a period that never reaches an
-    establishment, or whose establishment observation the exit abandons unpublished, has no
+    establishment, or whose establishment observation the exit abandons unconsumed, has no
     published carrier, so every drain exit reports the open period's pending count plus the
-    counts riding still-queued observations here and the folded attempts stay visible in the
-    bridge's logs (transitions.py, ``TransitionInbox``).
+    counts riding observations the drain has not consumed — queued, or handed out by ``get`` and
+    not yet released (transitions.py, ``TransitionInbox``) — and the folded attempts stay visible
+    in the bridge's logs.
     """
     count = self._transitions.take_coalesced_count()
     if count:
