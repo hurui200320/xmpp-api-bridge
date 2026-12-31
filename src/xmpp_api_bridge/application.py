@@ -198,9 +198,10 @@ class ApplicationCoordinator:
       # ``_start_supervised``'s join of the cancelled stop-wait helper, after the startup had
       # already created the drain but before ``_supervise`` took over its supervision. The
       # no-abandoned-tasks rule owns the drain here: cancel and join it before the cancellation
-      # propagates; the started stages stay the caller's cleanup (the cancellation contracts of
-      # the two stages). Cancelling a finished or already-cancelling drain is a no-op, and the
-      # gather on done tasks completes without yielding.
+      # propagates; the started stages stay the caller's cleanup (the composition root's
+      # ``run_bridge`` is the caller that runs the uniform shutdown before propagating; the
+      # cancellation contracts of the two stages). Cancelling a finished or already-cancelling
+      # drain is a no-op, and the gather on done tasks completes without yielding.
       drain = self._drain_task
       if drain is not None:
         drain.cancel()
@@ -509,8 +510,8 @@ class ApplicationCoordinator:
     per attempt; every
     other transition queues without dropping, because it is a fact that must be published in
     order. Each period's folded stream ends are reported in the summary log: the count rides on
-    the establishment observation that ends the period, and an unresolved period's still-pending
-    count is reported at the drain's own exits (``_report_pending_coalesced``).
+    the establishment observation that ends the period, and a period without a published summary
+    reports its folded count at the drain's own exits (``_report_pending_coalesced``).
 
     The wait for the next observation also listens for the stop event: a shutdown must wake a
     drain suspended on an empty queue instead of joining it only after the bounded fallback
@@ -530,14 +531,22 @@ class ApplicationCoordinator:
         await asyncio.gather(get_task, stop_wait, return_exceptions=True)
         self._report_pending_coalesced()
         raise
-      stop_wait.cancel()
-      await asyncio.gather(stop_wait, return_exceptions=True)
-      if self._stop_event.is_set():
-        get_task.cancel()
-        await asyncio.gather(get_task, return_exceptions=True)
+      try:
+        stop_wait.cancel()
+        await asyncio.gather(stop_wait, return_exceptions=True)
+        if self._stop_event.is_set():
+          get_task.cancel()
+          await asyncio.gather(get_task, return_exceptions=True)
+          self._report_pending_coalesced()
+          return
+        observed = get_task.result()
+      except asyncio.CancelledError:
+        # A cancellation landing in the iteration's cleanup awaits — the join of the cancelled
+        # stop-wait sibling, or of the abandoned get — is still a drain exit: report the loss
+        # period it leaves unresolved before propagating (the same exit contract as the wait's
+        # handler above).
         self._report_pending_coalesced()
-        return
-      observed = get_task.result()
+        raise
       if observed.transition.state is not ConnectionState.DISCONNECTED:
         # The establishment ends the loss period: one summary line reports the stream ends the
         # inbox folded into THIS period — the count rides on the observation (``TransitionInbox``),
@@ -574,18 +583,19 @@ class ApplicationCoordinator:
         return
 
   def _report_pending_coalesced(self) -> None:
-    """Report the folded stream ends of an unresolved loss period at one of the drain's exits.
+    """Report folded stream ends without a published summary at one of the drain's exits.
 
-    A loss period that never reaches an establishment — a permanently failing recovery, or the
-    shutdown racing the retry loop — has no establishment observation to carry its summary
-    (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order, coalescing rule), so
-    every drain exit reports the still-pending count here and the folded attempts stay visible
-    in the bridge's logs.
+    A loss period's summary rides on the establishment observation that ends it (docs/20 ...,
+    Unified Ingestion and Publication Order, coalescing rule); a period that never reaches an
+    establishment, or whose establishment observation the exit abandons unpublished, has no
+    published carrier, so every drain exit reports the open period's pending count plus the
+    counts riding still-queued observations here and the folded attempts stay visible in the
+    bridge's logs (transitions.py, ``TransitionInbox``).
     """
     count = self._transitions.take_coalesced_count()
     if count:
       _LOGGER.warning(
-        "coalesced %d redundant DISCONNECTED stream-end observations of a loss period without an establishment",
+        "coalesced %d redundant DISCONNECTED stream-end observations without a published loss-period summary",
         count,
       )
 

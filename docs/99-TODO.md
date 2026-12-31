@@ -316,7 +316,29 @@ idempotence flag back down so a later `stop` finishes the release), completed th
 cancellation exit (a cancellation landing inside a publication reports the loss period it leaves
 unresolved), and recorded the composed coordinator on the integration test before the startup
 wait so a failed wait can still stop it gracefully; the touched lines are integration-counted,
-re-measuring 71.09%, and the threshold stays at 70.9%.
+re-measuring 71.09%, and the threshold stays at 70.9% (the
+measured total minus the observed run-to-run gap of the environment-dependent
+disconnect-reason classification; the same unit-locked pattern as the previous moves). The issue #17 re-review
+round (this PR's second verification pass) made the probe listener's start cancellation-safe
+(the instance takes ownership of the bound server before the serving start is awaited, so a stop
+preemption landing there can no longer leak the bound listening socket; probe/listener.py's
+`start` docstring), made a cancelled shutdown sequence retryable (a cancelled `stop` puts the
+idempotence flag back down so a later `stop` finishes the release), completed the drain's
+cancellation exit (a cancellation landing inside a publication reports the loss period it leaves
+unresolved), and recorded the composed coordinator on the integration test before the startup
+wait so a failed wait can still stop it gracefully; the touched lines are integration-counted,
+re-measuring 71.09%, and the threshold stays at 70.9%. The PR review round of January 2027
+(issue #17 review) verified and fixed four findings: the transition drain reports the loss
+period even when the caller's cancellation lands in the iteration's cleanup joins (stop-wait
+sibling join, abandoned get); the drain's exit report now includes the folded counts riding
+observations abandoned unpublished at the stop exit (transitions.py tracks them separately);
+`run_bridge` runs the uniform shutdown when the caller cancels it, then propagates the
+cancellation (the coordinator's own run keeps its started-stage cleanup contract); and
+`_signal_handlers` skips a signal already managed by the running loop, so an embedding owner
+keeps its handler and must call `request_stop` itself — the four fixes are unit-covered
+(cancellation in the drain's cleanup join, dropped-establishment exit report, cancelled
+`run_bridge`, loop-managed signal), the touched drain and transition lines are
+integration-counted, re-measuring 71.14%, and the threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

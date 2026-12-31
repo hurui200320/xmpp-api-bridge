@@ -82,9 +82,11 @@ class TransitionInbox:
   one period rides on the establishment observation that ends it (``ObservedTransition.coalesced``),
   because the pending count is snapshotted and reset when an observation is enqueued, so the
   drain's summary attributes the attempts to their own period even when a later period has
-  already started coalescing while the drain was suspended. A period that never reaches an
-  establishment has no such carrier, so the drain reports the still-pending count at its own
-  exits (application.py, ``_drain_transitions``; ``take_coalesced_count``). A stream that keeps flapping between
+  already started coalescing while the drain was suspended. A period whose summary never gets
+  published — it never reaches an establishment, or the drain exits before handing the
+  establishment out — has no published carrier, so the drain reports the open period's pending
+  count plus the counts riding still-queued observations at its own exits (application.py,
+  ``_drain_transitions``; ``take_coalesced_count``). A stream that keeps flapping between
   an established and a lost state still queues every real establishment transition; the
   retry-loop escalation policy for that shape remains deferred (docs/99-TODO.md, XMPP Recovery
   Exhaustion Escalation Policy).
@@ -100,6 +102,11 @@ class TransitionInbox:
     # Stream ends coalesced into the still-open loss period; snapshotted onto the next enqueued
     # observation and reset there (``enqueue``).
     self._coalesced = 0
+    # Folded stream ends riding observations that are queued but not yet handed to the drain: the
+    # exit report adds them to the open period's count, so a dropped observation's summary never
+    # disappears from the bridge's logs (``enqueue`` charges them, ``get`` releases them,
+    # ``take_coalesced_count``).
+    self._queued_coalesced = 0
     # Every transition the callback reported, enqueued or coalesced; the startup's establishment
     # report compares it against a snapshot taken around ``connect`` (``_start_after_listener``).
     self._observations = 0
@@ -126,6 +133,9 @@ class TransitionInbox:
       self._loss_pending = False
     coalesced = self._coalesced
     self._coalesced = 0
+    # The observation carries its period's folded count until the drain hands it out; while it
+    # waits in the queue the count stays reachable for the drain's exit report.
+    self._queued_coalesced += coalesced
     self._queue.put_nowait(
       ObservedTransition(
         received_at=received_at if received_at is not None else datetime.now(UTC),
@@ -150,12 +160,23 @@ class TransitionInbox:
     ``_loss_pending`` is owned by ``enqueue`` and follows the observation order, not the drain's
     progress: handing an establishment that was queued ahead of a pending ``DISCONNECTED`` must
     keep the loss period open, or the period's next stream end would be queued as a duplicate
-    ``DISCONNECTED`` instead of being coalesced.
+    ``DISCONNECTED`` instead of being coalesced. Handing an observation out also releases its
+    summary count from the exit report's reach (``take_coalesced_count``): the count is the
+    establishment log's to publish once the drain holds the observation.
     """
-    return await self._queue.get()
+    observed = await self._queue.get()
+    self._queued_coalesced -= observed.coalesced
+    return observed
 
   def take_coalesced_count(self) -> int:
-    """Return and reset how many redundant stream ends were coalesced since the previous call."""
-    count = self._coalesced
+    """Return and reset every folded stream end without a published summary.
+
+    The open loss period's pending count plus the counts riding observations that are still
+    queued (``enqueue`` charges them, ``get`` releases them): a drain exit reports both, so an
+    observation the exit abandons unpublished cannot take its period's summary out of the
+    bridge's logs.
+    """
+    count = self._coalesced + self._queued_coalesced
     self._coalesced = 0
+    self._queued_coalesced = 0
     return count

@@ -597,7 +597,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.DISCONNECTED)
     self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
     self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
-    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
+    self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
@@ -772,7 +772,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(lost)
       await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
-    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
+    self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_a_failing_xmpp_disconnect_does_not_wedge_the_shutdown(self) -> None:
@@ -878,7 +878,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       drain.cancel()
       with self.assertRaises(asyncio.CancelledError):
         await drain
-    self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
+    self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
     # The cancelled drain left its started stages running; the caller (a process teardown) releases
     # them, and nothing the coordinator created may remain.
     await harness.xmpp.disconnect()
@@ -887,6 +887,53 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
     assert storage is not None
     await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_cancellation_in_the_drains_cleanup_join_still_reports_the_loss_period(self) -> None:
+    """Cancellation landing in the iteration's cleanup awaits is still a reporting drain exit.
+
+    After the wait returns for a queued observation, the drain cancels its stop-wait sibling and
+    joins it before the handoff; a cancellation landing in that join must report the unresolved
+    loss period exactly like the wait's own handler and the publication's. White-box: the sibling's
+    cancellation handler stretches its own teardown deterministically, parking the drain in the
+    join while the test cancels it; the direct ``_drain_transitions`` drive starts no startup
+    stages (the publisher-closed exit test's pattern).
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    sibling_cancelling = asyncio.Event()
+
+    class _SlowToCancelStopEvent:
+      async def wait(self) -> None:
+        try:
+          await asyncio.sleep(3600.0)
+        except asyncio.CancelledError:
+          # The drain's own cancellation of the sibling lands here first: stretch the teardown so
+          # the drain stays parked in the sibling's join while the test cancels it.
+          sibling_cancelling.set()
+          await asyncio.sleep(0.5)
+          raise
+
+      def is_set(self) -> bool:
+        return False
+
+      def set(self) -> None:
+        pass
+
+    coordinator._stop_event = cast("asyncio.Event", _SlowToCancelStopEvent())  # pyright: ignore[reportPrivateUsage] - white-box test
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the first observation is queued, the second folded into its
+      # loss period, and the drain parks in the sibling's join before consuming either.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      drain = asyncio.create_task(coordinator._drain_transitions(), name="drain-under-test")  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(sibling_cancelling.wait(), 5.0)
+      drain.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await drain
+    self.assertTrue(drain.cancelled())
+    self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_the_drain_join_fallback_cancels_a_stuck_attempt(self) -> None:
@@ -1182,10 +1229,36 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
         harness.report_transition(lost)
         harness.coordinator.request_stop()
         await run_task
-      self.assertTrue(any("without an establishment" in line for line in captured.output), captured.output)
+      self.assertTrue(
+        any("without a published loss-period summary" in line for line in captured.output), captured.output
+      )
     finally:
       harness.coordinator.request_stop()
       await run_task
+
+  async def test_the_drain_exit_reports_counts_of_dropped_establishment_observations(self) -> None:
+    """A dropped establishment observation still reports its period's folded stream ends.
+
+    The stop exit abandons queued observations unpublished; an establishment whose summary count
+    (docs/20-NATS-Producer.md, coalescing rule) was already snapshotted onto it must not lose that
+    count from the bridge's logs. White-box direct drive, like the publisher-closed exit test.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: one queued stream end, one folded into its period, and the
+      # establishment that closes the period carries the folded count on it.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      harness.report_transition(resumed)
+      coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
+    self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    await assert_quiescent(self)
 
   def test_xmpp_activity_state_maps_transitions(self) -> None:
     """The activity mapping is a pure function of the transition (``xmpp_activity_state``)."""
@@ -1388,6 +1461,48 @@ class MainEntryPointTest(unittest.TestCase):
       signal.signal(signal.SIGTERM, previous_term)
       signal.signal(signal.SIGINT, previous_int)
 
+  def test_signal_handlers_leave_a_loop_managed_signal_to_its_owner(self) -> None:
+    """A signal the running loop already manages belongs to the embedding owner (m2).
+
+    Installing the composition's handler over a loop-level owner would drop the owner's callback
+    (``add_signal_handler`` overwrites the loop's entry) and leave the signal a no-op after the
+    restore (``getsignal`` only sees asyncio's internal noop). The helper must skip such a signal
+    entirely: the owner's handler keeps firing during the composed run, the composition's graceful
+    stop for it is the owner's responsibility (``request_stop`` from its own handler), and the
+    signals the loop did not manage are still installed and restored.
+    """
+    owner_calls: list[int] = []
+    stop_requests: list[int] = []
+
+    async def scenario() -> None:
+      loop = asyncio.get_running_loop()
+      loop.add_signal_handler(signal.SIGTERM, lambda: owner_calls.append(signal.SIGTERM))
+      try:
+        with _signal_handlers(lambda: stop_requests.append(1)):
+          # The loop-managed owner keeps receiving its signal inside the composed run, and the
+          # composition installed nothing for it.
+          os.kill(os.getpid(), signal.SIGTERM)
+          for _ in range(500):
+            await asyncio.sleep(0.01)
+            if owner_calls:
+              break
+          self.assertEqual(owner_calls, [signal.SIGTERM])
+          self.assertEqual(stop_requests, [])
+          # The signal the loop did not manage is still the composition's: SIGINT requests the stop.
+          os.kill(os.getpid(), signal.SIGINT)
+          for _ in range(500):
+            await asyncio.sleep(0.01)
+            if stop_requests:
+              break
+          self.assertEqual(stop_requests, [1])
+      finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+    asyncio.run(scenario())
+    # The restore left the platform default exactly where the owner's removal put it: nothing the
+    # composition installed for the loop-managed signal survives the context.
+    self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
   def test_signal_handling_degrades_outside_the_main_thread(self) -> None:
     """Loop signal handling needs the main thread; the helper degrades instead of failing.
 
@@ -1465,3 +1580,32 @@ class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
       blocker.close()
     self._nats_cls.return_value.connect.assert_not_awaited()
     self.assertFalse(self._storage_dir.exists(), "the storage was opened despite the fatal bind failure")
+
+  async def test_a_cancelled_run_bridge_releases_every_started_stage(self) -> None:
+    """Cancelling run_bridge runs the uniform shutdown and still propagates the cancellation.
+
+    The composition root owns the process boundary: a caller's cancellation (an embedding timeout,
+    a test harness) must not leave the probe listener bound and the OMEMO lock held with no owner.
+    The coordinator's own run keeps its started-stage cleanup contract; the composition root closes
+    the stages before propagating.
+    """
+    entered = asyncio.Event()
+
+    async def blocking_connect() -> None:
+      entered.set()
+      await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+
+    self._nats_cls.return_value.connect.side_effect = blocking_connect
+    task = asyncio.create_task(self._run())
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not entered.is_set():
+      self.assertLess(asyncio.get_running_loop().time(), deadline, "the NATS connect stage was never reached")
+      await asyncio.sleep(0.01)
+    task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await task
+    # The uniform shutdown ran: the listener is gone and the storage lock is free again.
+    self.assertTrue(await _refused(self._port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)

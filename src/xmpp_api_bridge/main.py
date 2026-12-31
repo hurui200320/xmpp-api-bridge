@@ -27,7 +27,7 @@ import logging
 import signal
 from collections.abc import Callable, Generator
 from types import FrameType
-from typing import Any
+from typing import Any, cast
 
 from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError
 from xmpp_api_bridge.config import BridgeConfig, ConfigurationError, load_config
@@ -112,8 +112,11 @@ async def run_bridge(
 ) -> int:
   """Compose the process from ``config`` and run it until a stop request or a fatal failure.
 
-  Returns the process exit code. The composition root owns only the wiring, the process-level
-  signal handling, and the exit-code mapping.
+  Returns the process exit code. The composition root owns the wiring, the process-level signal
+  handling, and the exit-code mapping; on a caller's cancellation it also runs the uniform
+  shutdown before propagating, so a cancelled ``run_bridge`` leaves no bound listener, live
+  client, or held storage lock behind (the coordinator's own run keeps its started-stage cleanup
+  contract, application.py).
   """
   coordinator = compose(config)
   with _signal_handlers(coordinator.request_stop):
@@ -124,6 +127,16 @@ async def run_bridge(
       # nothing keeps running beyond this log; the orchestrator restarts on the non-zero exit.
       _LOGGER.exception("fatal application failure; exiting for the orchestrator's restart policy")
       return _EXIT_FAILURE
+    except asyncio.CancelledError:
+      # The caller's cancellation owns the outcome, but the composition root still owns the
+      # resources: the uniform shutdown releases the listener, the clients, and the storage lock
+      # before the cancellation propagates (the coordinator's run leaves the started stages to its
+      # caller; the process boundary closes them). A cancellation landing inside the shutdown
+      # propagates from the re-raise below; every stage of the sequence is idempotent.
+      try:
+        await coordinator.stop()
+      finally:
+        raise
   return _EXIT_OK
 
 
@@ -134,9 +147,15 @@ def _signal_handlers(request_stop: Callable[[], None]) -> Generator[None]:
   Loop signal handling needs the main thread; where it is unavailable (a non-main-thread caller,
   or a platform without loop signal support) the platform defaults stay and graceful signaling is
   simply absent — the deployment platform is POSIX (the storage lock, the single-loop contract),
-  so this is an environment accommodation, not a production path. The handlers that were
-  installed before this call are restored on exit: ``loop.remove_signal_handler`` resets a signal
-  to its platform default instead of the previous handler, so the previous handler captured from
+  so this is an environment accommodation, not a production path. A signal the running loop
+  already manages belongs to the embedding owner: installing the composition's handler over it
+  would replace the owner's loop-level handler (``add_signal_handler`` overwrites the loop's
+  entry) and leave the signal a no-op after the restore below (``getsignal`` only sees asyncio's
+  internal noop, not the owner's callback), so such a signal is skipped entirely — the owner
+  keeps its handler and owns the graceful stop for it, calling ``request_stop`` from its own
+  handler (``run_bridge``'s composition contract). The handlers that were installed before this
+  call are restored on exit: ``loop.remove_signal_handler`` resets a signal to its platform
+  default instead of the previous handler, so the previous handler captured from
   ``signal.getsignal`` is re-installed after the loop's bookkeeping is cleared.
   """
   loop = asyncio.get_running_loop()
@@ -145,6 +164,12 @@ def _signal_handlers(request_stop: Callable[[], None]) -> Generator[None]:
     for sig in (signal.SIGINT, signal.SIGTERM):
       try:
         previous = signal.getsignal(sig)
+        if _loop_manages_signal(loop, sig):
+          _LOGGER.debug(
+            "signal %s is already managed by the running loop; graceful signaling stays with the embedder",
+            sig.name,
+          )
+          continue
         loop.add_signal_handler(sig, request_stop)
       except (NotImplementedError, RuntimeError, ValueError) as exc:
         # NotImplementedError: no loop signal support; ValueError/RuntimeError: signal handling
@@ -161,3 +186,17 @@ def _signal_handlers(request_stop: Callable[[], None]) -> Generator[None]:
       # signal.signal handler argument.
       if previous is not None:
         signal.signal(sig, previous)
+
+
+def _loop_manages_signal(loop: asyncio.AbstractEventLoop, sig: signal.Signals) -> bool:
+  """Whether the loop already manages the signal (an embedding owner's loop-level handler).
+
+  asyncio exposes no public registry accessor, and ``signal.getsignal`` cannot distinguish the
+  owner's handler from asyncio's internal noop, so the loop's own registry is the only reliable
+  check; reading the private attribute is justified here because the alternative — installing
+  over the owner — is the defect this helper prevents (``_signal_handlers``).
+  """
+  signal_handlers: object = getattr(loop, "_signal_handlers", None)  # pyright: ignore[reportAttributeAccessIssue] - justified above
+  if not isinstance(signal_handlers, dict):
+    return False
+  return sig in cast("dict[object, object]", signal_handlers)
