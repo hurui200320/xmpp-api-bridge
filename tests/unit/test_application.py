@@ -37,9 +37,14 @@ from xmpp_api_bridge.application import (
   ApplicationFatalError,
   _drain_join_bound,  # pyright: ignore[reportPrivateUsage] - white-box test
 )
-from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
+from xmpp_api_bridge.config import BridgeConfig, ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
 from xmpp_api_bridge.events import ConnectionState
-from xmpp_api_bridge.main import _signal_handlers, main, run_bridge  # pyright: ignore[reportPrivateUsage] - white-box test
+from xmpp_api_bridge.main import (  # pyright: ignore[reportPrivateUsage] - white-box test
+  _signal_handlers,  # pyright: ignore[reportPrivateUsage] - white-box test
+  main,
+  run_bridge,
+)
+from xmpp_api_bridge.main import compose as default_compose
 from xmpp_api_bridge.nats_io import EventPublisher, NatsConnectError, NatsConnection, wire
 from xmpp_api_bridge.nats_io.validation import StreamValidationOutcome, ValidationFailureReason
 from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageUnavailableError
@@ -772,6 +777,9 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(lost)
       await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
+    # The abandoned event is named in the logs: the shutdown leaves it unconfirmed by design, and
+    # the fail-loud rule requires the loss to be visible (docs/20 ..., shutdown).
+    self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
@@ -1332,6 +1340,78 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
+  async def test_the_stop_exit_logs_the_observations_it_abandons(self) -> None:
+    """A shutdown that abandons observed transitions unpublished names the loss in its logs.
+
+    The stop exit drops the queued observations and a racing handoff's unconsumed one by design —
+    the replacement process's boundary event supersedes them — but the fail-loud rule requires the
+    loss in the bridge's logs: the exit reports the abandoned count (``TransitionInbox.pending_count``)
+    next to the folded stream-end counts it already reported.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: two queued observations (the middle stream end folds into the
+      # first one's loss period) and a stop that lands before the drain consumes anything.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      harness.report_transition(resumed)
+      coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
+    self.assertTrue(
+      any("abandoned 2 observed connection transitions unpublished" in line for line in captured.output),
+      captured.output,
+    )
+    await assert_quiescent(self)
+
+  async def test_a_bug_escape_exit_still_reports_the_pending_loss_period(self) -> None:
+    """Every drain exit reports the loss periods it leaves unresolved — a bug escape included.
+
+    The single exit report (the drain's ``finally``) must not depend on the exit's class: an
+    unexpected exception from the mapping or the publication path propagates to the fatal
+    classification, and the folded stream ends of the period it leaves open stay in the logs.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the first observation is queued, the second folded into its
+      # loss period; the publication bug escape then ends the drain from inside the attempt.
+      harness.report_transition(lost)
+      harness.report_transition(lost)
+      with self.assertRaises(RuntimeError):
+        await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+    self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    await assert_quiescent(self)
+
+  async def test_pending_count_covers_queued_and_unconsumed_observations(self) -> None:
+    """The abandoned-observation count covers the queue and the unconsumed handoff.
+
+    The stop exit reports what it abandons: observations still queued, plus the one a racing
+    handoff left unconsumed (``release`` frees it). The folded stream ends ride their own counter
+    and are not part of this count.
+    """
+    inbox = TransitionInbox()
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    self.assertEqual(inbox.pending_count(), 0)
+    inbox.enqueue(lost)
+    handed = await inbox.get()
+    self.assertEqual(inbox.pending_count(), 1, "the handed-out observation left the queue but stays pending")
+    # A consecutive stream end folds into the open loss period instead of queueing, so the second
+    # pending observation is the establishment that closes the period.
+    inbox.enqueue(resumed)
+    self.assertEqual(inbox.pending_count(), 2)
+    inbox.release(handed)
+    self.assertEqual(inbox.pending_count(), 1, "consumption frees the handoff count")
+    await inbox.get()
+    self.assertEqual(inbox.pending_count(), 1)
+
   def test_xmpp_activity_state_maps_transitions(self) -> None:
     """The activity mapping is a pure function of the transition (``xmpp_activity_state``)."""
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
@@ -1630,6 +1710,70 @@ class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
       mock.patch("xmpp_api_bridge.main.NatsConnection", self._nats_cls),
     ):
       return await run_bridge(load_config())
+
+  async def _run_and_stop_on_latch(self) -> int:
+    """Run ``run_bridge`` with the class mocks and stop it once a terminal latch is set.
+
+    The coordinator is captured through the ``compose`` seam (the same seam the integration tests
+    use), because the latch is only observable on the composed coordinator; the white-box reach
+    into its status owner reads the latch the way the probe layer reads the snapshot.
+    """
+    captured: list[ApplicationCoordinator] = []
+
+    def capturing_compose(parsed: BridgeConfig) -> ApplicationCoordinator:
+      coordinator = default_compose(parsed)
+      captured.append(coordinator)
+      return coordinator
+
+    with (
+      mock.patch.dict(os.environ, {"XAB_CONFIG": str(self._config_path)}),
+      mock.patch("xmpp_api_bridge.main.XmppClient", self._xmpp_cls),
+      mock.patch("xmpp_api_bridge.main.NatsConnection", self._nats_cls),
+    ):
+      task = asyncio.create_task(run_bridge(load_config(), compose=capturing_compose))
+      deadline = asyncio.get_running_loop().time() + 5.0
+
+      def latched() -> bool:
+        coordinator = captured[0] if captured else None
+        status = coordinator._status if coordinator is not None else None  # pyright: ignore[reportPrivateUsage] - white-box test
+        return status is not None and status.snapshot().degraded_reason in (
+          DegradedReason.INGESTION_DELIVERY_FAILURE,
+          DegradedReason.STARTUP_FAILURE,
+        )
+
+      while not latched():
+        self.assertLess(asyncio.get_running_loop().time(), deadline, "the run never latched a terminal failure")
+        await asyncio.sleep(0.01)
+      captured[0].request_stop()
+      return await asyncio.wait_for(task, 10.0)
+
+  async def test_a_stop_after_a_latched_terminal_failure_exits_non_zero(self) -> None:
+    """A stop-request exit still reports a failure when the run latched a terminal reason.
+
+    Either process-lifetime latch means recovery requires a new process (docs/40-Health-Probe.md,
+    State Transitions), so the orchestrator's restart policy must see a non-zero exit even though
+    the stop itself was graceful (main.py's module docstring, exit codes). The scenario latches
+    ``INGESTION_DELIVERY_FAILURE`` through the first boundary's definitive rejection.
+    """
+    self._nats_cls.return_value.publish_once.return_value = _rejected_attempt()
+    self.assertEqual(await self._run_and_stop_on_latch(), 1)
+    # The terminal ingestion path disconnected the established session before the stop arrived.
+    self._xmpp_cls.return_value.disconnect.assert_awaited()
+    self._nats_cls.return_value.close.assert_awaited()
+    self.assertTrue(await _refused(self._port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+    await storage.close()
+
+  async def test_a_stop_after_a_latched_startup_failure_exits_non_zero(self) -> None:
+    """The ``STARTUP_FAILURE`` latch maps onto the non-zero exit the same way."""
+    holder = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+    try:
+      self.assertEqual(await self._run_and_stop_on_latch(), 1)
+    finally:
+      await holder.close()
+    # The failed startup released nothing of its own (it never got that far); the holder is the
+    # only lock owner, and the composed run left no second process behind.
+    self.assertTrue(await _refused(self._port))
 
   async def test_an_unexpected_startup_failure_exits_non_zero_after_the_full_shutdown(self) -> None:
     # The first boundary's publication crashes unexpectedly: a bug escape, not a typed verdict.

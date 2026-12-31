@@ -10,9 +10,12 @@ asyncio event loop. ``run_bridge`` is the composed behavior the tests drive in-p
 installed command and the suites exercise the same code path without subprocess-only coverage.
 
 Exit codes: 0 after a graceful stop request; 1 for an unusable configuration or a fatal
-application failure (a bind failure, or an unexpected supervised-task failure). A terminal
-application failure (docs/40-Health-Probe.md, State Transitions) is not an exit: the process
-keeps serving probes DOWN until a stop request.
+application failure (a bind failure, or an unexpected supervised-task failure). A stop that ends
+a run which latched a process-lifetime terminal reason (``STARTUP_FAILURE`` or
+``INGESTION_DELIVERY_FAILURE``, docs/40-Health-Probe.md, State Transitions) also exits 1: the
+latch means recovery requires a new process, so the orchestrator's restart policy must see the
+failure even though the stop itself was graceful. A terminal application failure is not an exit
+by itself: the process keeps serving probes DOWN until a stop request.
 
 The XMPP transition callback reports the transport activity state at observation time (a
 synchronous, non-blocking status setter, ``xmpp_activity_state`` in transitions.py) and enqueues
@@ -112,8 +115,11 @@ async def run_bridge(
 ) -> int:
   """Compose the process from ``config`` and run it until a stop request or a fatal failure.
 
-  Returns the process exit code. The composition root owns the wiring, the process-level signal
-  handling, and the exit-code mapping; on a caller's cancellation it also runs the uniform
+  Returns the process exit code: 0 for a graceful stop of a run without a process-lifetime
+  terminal latch, 1 for a fatal failure or a run that latched ``STARTUP_FAILURE`` or
+  ``INGESTION_DELIVERY_FAILURE`` (``ApplicationCoordinator.terminal_failure_latched``; the module
+  docstring defines the exit codes). The composition root owns the wiring, the process-level
+  signal handling, and the exit-code mapping; on a caller's cancellation it also runs the uniform
   shutdown before propagating, so a cancelled ``run_bridge`` leaves no bound listener, live
   client, or held storage lock behind (the coordinator's own run keeps its started-stage cleanup
   contract, application.py).
@@ -137,7 +143,10 @@ async def run_bridge(
         await coordinator.stop()
       finally:
         raise
-  return _EXIT_OK
+  # A stop-request exit still reports a failure when the run latched a process-lifetime terminal
+  # reason: the latch means recovery requires a new process, so the orchestrator's restart policy
+  # must see it even though the stop itself was graceful (module docstring, exit codes).
+  return _EXIT_FAILURE if coordinator.terminal_failure_latched() else _EXIT_OK
 
 
 @contextlib.contextmanager

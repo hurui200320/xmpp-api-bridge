@@ -336,7 +336,21 @@ releases a handed-out observation's folded count only when the drain consumes it
 discarded establishment's summary out of the logs (the white-box regression drives the race
 directly); the duplicated re-review paragraph above was removed; and the composition comment's
 stale ``xmpp_activity_state`` pointer was corrected to transitions.py. The touched drain and
-inbox lines are integration-counted, re-measuring 71.09%, and the threshold stays at 70.9%.
+inbox lines are integration-counted, re-measuring 71.09%, and the threshold stays at 70.9%. The
+review round that verified this branch's open findings (issue #17 review) fixed four of them: the
+transition drain logs the observed connection transitions a shutdown abandons unpublished — the
+queued ones and a racing handoff's unconsumed one (``TransitionInbox.pending_count``) — and the
+event it leaves unconfirmed when the publisher's close ends the drain, so the abandonment named by
+the new docs/20 shutdown paragraph is never silent; the drain reports the loss periods it leaves
+unresolved from a single ``finally``, so a bug-escape exit can no longer skip the folded
+stream-end summary; ``run_bridge`` maps a run that latched a process-lifetime terminal reason
+(``STARTUP_FAILURE`` or ``INGESTION_DELIVERY_FAILURE``) onto the non-zero exit even when a
+graceful stop request ended it (``ApplicationCoordinator.terminal_failure_latched``, main.py's
+exit codes); and the cancelled storage open's join tolerates a cancelled worker task instead of
+raising ``Task.exception()``'s CancelledError over the caller's own cancellation (omemo_storage's
+cancelled-open contract). The abandonment logs, the exit-code mapping, and the cancelled-worker
+guard are unit-covered (no real-server driver), the touched drain and inbox lines are
+integration-counted, re-measuring 71.37%, and the threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

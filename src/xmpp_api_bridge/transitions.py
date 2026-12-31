@@ -92,7 +92,8 @@ class TransitionInbox:
   retry-loop escalation policy for that shape remains deferred (docs/99-TODO.md, XMPP Recovery
   Exhaustion Escalation Policy).
 
-  Public API: ``enqueue``, ``observation_count``, ``get``, ``release``, and ``take_coalesced_count``.
+  Public API: ``enqueue``, ``observation_count``, ``get``, ``release``, ``pending_count``, and
+  ``take_coalesced_count``.
   """
 
   def __init__(self) -> None:
@@ -108,6 +109,9 @@ class TransitionInbox:
     # to the open period's count, so an unconsumed observation's summary never disappears from the
     # bridge's logs (``enqueue`` charges them, ``release`` frees them, ``take_coalesced_count``).
     self._queued_coalesced = 0
+    # Observations the drain holds — handed out by ``get`` but not yet consumed (``release``): the
+    # queue no longer counts them, so ``pending_count`` adds this number to its queue length.
+    self._handed_out = 0
     # Every transition the callback reported, enqueued or coalesced; the startup's establishment
     # report compares it against a snapshot taken around ``connect`` (``_start_after_listener``).
     self._observations = 0
@@ -166,7 +170,13 @@ class TransitionInbox:
     consumes — a stop request racing the handoff — must keep its period's folded count within the
     exit report's reach, so the drain calls ``release`` only once it took the observation over.
     """
-    return await self._queue.get()
+    observed = await self._queue.get()
+    # Charged before returning: an observation the drain dequeues but never consumes (a stop request
+    # racing the handoff) stays pending for ``pending_count`` until ``release`` frees it. The
+    # increment runs synchronously after the await, so no cancellation can land in between and
+    # leave a popped observation uncounted.
+    self._handed_out += 1
+    return observed
 
   def release(self, observed: ObservedTransition) -> None:
     """Release a handed-out observation's folded count from the exit report's reach.
@@ -175,9 +185,22 @@ class TransitionInbox:
     is the establishment summary log's to publish, and a later drain exit must not report it a
     second time (``take_coalesced_count``). An observation that was dequeued but never consumed
     keeps its count charged (``enqueue``), so an exit that abandons it unpublished still reports
-    the summary (module docstring, coalescing rule).
+    the summary (module docstring, coalescing rule). The observation also leaves the handoff count
+    (``pending_count``) here, because consumption is what turns it from pending into published or
+    deliberately abandoned.
     """
     self._queued_coalesced -= observed.coalesced
+    self._handed_out -= 1
+
+  def pending_count(self) -> int:
+    """Return the observations enqueued or handed out but not yet consumed (``release``).
+
+    A drain exit that abandons observations unpublished — the stop request's exit above all —
+    reports this count, so the abandoned facts stay visible in the bridge's logs instead of
+    disappearing silently with the process (docs/20-NATS-Producer.md, Unified Ingestion and
+    Publication Order, shutdown).
+    """
+    return self._queue.qsize() + self._handed_out
 
   def take_coalesced_count(self) -> int:
     """Return and reset every folded stream end without a published summary.

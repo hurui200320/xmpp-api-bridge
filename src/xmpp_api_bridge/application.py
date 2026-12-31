@@ -213,6 +213,17 @@ class ApplicationCoordinator:
     """Request the graceful shutdown; idempotent and safe from signal handlers."""
     self._stop_event.set()
 
+  def terminal_failure_latched(self) -> bool:
+    """Whether a process-lifetime terminal latch (docs/40-Health-Probe.md, State Transitions) is set.
+
+    The composition root maps this onto the exit code (``main.run_bridge``): a run that latched
+    ``STARTUP_FAILURE`` or ``INGESTION_DELIVERY_FAILURE`` did not end successfully even when a stop
+    request ended it, because either latch means recovery requires a new process. The predicate
+    reads the snapshot's liveness decision (runtime_status.py, ``RuntimeStatusSnapshot.is_up``),
+    whose single home owns the reason set.
+    """
+    return not self._status.snapshot().is_up
+
   async def stop(self) -> None:
     """Run the ordered graceful shutdown; idempotent, and driven by ``run``'s own lifecycle.
 
@@ -511,96 +522,114 @@ class ApplicationCoordinator:
     other transition queues without dropping, because it is a fact that must be published in
     order. Each period's folded stream ends are reported in the summary log: the count rides on
     the establishment observation that ends the period, and a period without a published summary
-    reports its folded count at the drain's own exits (``_report_pending_coalesced``).
+    is reported by the drain's single exit report (the ``finally`` below,
+    ``_report_pending_coalesced``).
 
     The wait for the next observation also listens for the stop event: a shutdown must wake a
     drain suspended on an empty queue instead of joining it only after the bounded fallback
     below, and an observation that races the stop request is abandoned unpublished — the process
-    is shutting down, and the replacement process's own boundary event supersedes it.
+    is shutting down, and the replacement process's own boundary event supersedes it; the
+    abandonment is logged, not silent (``_report_abandoned_observations``, docs/20 ...,
+    Unified Ingestion and Publication Order). Every exit — the stop wake-up, the shutdown's typed
+    failure, a cancellation, or a bug escape — reports the loss periods it leaves unresolved
+    through the single ``finally`` below.
     """
-    while True:
-      get_task = asyncio.create_task(self._transitions.get(), name="transition-inbox-get")
-      stop_wait = asyncio.create_task(self._stop_event.wait(), name="drain-stop-wait")
-      try:
-        await asyncio.wait({get_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
-      except asyncio.CancelledError:
-        # The drain's own cancellation (a bug-escape classification, or the shutdown's join
-        # fallback) must not abandon the iteration's child tasks (AGENTS.md, coverage rules).
-        for task in (get_task, stop_wait):
-          task.cancel()
-        await asyncio.gather(get_task, stop_wait, return_exceptions=True)
-        self._report_pending_coalesced()
-        raise
-      try:
+    try:
+      while True:
+        get_task = asyncio.create_task(self._transitions.get(), name="transition-inbox-get")
+        stop_wait = asyncio.create_task(self._stop_event.wait(), name="drain-stop-wait")
+        try:
+          await asyncio.wait({get_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+          # The drain's own cancellation (a bug-escape classification, or the shutdown's join
+          # fallback) must not abandon the iteration's child tasks (AGENTS.md, coverage rules).
+          for task in (get_task, stop_wait):
+            task.cancel()
+          await asyncio.gather(get_task, stop_wait, return_exceptions=True)
+          raise
         stop_wait.cancel()
         await asyncio.gather(stop_wait, return_exceptions=True)
         if self._stop_event.is_set():
           get_task.cancel()
           await asyncio.gather(get_task, return_exceptions=True)
-          self._report_pending_coalesced()
+          self._report_abandoned_observations()
           return
         observed = get_task.result()
         # The drain took the observation over (transitions.py, ``release``): its folded count
         # leaves the exit report's reach, and a drain exit from here on cannot report it again.
         self._transitions.release(observed)
-      except asyncio.CancelledError:
-        # A cancellation landing in the iteration's cleanup awaits — the join of the cancelled
-        # stop-wait sibling, or of the abandoned get — is still a drain exit: report the loss
-        # period it leaves unresolved before propagating (the same exit contract as the wait's
-        # handler above).
-        self._report_pending_coalesced()
-        raise
-      if observed.transition.state is not ConnectionState.DISCONNECTED:
-        # The establishment ends the loss period: one summary line reports the stream ends the
-        # inbox folded into THIS period — the count rides on the observation (``TransitionInbox``),
-        # so a later period's coalescing is never attributed here (docs/20 ..., coalescing rule).
-        if observed.coalesced:
-          _LOGGER.warning(
-            "coalesced %d redundant DISCONNECTED stream-end observations behind the published loss event",
-            observed.coalesced,
-          )
-      event = self._build_connection_event(observed)
-      try:
-        await self._publisher.publish(event)
-      except asyncio.CancelledError:
-        # The drain's own cancellation landing inside the publication (the shutdown join fallback's
-        # stuck-attempt case) is still a drain exit: report the loss period it leaves unresolved
-        # before propagating (``_report_pending_coalesced``; the loop docstring's cancellation exit).
-        self._report_pending_coalesced()
-        raise
-      except PublicationFailure as failure:
-        if not failure.terminal:
-          # The publisher was closed by shutdown: the event stays unconfirmed by design
-          # (PublicationFailure docstring), and the drain ends so the shutdown join completes.
-          self._report_pending_coalesced()
+        if observed.transition.state is not ConnectionState.DISCONNECTED:
+          # The establishment ends the loss period: one summary line reports the stream ends the
+          # inbox folded into THIS period — the count rides on the observation
+          # (``TransitionInbox``), so a later period's coalescing is never attributed here
+          # (docs/20 ..., coalescing rule).
+          if observed.coalesced:
+            _LOGGER.warning(
+              "coalesced %d redundant DISCONNECTED stream-end observations behind the published loss event",
+              observed.coalesced,
+            )
+        event = self._build_connection_event(observed)
+        try:
+          await self._publisher.publish(event)
+        except PublicationFailure as failure:
+          if not failure.terminal:
+            # The publisher was closed by shutdown: the event stays unconfirmed by design
+            # (PublicationFailure docstring), and the drain ends so the shutdown join completes.
+            # The abandonment is a loss the bridge's logs must name (AGENTS.md, the fail-loud
+            # rule): the replacement process's boundary event supersedes the event, and the log
+            # is what proves this process left it unconfirmed.
+            _LOGGER.warning(
+              "graceful shutdown abandoned connection event %s without a confirmation: %s", event.event_id, failure
+            )
+            return
+          _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
+          # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
+          # further observation queues, and end the drain; supervision keeps the process alive to
+          # answer probes DOWN until the stop request. The disconnect is isolated like the
+          # shutdown's own stage (``_close_quietly``): a teardown failure must not turn the latched
+          # terminal mode into a fatal bug escape.
+          await self._close_quietly("XMPP disconnect", self._xmpp.disconnect)
+          self._status.set_xmpp_state(XmppState.DISCONNECTED)
           return
-        _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
-        # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
-        # further observation queues, and end the drain; supervision keeps the process alive to
-        # answer probes DOWN until the stop request. The disconnect is isolated like the
-        # shutdown's own stage (``_close_quietly``): a teardown failure must not turn the latched
-        # terminal mode into a fatal bug escape.
-        await self._close_quietly("XMPP disconnect", self._xmpp.disconnect)
-        self._status.set_xmpp_state(XmppState.DISCONNECTED)
-        self._report_pending_coalesced()
-        return
+    finally:
+      # The drain's single exit report: every exit above — the stop wake-up, the shutdown's typed
+      # failure, a cancellation, or a bug escape — reports the loss periods it leaves unresolved
+      # here, so no exit can skip the folded stream ends' summary (``_report_pending_coalesced``).
+      self._report_pending_coalesced()
 
   def _report_pending_coalesced(self) -> None:
-    """Report folded stream ends without a published summary at one of the drain's exits.
+    """Report folded stream ends without a published summary in the drain's single exit report.
 
     A loss period's summary rides on the establishment observation that ends it (docs/20 ...,
     Unified Ingestion and Publication Order, coalescing rule); a period that never reaches an
     establishment, or whose establishment observation the exit abandons unconsumed, has no
-    published carrier, so every drain exit reports the open period's pending count plus the
+    published carrier, so the drain's ``finally`` reports the open period's pending count plus the
     counts riding observations the drain has not consumed — queued, or handed out by ``get`` and
     not yet released (transitions.py, ``TransitionInbox``) — and the folded attempts stay visible
-    in the bridge's logs.
+    in the bridge's logs on every exit, a bug escape included.
     """
     count = self._transitions.take_coalesced_count()
     if count:
       _LOGGER.warning(
         "coalesced %d redundant DISCONNECTED stream-end observations without a published loss-period summary",
         count,
+      )
+
+  def _report_abandoned_observations(self) -> None:
+    """Log the observed transitions the stop exit abandons unpublished (docs/20 ..., shutdown).
+
+    The stop request ends the drain with observations still pending — the queued ones, and the one
+    a racing handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``). The
+    replacement process's own boundary event supersedes them, but the abandonment is a loss the
+    bridge's logs must name (AGENTS.md, the fail-loud rule), so the operator can correlate the
+    process's last observed facts with what the event stream actually carries.
+    """
+    abandoned = self._transitions.pending_count()
+    if abandoned:
+      _LOGGER.warning(
+        "graceful shutdown abandoned %d observed connection transitions unpublished; the replacement "
+        "process's own boundary event supersedes them",
+        abandoned,
       )
 
   def _build_connection_event(self, observed: ObservedTransition) -> ConnectionEvent:

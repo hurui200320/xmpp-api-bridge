@@ -500,7 +500,9 @@ async def _release_cancelled_open(thread_task: asyncio.Task[int]) -> None:
   cancellations until the worker finishes (the same retry pattern as the supervision stop, xmpp/keepalive.py)
   and then releases the acquired lock; the unlock and the descriptor close are non-blocking syscalls, so they
   run inline. An open that failed on the worker already released its own lock (``_open_state``), and only its
-  exception is collected (and logged) here; the caller re-raises its cancellation afterwards.
+  exception is collected (and logged) here; the caller re-raises its cancellation afterwards. A cancelled worker
+  task (unreachable through ``open``'s own contract, guarded for robustness) has no collectible outcome and no
+  releasable descriptor, so the case is logged loudly and the caller's cancellation is returned unchanged.
   """
   while not thread_task.done():
     try:
@@ -513,8 +515,14 @@ async def _release_cancelled_open(thread_task: asyncio.Task[int]) -> None:
       # The open failed on the worker while the cancellation was being handled; the outcome is collected
       # below through exception() instead of replacing the caller's cancellation.
       break
-  # The task cannot be cancelled: the shield keeps the caller's cancellations away from it, and this helper
-  # holds its only reference.
+  # Defensive: the shield keeps the caller's cancellations away from the task and this helper holds
+  # its only reference, so a cancelled worker task is unreachable today — but ``exception()`` would
+  # raise CancelledError over the caller's own cancellation and skip the release below, so the case
+  # is handled loudly instead (the codebase's bug-escape rule). A cancelled worker may have acquired
+  # the lock on its thread; nobody holds the descriptor afterwards, so the loss is named in the log.
+  if thread_task.cancelled():
+    _LOGGER.error("the OMEMO storage open worker was cancelled; whether it acquired the lock is unknown")
+    return
   error = thread_task.exception()
   if error is not None:
     _LOGGER.error("the OMEMO storage open failed while the open was being cancelled: %s", error)

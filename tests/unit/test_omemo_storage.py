@@ -44,6 +44,7 @@ from xmpp_api_bridge.omemo_storage.storage import (  # pyright: ignore[reportPri
   _LOCK_FILE_NAME,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
   _TEMP_FILE_PREFIX,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
   _open_state,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
+  _release_cancelled_open,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
   _value_file_name,  # pyright: ignore[reportPrivateUsage] - white-box test, see comment above
 )
 
@@ -601,6 +602,28 @@ class LockLifecycleTest(_StorageTestCase):
     # Closing the holder releases a lockable directory again.
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", 1)
+
+  async def test_release_cancelled_open_tolerates_a_cancelled_worker_task(self) -> None:
+    """A cancelled worker task has no collectible outcome and no releasable descriptor.
+
+    Unreachable through ``open``'s own contract (the helper holds the worker task's only reference
+    and shields it from the caller's cancellations), guarded for robustness: ``Task.exception()``
+    on a cancelled task raises CancelledError over the caller's own cancellation and skips the
+    release, so the case is handled loudly instead (the codebase's bug-escape rule). White-box:
+    the helper is module-private and the scenario cannot be produced through ``open``.
+    """
+
+    async def never() -> int:
+      raise AssertionError("unreachable: the task is cancelled before its body runs")
+
+    task = asyncio.create_task(never())
+    task.cancel()
+    with self.assertLogs("xmpp_api_bridge.omemo_storage.storage", level="ERROR") as captured:
+      await _release_cancelled_open(task)
+    self.assertTrue(
+      any("whether it acquired the lock is unknown" in line for line in captured.output),
+      captured.output,
+    )
 
 
 class DurabilityAndAtomicityTest(_StorageTestCase):
