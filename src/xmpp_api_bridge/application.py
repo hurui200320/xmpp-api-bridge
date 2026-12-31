@@ -54,30 +54,28 @@ Behavioral contract:
   sequence tears down every stage that had started.
 
 The transition callback that the composition root registers on the XMPP wrapper reports the XMPP
-activity state (a synchronous, non-blocking status setter, ``xmpp_activity_state`` below) and
-enqueues the observation: the callback contract (``StreamTransition``, values.py) forbids blocking
-and re-entering wrapper APIs. The inbox owns the observation time and the loss-period coalescing
-(``TransitionInbox`` below; docs/20-NATS-Producer.md, Unified Ingestion and Publication Order), and
-one drain task consumes it in arrival order, so the epoch bookkeeping and the ordered publication
-are serialized by construction; the drain reports each loss period's folded stream ends in its
-summary log (``_drain_transitions``).
+activity state at observation time and enqueues the observation through the transition intake; the
+intake's own contract — the non-blocking callback rules, the observation time, and the loss-period
+coalescing — lives in transitions.py, and one drain task consumes the inbox in arrival order, so
+the epoch bookkeeping and the ordered publication are serialized by construction; the drain
+reports each loss period's folded stream ends in its summary log (``_drain_transitions``).
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event
 loop"); the wrapper callbacks already run there.
 
-Public API: ``ObservedTransition``, ``TransitionInbox``, ``ApplicationFatalError``,
-``xmpp_activity_state``, and ``ApplicationCoordinator``.
+Public API: ``ApplicationFatalError`` and ``ApplicationCoordinator``; the transition intake
+(``ObservedTransition``, ``TransitionInbox``, ``xmpp_activity_state``) lives in transitions.py.
 """
 
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from xmpp_api_bridge.config import PublicationRetryConfig, StorageConfig
 from xmpp_api_bridge.events import ConnectionEvent, ConnectionState
 from xmpp_api_bridge.nats_io import (
+  REVALIDATION_RETRY_DELAY_SECONDS,
   EventPublisher,
   NatsConnectError,
   NatsConnection,
@@ -87,7 +85,8 @@ from xmpp_api_bridge.nats_io import (
 from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageError
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
 from xmpp_api_bridge.runtime_status import DegradedReason, RuntimeStatus, XmppState
-from xmpp_api_bridge.xmpp import StreamTransition, XmppClient, XmppClientError
+from xmpp_api_bridge.transitions import ObservedTransition, TransitionInbox
+from xmpp_api_bridge.xmpp import XmppClient, XmppClientError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -124,148 +123,11 @@ _DEFINITIVE_STREAM_FAILURES = frozenset(
 )
 
 # Cadence for retrying a non-definitive startup stream validation (module docstring, non-definitive
-# validations). It matches the wrapper's own post-reconnection revalidation cadence
-# (nats_io/connection.py, ``_REVALIDATION_RETRY_DELAY_SECONDS``): the same condition gets the same
-# cadence and therefore the same log profile, and each failed attempt already costs up to the
-# JetStream request timeout, so the retry stays off the JetStream API's hot path.
-_STARTUP_VALIDATION_RETRY_SECONDS = 30.0
-
-
-def xmpp_activity_state(transition: StreamTransition) -> XmppState:
-  """Map one reported stream transition onto the XMPP transport activity condition (runtime_status.py).
-
-  The composition root's transition callback reports the activity state at observation time
-  (``main.compose``): ``BridgeStatus.xmppState`` describes the transport as it is
-  (docs/30-NATS-RPC.md), so a publication-ordered report would go stale for as long as the ordered
-  path is suspended. The mapping exists for diagnostics and the future ``status.get`` RPC and never
-  affects readiness (docs/40-Health-Probe.md, State Transitions). Every stream end the wrapper
-  reports today carries a scheduled recovery (``StreamTransition``, values.py), so
-  ``RECONNECTING`` is the observed mapping; the plain-DISCONNECTED branch is the defensive mapping
-  for a report without one.
-  """
-  if transition.state is ConnectionState.DISCONNECTED:
-    return XmppState.RECONNECTING if transition.recovery_scheduled else XmppState.DISCONNECTED
-  return XmppState.CONNECTED
-
-
-@dataclass(frozen=True, slots=True)
-class ObservedTransition:
-  """One XMPP stream transition with the moment it was observed.
-
-  The composition root's callback enqueues these through the inbox; the callback contract of
-  ``StreamTransition`` (values.py) forbids blocking, so recording the time and putting the value
-  on the queue is the whole enqueue path. ``received_at`` is taken at enqueue time, so an event
-  published after a suspension on the ordered path still carries the observation moment instead
-  of the publication moment (docs/20-NATS-Producer.md, Event Envelope and Identity).
-  ``coalesced`` carries the stream ends the inbox folded into this observation's loss period: it
-  is nonzero exactly on an establishment that ended a period with coalesced attempts, so the
-  drain's summary line attributes the folded attempts to their own period (``TransitionInbox``).
-  """
-
-  received_at: datetime
-  transition: StreamTransition
-  coalesced: int = 0
-
-
-class TransitionInbox:
-  """The rendezvous between the XMPP wrapper's transition callback and the coordinator's drain.
-
-  The callback contract (``StreamTransition``, values.py) forbids blocking, so ``enqueue``
-  records the observation time and never waits; ``get`` is the drain's single consumption point,
-  so the epoch bookkeeping and the ordered publication stay serialized by construction (module
-  docstring). The queue holds every observation without dropping it, with one documented
-  exception (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order): while the most
-  recent enqueued observation is a ``DISCONNECTED`` and no establishment transition has been
-  enqueued since, the observations describe one loss period, and a further ``DISCONNECTED`` is
-  coalesced into the pending one instead of being queued. The marker follows the observation order
-  alone and is not touched by ``get``, so handing an establishment to the drain while a
-  ``DISCONNECTED`` is still queued keeps the period open. The wrapper's
-  recovery re-enters the transition path for every re-establishment attempt that dies before its
-  session was established (keepalive.py), so without the coalescing a permanently failing
-  recovery would queue and publish one loss event per attempt and grow the ordered path's buffer
-  without bound while publication is suspended; with it, the ordered path carries one
-  ``DISCONNECTED`` per loss period — the period's first observation, with its reason and
-  observation time — and the folded stream ends stay visible in the bridge's logs: the count of
-  one period rides on the establishment observation that ends it (``ObservedTransition.coalesced``),
-  because the pending count is snapshotted and reset when an observation is enqueued, so the
-  drain's summary attributes the attempts to their own period even when a later period has
-  already started coalescing while the drain was suspended. A period that never reaches an
-  establishment has no such carrier, so the drain reports the still-pending count at its own
-  exits (``_drain_transitions``, ``take_coalesced_count``). A stream that keeps flapping between
-  an established and a lost state still queues every real establishment transition; the
-  retry-loop escalation policy for that shape remains deferred (docs/99-TODO.md, XMPP Recovery
-  Exhaustion Escalation Policy).
-
-  Public API: ``enqueue``, ``observation_count``, ``get``, and ``take_coalesced_count``.
-  """
-
-  def __init__(self) -> None:
-    self._queue: asyncio.Queue[ObservedTransition] = asyncio.Queue()
-    # True while the observations describe one loss period: a DISCONNECTED was enqueued or handed
-    # to the drain and no establishment transition followed it yet.
-    self._loss_pending = False
-    # Stream ends coalesced into the still-open loss period; snapshotted onto the next enqueued
-    # observation and reset there (``enqueue``).
-    self._coalesced = 0
-    # Every transition the callback reported, enqueued or coalesced; the startup's establishment
-    # report compares it against a snapshot taken around ``connect`` (``_start_after_listener``).
-    self._observations = 0
-
-  def enqueue(self, transition: StreamTransition, *, received_at: datetime | None = None) -> None:
-    """Record one observed transition at its observation time, coalescing a redundant stream end.
-
-    Never blocks (the callback contract of ``StreamTransition``, values.py). ``received_at``
-    defaults to the current bridge-local time and lets a test pin the observation moment. The
-    coalesced count accumulated for the closed loss period rides on the enqueued observation and
-    resets here, so the drain's summary attributes the folded attempts to their own period.
-    """
-    self._observations += 1
-    if transition.state is ConnectionState.DISCONNECTED:
-      if self._loss_pending:
-        # One loss period: the pending observation already carries the loss fact, the epoch of
-        # the stream that ended, and the period's first reason; this attempt's stream end adds
-        # nothing the published projection needs (docs/20 ..., Unified Ingestion and Publication
-        # Order, coalescing rule).
-        self._coalesced += 1
-        return
-      self._loss_pending = True
-    else:
-      self._loss_pending = False
-    coalesced = self._coalesced
-    self._coalesced = 0
-    self._queue.put_nowait(
-      ObservedTransition(
-        received_at=received_at if received_at is not None else datetime.now(UTC),
-        transition=transition,
-        coalesced=coalesced,
-      )
-    )
-
-  def observation_count(self) -> int:
-    """Return how many transitions were reported through ``enqueue`` since construction.
-
-    Counts every reported observation, including the coalesced stream ends. The startup's
-    establishment report snapshots it around ``connect`` so a transition observed in the
-    ready-queue window after the wrapper's return is recognized as the newer observation
-    (``_start_after_listener``).
-    """
-    return self._observations
-
-  async def get(self) -> ObservedTransition:
-    """Hand the oldest observation to the drain.
-
-    ``_loss_pending`` is owned by ``enqueue`` and follows the observation order, not the drain's
-    progress: handing an establishment that was queued ahead of a pending ``DISCONNECTED`` must
-    keep the loss period open, or the period's next stream end would be queued as a duplicate
-    ``DISCONNECTED`` instead of being coalesced.
-    """
-    return await self._queue.get()
-
-  def take_coalesced_count(self) -> int:
-    """Return and reset how many redundant stream ends were coalesced since the previous call."""
-    count = self._coalesced
-    self._coalesced = 0
-    return count
+# validations). The wrapper's revalidation cadence is the value's single home
+# (nats_io, ``REVALIDATION_RETRY_DELAY_SECONDS``), because it is the same condition — the same
+# cadence and the same log profile — and each failed attempt already costs up to the JetStream
+# request timeout, so the retry stays off the JetStream API's hot path.
+_STARTUP_VALIDATION_RETRY_SECONDS = REVALIDATION_RETRY_DELAY_SECONDS
 
 
 class ApplicationFatalError(RuntimeError):
@@ -630,8 +492,9 @@ class ApplicationCoordinator:
     the JetStream sequence is the bridge's committed observation order (docs/20 ...,
     Unified Ingestion and Publication Order). The publication returns only after the event's
     PubAck — the ordered path's backpressure — so observations queue in the inbox while an event
-    is unconfirmed. The inbox's loss-period coalescing (``TransitionInbox``; docs/20 ...) keeps a
-    permanently failing recovery from queueing and publishing one loss event per attempt; every
+    is unconfirmed. The inbox's loss-period coalescing (transitions.py, ``TransitionInbox``;
+    docs/20 ...) keeps a permanently failing recovery from queueing and publishing one loss event
+    per attempt; every
     other transition queues without dropping, because it is a fact that must be published in
     order. Each period's folded stream ends are reported in the summary log: the count rides on
     the establishment observation that ends the period, and an unresolved period's still-pending

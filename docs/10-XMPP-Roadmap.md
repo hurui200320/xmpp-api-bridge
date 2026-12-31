@@ -75,7 +75,8 @@ Establishes a resilient C2S connection before handling chat traffic.
   re-established stream's discovery advertisement is prepared and only while that stream is still the live one,
   so the bootstrap's initial presence carries the capabilities stamp and never describes a stream that was
   already replaced. Recovery failure escalation (for example giving up or exiting after exhausted retries) is a
-  composition-layer policy deferred to Phase 0.4 (docs/99-TODO.md). An intentional shutdown cancels the probe loop
+  composition-layer policy no phase owns yet (docs/99-TODO.md, XMPP Recovery Exhaustion Escalation Policy). An
+  intentional shutdown cancels the probe loop
   and the probe it has in flight; a manually issued ping that is still in flight is not cancelled and resolves
   through its own deadline with the typed timeout outcome (the slixmpp reply handler survives the stream teardown
   until the library's deadline housekeeping settles it). Liveness and readiness never change because of ordinary

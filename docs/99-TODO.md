@@ -65,7 +65,8 @@ transition inbox can neither block its non-blocking callback nor drop the observ
 above, with its docs updates, can bound that growth. The review round that followed (issue #17 review) derived the
 shutdown drain join bound from the configured publication timeout, aligned the startup validation retry cadence with the
 wrapper's revalidation cadence, and recorded the real storage open in the startup-order assertion; the touched lines are
-integration-covered, re-measuring 71.63%, and the threshold stays at 71.5% (the same run-to-run-gap reasoning).
+integration-covered, and the measured totals and the current threshold live in the Integration Coverage Threshold
+Ratchet section below rather than being repeated here.
 
 ## Phase 2: MUC NATS Payload Surface
 

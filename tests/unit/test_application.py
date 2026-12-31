@@ -35,10 +35,7 @@ from support.quiescence import assert_quiescent
 from xmpp_api_bridge.application import (
   ApplicationCoordinator,
   ApplicationFatalError,
-  ObservedTransition,
-  TransitionInbox,
   _drain_join_bound,  # pyright: ignore[reportPrivateUsage] - white-box test
-  xmpp_activity_state,
 )
 from xmpp_api_bridge.config import ProbeConfig, PublicationRetryConfig, StorageConfig, load_config
 from xmpp_api_bridge.events import ConnectionState
@@ -48,6 +45,7 @@ from xmpp_api_bridge.nats_io.validation import StreamValidationOutcome, Validati
 from xmpp_api_bridge.omemo_storage import OmemoStorage, OmemoStorageUnavailableError
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
 from xmpp_api_bridge.runtime_status import DegradedReason, RuntimeStatus, XmppState
+from xmpp_api_bridge.transitions import ObservedTransition, TransitionInbox, xmpp_activity_state
 from xmpp_api_bridge.xmpp import SessionInfo, StreamTransition, XmppAuthenticationError, XmppClient
 
 _PROBE_READ_SECONDS = 2.0

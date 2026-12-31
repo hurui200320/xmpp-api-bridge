@@ -543,6 +543,65 @@ class LockLifecycleTest(_StorageTestCase):
     async with _OpenStorage(self._config()) as storage:
       await storage.store("k", 1)
 
+  async def test_a_cancelled_open_collects_the_failed_worker_outcome(self) -> None:
+    """A worker failure during the cancelled open is collected and logged, not raised over the cancellation.
+
+    The join in ``_release_cancelled_open`` must complete even when the worker's ``_open_state`` fails while
+    the cancellation is being handled: the failure is collected through ``exception()`` and logged, and the
+    caller still receives its own ``CancelledError`` instead of the worker's error. The pre-held lock makes
+    the real ``_open_state`` fail for real (a second exclusive flock on the lock file is denied), and the
+    gate makes the ordering deterministic: the cancellation handler is parked in the join before the worker
+    is released. The patch target is the executor seam (outside the AGENTS.md mock allow-list), justified
+    here like the fault injections above.
+    """
+    holder = await OmemoStorage.open(self._config())
+    try:
+      entered = threading.Event()
+      proceed = threading.Event()
+      real_to_thread = asyncio.to_thread
+
+      async def gated_to_thread(func: Callable[..., int], /, *args: Path) -> int:
+        if func is _open_state:
+
+          def gated_open(state_dir: Path) -> int:
+            entered.set()
+            assert proceed.wait(5.0), "the gated open was never released by the test"
+            return func(state_dir)
+
+          return await real_to_thread(gated_open, *args)
+        return await real_to_thread(func, *args)
+
+      with (
+        mock.patch("asyncio.to_thread", gated_to_thread),
+        self.assertLogs("xmpp_api_bridge.omemo_storage.storage", level="ERROR") as captured,
+      ):
+        open_task = asyncio.create_task(OmemoStorage.open(self._config()))
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not entered.is_set():
+          self.assertLess(asyncio.get_running_loop().time(), deadline, "the gated open never started")
+          await asyncio.sleep(0.01)
+        open_task.cancel()
+        await asyncio.sleep(0)  # the cancellation handler starts and parks in the join of the gated worker
+        proceed.set()
+        with self.assertRaises(asyncio.CancelledError):
+          await open_task
+      # The worker's real failure (the holder's lock conflict) was collected into the log, not raised over
+      # the caller's cancellation and not left unretrieved on the worker task.
+      self.assertTrue(
+        any("open failed while the open was being cancelled" in line for line in captured.output),
+        captured.output,
+      )
+      self.assertTrue(any("already locked" in line for line in captured.output), captured.output)
+      # The lock holder is untouched by the cancelled open: a further open still reports the documented
+      # conflict.
+      with self.assertRaises(OmemoStorageUnavailableError):
+        await OmemoStorage.open(self._config())
+    finally:
+      await holder.close()
+    # Closing the holder releases a lockable directory again.
+    async with _OpenStorage(self._config()) as storage:
+      await storage.store("k", 1)
+
 
 class DurabilityAndAtomicityTest(_StorageTestCase):
   async def test_store_orders_file_sync_replace_then_directory_sync(self) -> None:

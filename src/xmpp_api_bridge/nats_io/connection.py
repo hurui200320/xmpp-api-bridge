@@ -19,7 +19,7 @@ the composition decides what the outcome means — a definitive stream deviation
 non-definitive outcome is retried by the composition on a fixed cadence (docs/20-NATS-Producer.md, Publication
 Failure, Readiness, and Recovery). After a reconnect or a client rebuild nobody is there to ask,
 so the wrapper revalidates itself in a task. That task retries a failed or crashed validation on a bounded
-fixed cadence (``_REVALIDATION_RETRY_DELAY_SECONDS``) for as long as its connection is still the current one,
+fixed cadence (``REVALIDATION_RETRY_DELAY_SECONDS``) for as long as its connection is still the current one,
 so an operator-fixed cause recovers readiness without another transport transition; every failed attempt is
 reported and logged, and a retry that outlives its own connection ends without reporting
 (docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
@@ -51,7 +51,8 @@ nats-py invokes the connection callbacks on that same loop.
 
 Package-internal module: other packages import the public names from ``xmpp_api_bridge.nats_io``.
 
-Public API: ``NatsConnection``.
+Public API: ``NatsConnection`` and ``REVALIDATION_RETRY_DELAY_SECONDS`` (the revalidation cadence's
+single home, re-exported by the package for the composition's startup validation retry, application.py).
 """
 
 import asyncio
@@ -88,8 +89,10 @@ _REBUILD_RETRY_DELAY_SECONDS = 5.0
 # attempt while its connection is still the current one (module docstring, "Initial validation
 # versus reconnection"; docs/20-NATS-Producer.md, Publication Failure, Readiness, and Recovery).
 # The delay is far above the broker's answer latency and far below operator timescales, so fixing
-# the underlying cause recovers readiness without waiting for the next transport transition.
-_REVALIDATION_RETRY_DELAY_SECONDS = 30.0
+# the underlying cause recovers readiness without waiting for the next transport transition. This
+# constant is the single home of that cadence: the composition's startup validation retry shares
+# it (application.py), because a non-definitive startup validation is the same condition.
+REVALIDATION_RETRY_DELAY_SECONDS = 30.0
 
 
 class NatsConnection:
@@ -499,7 +502,7 @@ class NatsConnection:
 
     The first attempt and every retry go through validate_expected_stream, which reports each outcome for
     the still-current connection and owns both the failure log and the superseded-discard log (its
-    docstring). A failed or crashed attempt is retried after ``_REVALIDATION_RETRY_DELAY_SECONDS`` for as
+    docstring). A failed or crashed attempt is retried after ``REVALIDATION_RETRY_DELAY_SECONDS`` for as
     long as this connection is still the current one, so an operator-fixed cause recovers readiness
     without another transport transition (docs/20-NATS-Producer.md, Publication Failure, Readiness, and
     Recovery); the loop ends on the first success, as soon as another transition supersedes this one
@@ -525,4 +528,4 @@ class NatsConnection:
       if outcome is not None and outcome.ok:
         _LOGGER.info("Expected stream %r revalidated on connection generation %d", self._expected_stream, generation)
         return
-      await asyncio.sleep(_REVALIDATION_RETRY_DELAY_SECONDS)
+      await asyncio.sleep(REVALIDATION_RETRY_DELAY_SECONDS)

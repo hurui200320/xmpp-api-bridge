@@ -15,10 +15,10 @@ application failure (docs/40-Health-Probe.md, State Transitions) is not an exit:
 keeps serving probes DOWN until a stop request.
 
 The XMPP transition callback reports the transport activity state at observation time (a
-synchronous, non-blocking status setter, ``xmpp_activity_state`` in application.py) and enqueues
+synchronous, non-blocking status setter, ``xmpp_activity_state`` in transitions.py) and enqueues
 the observation: the callback contract (``StreamTransition``, values.py) forbids blocking, and the
 coordinator's drain task owns the event mapping and the ordered publication; the observation time
-and the loss-period coalescing are the inbox's own contract (``TransitionInbox``, application.py).
+and the loss-period coalescing are the intake's own contract (transitions.py, ``TransitionInbox``).
 """
 
 import asyncio
@@ -29,17 +29,13 @@ from collections.abc import Callable, Generator
 from types import FrameType
 from typing import Any
 
-from xmpp_api_bridge.application import (
-  ApplicationCoordinator,
-  ApplicationFatalError,
-  TransitionInbox,
-  xmpp_activity_state,
-)
+from xmpp_api_bridge.application import ApplicationCoordinator, ApplicationFatalError
 from xmpp_api_bridge.config import BridgeConfig, ConfigurationError, load_config
 from xmpp_api_bridge.nats_io import EventPublisher, NatsConnection
 from xmpp_api_bridge.omemo_storage import OmemoStorage
 from xmpp_api_bridge.probe import ProbeListener, ProbeListenerError
 from xmpp_api_bridge.runtime_status import RuntimeStatus
+from xmpp_api_bridge.transitions import TransitionInbox, xmpp_activity_state
 from xmpp_api_bridge.xmpp import StreamTransition, XmppClient
 
 _LOGGER = logging.getLogger(__name__)

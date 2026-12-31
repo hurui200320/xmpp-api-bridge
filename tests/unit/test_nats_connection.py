@@ -399,7 +399,7 @@ class ConnectionObservationTest(NatsConnectionTest):
     # Readiness, and Recovery).
     await self.conn.connect()
     self.stub.inspect_stream.side_effect = [None, None, _VALID_FACTS]
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
         await self._callbacks()["reconnected_cb"]()
         await self._wait_for_revalidation_to_finish()
@@ -419,7 +419,7 @@ class ConnectionObservationTest(NatsConnectionTest):
       return _VALID_FACTS
 
     self.stub.inspect_stream.side_effect = crashing_then_valid
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
         await self._callbacks()["reconnected_cb"]()
         await self._wait_for_revalidation_to_finish()
@@ -487,7 +487,7 @@ class ConnectionObservationTest(NatsConnectionTest):
       return _VALID_FACTS
 
     self.stub.inspect_stream.side_effect = failing_once_then_valid
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       callbacks = self._callbacks()
       await callbacks["reconnected_cb"]()
       await first_started.wait()
@@ -847,7 +847,7 @@ class CloseTest(NatsConnectionTest):
     # other wrapper task, so no retry loop outlives the connection (module docstring).
     await self.conn.connect()
     self.stub.inspect_stream.return_value = None  # every attempt fails: the task keeps retrying
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       await self._callbacks()["reconnected_cb"]()
       await self._wait_until(lambda: self.stub.inspect_stream.await_count >= 1, "the first revalidation attempt")
       await self.conn.close()
