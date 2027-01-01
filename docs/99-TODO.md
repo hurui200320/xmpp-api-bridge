@@ -203,6 +203,19 @@ charset at configuration time (which cannot replace SASLprep, only narrow it) or
 onto `XmppAuthenticationError` — because a wrong typed error steers operators toward the wrong subsystem. The failure is
 typed and loud either way; only its label is imprecise.
 
+## Interrupted-Wait Cancellation Window Drops a Completed Startup's Fatal Outcome
+
+`_start_supervised`'s first cancellation handler (the interrupted `asyncio.wait`) cancels and joins its children with
+`return_exceptions=True`, so a startup that completed with its fatal exception in the window between that completion
+and the wait's wakeup callback has its outcome retrieved and dropped: the caller's cancellation propagates and nothing
+reports the failure. The post-wait join handler reports the retrieved outcome instead (issue #36 review;
+`_supervise`'s handlers need no report of their own because the shutdown sequence's final check re-raises the drain's
+exception through `run_bridge`), but this first window predates that fix and shares its defect class. The window is
+reachable from production (a caller cancellation racing a fatal bind failure) and hard to drive deterministically —
+the test would have to interleave with `asyncio.wait`'s internal wakeup callback. Fixing it wants a shared join helper
+for both `_start_supervised` windows, which pushes `application.py` past the 800-line budget, so the fix should split
+the file by cohesive responsibility first (AGENTS.md, file size budget).
+
 ## Integration Coverage Threshold Ratchet
 
 The integration coverage gate produces data since Phase 0.2.2, when the `nats_io` wrapper became the first
@@ -222,7 +235,7 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 - The threshold never moves down on its own.
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
-`.github/workflows/tests.yml`. The current threshold is 70.9, and the latest measurement is 71.06% (January 2027,
+`.github/workflows/tests.yml`. The current threshold is 70.9, and the latest measurement is 70.94% (January 2027,
 issue #36). The per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.
@@ -242,7 +255,7 @@ docstring (or, for the driver rows, the owning integration test module), not her
 | 2027-01 | Phase 0.4.1 (issue #17): the composed-application driver | 72.18% | 72.0% |
 | 2027-01 | Issue #17 review: unit-locked composition fixes — the first below-predecessor move | 71.73% | 71.5% |
 | 2027-01 | Issue #17 review: the stay-put verification and fix rounds on the composed layers | 71.19% | 70.9% |
-| 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins — unit-locked branches, no driver | 71.06% | 70.9% |
+| 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins, plus its review fix — unit-locked branches, no driver | 70.94% | 70.9% |
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

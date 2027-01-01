@@ -285,9 +285,13 @@ class ApplicationCoordinator:
       # A caller cancellation must not abandon the startup: the wait only returns here on the
       # startup's completion (a completed stop-wait makes the join yield-free), so join it first
       # to retrieve its outcome (an unread exception would surface as an unretrieved-exception
-      # report at garbage collection) before the caller's cancellation propagates.
+      # report at garbage collection), report a fatal one loudly (the fail-loud rule: no other
+      # path reports it), and let the caller's cancellation propagate.
       start_task.cancel()
       await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+      startup_error = None if start_task.cancelled() else start_task.exception()
+      if startup_error is not None:
+        _LOGGER.error("the application startup failed before the caller's cancellation", exc_info=startup_error)
       raise
     if not start_task.done():
       # A stop request preempted startup: cancel it (the cancellation lands in the stage's await,
@@ -503,10 +507,8 @@ class ApplicationCoordinator:
     try:
       await asyncio.gather(stop_wait, return_exceptions=True)
     except asyncio.CancelledError:
-      # A caller cancellation must not abandon the supervised drain: the wait only returns here on
-      # the drain's completion (a completed stop-wait makes the join yield-free), so join it first
-      # to retrieve its outcome (an unread exception would surface as an unretrieved-exception
-      # report at garbage collection) before the caller's cancellation propagates.
+      # Same join contract as _start_supervised's post-wait join above (see there): retrieve the
+      # drain's outcome; its classification stays the shutdown sequence's final check.
       drain.cancel()
       await asyncio.gather(drain, stop_wait, return_exceptions=True)
       raise

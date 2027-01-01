@@ -811,9 +811,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     pending, so the post-wait join really yields, and a caller cancellation landing there
     propagates before ``start_task.exception()`` runs. The join's cancellation handler joins the
     startup first — its exception is retrieved instead of surfacing as an unretrieved-exception
-    report at garbage collection — and the caller's cancellation still propagates. White-box
-    direct drive of ``_start_supervised`` over a real bind failure: the port is occupied before
-    the listener's stage starts (the documented fatal ``ProbeListenerError``).
+    report at garbage collection — and the retrieved fatal outcome is reported loudly, since no
+    other path reports it (``_start_supervised``); the caller's cancellation still propagates.
+    White-box direct drive of ``_start_supervised`` over a real bind failure: the port is
+    occupied before the listener's stage starts (the documented fatal ``ProbeListenerError``).
     """
     harness = _build_harness(self._storage_dir)
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -827,14 +828,50 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       # supervisor in the post-wait join, where the test's cancellation lands.
       await asyncio.wait_for(stretch_started.wait(), 5.0)
       supervised.cancel()
-      with self.assertNoLogs("asyncio", level="ERROR"):
-        with self.assertRaises(asyncio.CancelledError):
-          await supervised
-        gc.collect()  # an unretrieved exception's destruction would log inside this block
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
       self.assertTrue(supervised.cancelled())
+      # The join reported the retrieved fatal outcome instead of dropping it: the bind failure is
+      # named with its traceback (``_start_supervised``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
     finally:
       blocker.close()
     await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_stop_wait_join_reports_nothing_for_a_clean_startup(self) -> None:
+    """A clean startup's outcome, retrieved in the post-wait join, produces no failure report.
+
+    The join reports only a fatal outcome (``_start_supervised``): a startup that completed
+    normally before the caller's cancellation landed must stay quiet (no false alarm), and the
+    caller's cancellation still propagates. The started stages and the drain the startup created
+    stay the caller's cleanup (the documented cancellation contract). White-box direct drive of
+    ``_start_supervised``.
+    """
+    harness = _build_harness(self._storage_dir)
+    stretch_started = asyncio.Event()
+    harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The successful startup completes the wait; the sibling's stretched cancellation parks the
+    # supervisor in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervised.cancel()
+    with self.assertNoLogs("asyncio", level="ERROR"):
+      with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()  # an unretrieved exception's destruction would log inside this block
+    self.assertTrue(supervised.cancelled())
+    # The drain the completed startup created is the caller's cleanup: the stretched stand-in
+    # keeps the shutdown's own join from seeing it end, so cancel and join it here first.
+    drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    if drain is not None:
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+    await harness.coordinator.stop()
+    await self._assert_stopped_cleanly(harness)
 
   async def test_a_caller_cancellation_in_the_supervise_join_retrieves_the_drain_outcome(self) -> None:
     """A caller cancellation in the supervision's post-wait join must not drop the drain's outcome.
@@ -862,14 +899,18 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # supervision in the post-wait join, where the test's cancellation lands.
     await asyncio.wait_for(stretch_started.wait(), 5.0)
     supervise.cancel()
-    with self.assertNoLogs("asyncio", level="ERROR"):
-      with self.assertRaises(asyncio.CancelledError):
-        await supervise
-      # Drop the last references: an unretrieved exception's destruction would log inside this
-      # block, so the retrieval the handler performed is what keeps the assertion green.
-      coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
-      del drain
-      gc.collect()
+    # The join stays quiet on the application logger: the drain outcome's report belongs to the
+    # shutdown sequence's final check (``_stop_sequence``, reached through ``run_bridge``), so a
+    # report here would name the same bug escape a second time.
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervise
+        # Drop the last references: an unretrieved exception's destruction would log inside this
+        # block, so the retrieval the handler performed is what keeps the assertion green.
+        coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
+        del drain
+        gc.collect()
     await assert_quiescent(self)
 
   async def test_a_bug_escape_during_preempted_startup_cleanup_still_shuts_down(self) -> None:
