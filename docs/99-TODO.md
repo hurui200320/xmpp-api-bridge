@@ -235,8 +235,9 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 - The threshold never moves down on its own.
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
-`.github/workflows/tests.yml`. The current threshold is 70.9, and the latest measurement is 70.94% (January 2027,
-issue #36). The per-round history that used to narrate this section is
+`.github/workflows/tests.yml`. The current threshold is 70.8, and the latest measurement is 70.87% (January 2027,
+issue #36; the environment-dependent disconnect-reason classification's flip measures 70.87% or 70.94% per run). The
+per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.
 
@@ -255,7 +256,7 @@ docstring (or, for the driver rows, the owning integration test module), not her
 | 2027-01 | Phase 0.4.1 (issue #17): the composed-application driver | 72.18% | 72.0% |
 | 2027-01 | Issue #17 review: unit-locked composition fixes — the first below-predecessor move | 71.73% | 71.5% |
 | 2027-01 | Issue #17 review: the stay-put verification and fix rounds on the composed layers | 71.19% | 70.9% |
-| 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins, plus its review fix — unit-locked branches, no driver | 70.94% | 70.9% |
+| 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins, plus its review fix — unit-locked branches, no driver; the disconnect-reason flip measures 70.87% or 70.94% | 70.87% | 70.8% |
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 
