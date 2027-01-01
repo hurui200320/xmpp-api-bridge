@@ -203,18 +203,20 @@ charset at configuration time (which cannot replace SASLprep, only narrow it) or
 onto `XmppAuthenticationError` — because a wrong typed error steers operators toward the wrong subsystem. The failure is
 typed and loud either way; only its label is imprecise.
 
-## Interrupted-Wait Cancellation Window Drops a Completed Startup's Fatal Outcome
+## Startup Cancellation Windows Drop a Startup Outcome Without a Report
 
 `_start_supervised`'s first cancellation handler (the interrupted `asyncio.wait`) cancels and joins its children with
 `return_exceptions=True`, so a startup that completed with its fatal exception in the window between that completion
 and the wait's wakeup callback has its outcome retrieved and dropped: the caller's cancellation propagates and nothing
-reports the failure. The post-wait join handler reports the retrieved outcome instead (issue #36 review;
+reports the failure. The post-wait join handler reports a retrieved exception instead (issue #36 review;
 `_supervise`'s handlers need no report of their own because the shutdown sequence's final check re-raises the drain's
-exception through `run_bridge`), but this first window predates that fix and shares its defect class. The window is
+exception through `run_bridge`), but its `start_task.cancelled()` check, written for the cancellation the handler
+itself applies, also swallows a startup task that ended cancelled on its own: the bug-escape classification the main
+completed-task branch owns (`_start_supervised`) is silently dropped in that window too. The pre-wait window is
 reachable from production (a caller cancellation racing a fatal bind failure) and hard to drive deterministically —
-the test would have to interleave with `asyncio.wait`'s internal wakeup callback. Fixing it wants a shared join helper
-for both `_start_supervised` windows, which pushes `application.py` past the 800-line budget, so the fix should split
-the file by cohesive responsibility first (AGENTS.md, file size budget).
+the test would have to interleave with `asyncio.wait`'s internal wakeup callback. Fixing either gap wants a shared join
+helper for both `_start_supervised` windows, which pushes `application.py` past the 800-line budget, so the fix should
+split the file by cohesive responsibility first (AGENTS.md, file size budget).
 
 ## Integration Coverage Threshold Ratchet
 
