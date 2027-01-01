@@ -14,6 +14,7 @@ Identity), and the acceptance criteria of issue #17.
 
 import asyncio
 import contextlib
+import gc
 import json
 import os
 import shutil
@@ -137,6 +138,32 @@ async def _hang_forever() -> NoReturn:
   """Never return: cancellation is the only exit (the model of a stuck in-flight attempt)."""
   await asyncio.Event().wait()
   raise AssertionError("unreachable: the hang event is never set")
+
+
+def _slow_to_cancel_stop_event(on_cancel: asyncio.Event) -> asyncio.Event:
+  """A stop-event stand-in whose cancellation teardown stretches before completing (Event-typed).
+
+  The supervisors' and the drain's post-wait joins cancel the stop-wait sibling; the stretch parks
+  the caller inside that join, so a test can land its own cancellation in the window
+  deterministically. ``on_cancel`` is set when the stretch starts.
+  """
+
+  class _SlowToCancelStopEvent:
+    async def wait(self) -> None:
+      try:
+        await asyncio.sleep(3600.0)
+      except asyncio.CancelledError:
+        on_cancel.set()
+        await asyncio.sleep(0.5)
+        raise
+
+    def is_set(self) -> bool:
+      return False
+
+    def set(self) -> None:
+      pass
+
+  return cast("asyncio.Event", _SlowToCancelStopEvent())
 
 
 @dataclass(slots=True)
@@ -687,10 +714,11 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
         return drain is not None and drain.done()
 
       await self._wait_until(drain_ended, "the drain never ended on the terminal failure")
-    self.assertTrue(
-      any("abandoned 1 observed connection transitions unpublished" in line for line in captured.output),
-      captured.output,
-    )
+    # The exit report names the exit that produced it (``_report_abandoned_observations``): the
+    # terminal latch is not a shutdown, so the misleading "graceful shutdown" must be absent.
+    abandoned_line = "terminal ingestion delivery failure abandoned 1 observed connection transitions unpublished"
+    self.assertTrue(any(abandoned_line in line for line in captured.output), captured.output)
+    self.assertFalse(any("graceful shutdown abandoned" in line for line in captured.output), captured.output)
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
@@ -774,6 +802,115 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
     assert storage is not None
     await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_stop_wait_join_retrieves_the_startup_outcome(self) -> None:
+    """A caller cancellation in the post-wait join must not drop the startup's fatal outcome.
+
+    ``asyncio.wait`` returns on the completed startup while the stop-wait sibling is still
+    pending, so the post-wait join really yields, and a caller cancellation landing there
+    propagates before ``start_task.exception()`` runs. The join's cancellation handler joins the
+    startup first — its exception is retrieved instead of surfacing as an unretrieved-exception
+    report at garbage collection — and the retrieved fatal outcome is reported loudly, since no
+    other path reports it (``_start_supervised``); the caller's cancellation still propagates.
+    White-box direct drive of ``_start_supervised`` over a real bind failure: the port is
+    occupied before the listener's stage starts (the documented fatal ``ProbeListenerError``).
+    """
+    harness = _build_harness(self._storage_dir)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", harness.port))
+    blocker.listen(1)
+    try:
+      stretch_started = asyncio.Event()
+      harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+      supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+      # The failed startup completes the wait; the sibling's stretched cancellation parks the
+      # supervisor in the post-wait join, where the test's cancellation lands.
+      await asyncio.wait_for(stretch_started.wait(), 5.0)
+      supervised.cancel()
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
+      self.assertTrue(supervised.cancelled())
+      # The join reported the retrieved fatal outcome instead of dropping it: the bind failure is
+      # named with its traceback (``_start_supervised``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
+    finally:
+      blocker.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_stop_wait_join_reports_nothing_for_a_clean_startup(self) -> None:
+    """A clean startup's outcome, retrieved in the post-wait join, produces no failure report.
+
+    The join reports only a fatal outcome (``_start_supervised``): a startup that completed
+    normally before the caller's cancellation landed must stay quiet (no false alarm), and the
+    caller's cancellation still propagates. The started stages and the drain the startup created
+    stay the caller's cleanup (the documented cancellation contract). White-box direct drive of
+    ``_start_supervised``.
+    """
+    harness = _build_harness(self._storage_dir)
+    stretch_started = asyncio.Event()
+    harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The successful startup completes the wait; the sibling's stretched cancellation parks the
+    # supervisor in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervised.cancel()
+    with self.assertNoLogs("asyncio", level="ERROR"):
+      with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()  # an unretrieved exception's destruction would log inside this block
+    self.assertTrue(supervised.cancelled())
+    # The drain the completed startup created is the caller's cleanup: the stretched stand-in
+    # keeps the shutdown's own join from seeing it end, so cancel and join it here first.
+    drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    if drain is not None:
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+    await harness.coordinator.stop()
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_a_caller_cancellation_in_the_supervise_join_retrieves_the_drain_outcome(self) -> None:
+    """A caller cancellation in the supervision's post-wait join must not drop the drain's outcome.
+
+    ``asyncio.wait`` returns on the already-dead drain while the stop-wait sibling is pending; a
+    caller cancellation landing in the post-wait join propagates before ``drain.exception()``
+    runs, and the drain's bug-escape classification would surface only as an
+    unretrieved-exception report at garbage collection. The join's cancellation handler joins the
+    drain first, and the caller's cancellation still propagates. White-box direct drive: the
+    supervised task is a stand-in that died with an unexpected exception.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+
+    async def dying_drain() -> NoReturn:
+      raise RuntimeError("bug escape in the publication path")
+
+    drain = asyncio.create_task(dying_drain(), name="drain-under-test")
+    await asyncio.wait({drain})  # the stand-in dies on the first turn; its exception stays unretrieved
+    coordinator._drain_task = drain  # pyright: ignore[reportPrivateUsage] - white-box test
+    stretch_started = asyncio.Event()
+    coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervise = asyncio.create_task(coordinator._supervise(), name="supervise-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The dead drain completes the wait; the sibling's stretched cancellation parks the
+    # supervision in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervise.cancel()
+    # The join stays quiet on the application logger: the drain outcome's report belongs to the
+    # shutdown sequence's final check (``_stop_sequence``, reached through ``run_bridge``), so a
+    # report here would name the same bug escape a second time.
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervise
+        # Drop the last references: an unretrieved exception's destruction would log inside this
+        # block, so the retrieval the handler performed is what keeps the assertion green.
+        coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
+        del drain
+        gc.collect()
     await assert_quiescent(self)
 
   async def test_a_bug_escape_during_preempted_startup_cleanup_still_shuts_down(self) -> None:
@@ -865,8 +1002,11 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(lost)
       await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
-    # The abandoned event is named in the logs: the shutdown leaves it unconfirmed by design, and
-    # the fail-loud rule requires the loss to be visible (docs/20 ..., shutdown).
+    # The abandoned event is named in the logs with its exit's cause: the shutdown leaves it
+    # unconfirmed by design, and the fail-loud rule requires the loss to be visible
+    # (docs/20 ..., shutdown).
+    abandoned_event = "graceful shutdown abandoned connection event"
+    self.assertTrue(any(abandoned_event in line for line in captured.output), captured.output)
     self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
@@ -913,11 +1053,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
         drain.cancel()
         await asyncio.gather(drain, return_exceptions=True)
     self.assertEqual(harness.connection.publish_once.await_count, 1, "the closed publisher admitted another attempt")
-    self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
-    self.assertTrue(
-      any("abandoned 1 observed connection transitions unpublished" in line for line in captured.output),
-      captured.output,
-    )
+    abandoned_event = "graceful shutdown abandoned connection event"
+    self.assertTrue(any(abandoned_event in line for line in captured.output), captured.output)
+    abandoned_count = "graceful shutdown abandoned 1 observed connection transitions unpublished"
+    self.assertTrue(any(abandoned_count in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_a_failing_xmpp_disconnect_does_not_wedge_the_shutdown(self) -> None:
@@ -1024,9 +1163,14 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       with self.assertRaises(asyncio.CancelledError):
         await drain
     # The cancellation landed inside the stuck attempt: the unconfirmed event is named in the logs
-    # next to the unresolved loss period (docs/20-NATS-Producer.md, shutdown).
+    # next to the unresolved loss period (docs/20-NATS-Producer.md, shutdown). The cancellation is
+    # the drain's exit here, not necessarily the shutdown's, so no shutdown is claimed.
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
-    self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
+    self.assertTrue(
+      any("cancelled connection event" in line and "without a confirmation" in line for line in captured.output),
+      captured.output,
+    )
+    self.assertFalse(any("shutdown cancelled" in line for line in captured.output), captured.output)
     # The cancelled drain left its started stages running; the caller (a process teardown) releases
     # them, and nothing the coordinator created may remain.
     await harness.xmpp.disconnect()
@@ -1050,25 +1194,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
     sibling_cancelling = asyncio.Event()
-
-    class _SlowToCancelStopEvent:
-      async def wait(self) -> None:
-        try:
-          await asyncio.sleep(3600.0)
-        except asyncio.CancelledError:
-          # The drain's own cancellation of the sibling lands here first: stretch the teardown so
-          # the drain stays parked in the sibling's join while the test cancels it.
-          sibling_cancelling.set()
-          await asyncio.sleep(0.5)
-          raise
-
-      def is_set(self) -> bool:
-        return False
-
-      def set(self) -> None:
-        pass
-
-    coordinator._stop_event = cast("asyncio.Event", _SlowToCancelStopEvent())  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._stop_event = _slow_to_cancel_stop_event(sibling_cancelling)  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
@@ -1082,6 +1208,13 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
         await drain
     self.assertTrue(drain.cancelled())
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    # The exit report names the cancellation's neutral cause: no shutdown produced this exit
+    # (``_report_abandoned_observations``), and the unconsumed handoff stays counted in it.
+    self.assertTrue(
+      any("the drain exit abandoned 1 observed connection transitions unpublished" in line for line in captured.output),
+      captured.output,
+    )
+    self.assertFalse(any("graceful shutdown abandoned" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_the_drain_join_fallback_cancels_a_stuck_attempt(self) -> None:
@@ -1501,32 +1634,39 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
       await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
-    self.assertTrue(
-      any("abandoned 2 observed connection transitions unpublished" in line for line in captured.output),
-      captured.output,
-    )
+    abandoned_count = "graceful shutdown abandoned 2 observed connection transitions unpublished"
+    self.assertTrue(any(abandoned_count in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_a_bug_escape_exit_still_reports_the_pending_loss_period(self) -> None:
-    """Every drain exit reports the loss periods it leaves unresolved — a bug escape included.
+    """Every drain exit reports the loss periods and the queued observations it abandons — a bug escape included.
 
     The single exit report (the drain's ``finally``) must not depend on the exit's class: an
     unexpected exception from the mapping or the publication path propagates to the fatal
-    classification, and the folded stream ends of the period it leaves open stay in the logs.
+    classification, and the report still names the folded stream ends of the period it leaves
+    open and the observation queued behind the failed event — under the neutral ``the drain
+    exit`` cause, since no shutdown produced this exit (``_report_abandoned_observations``).
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
     coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
-      # loss period; the publication bug escape then ends the drain from inside the attempt.
+      # loss period, and the establishment queues behind it; the publication bug escape then ends
+      # the drain from inside the attempt with both the folded count and the queued observation
+      # still unreported.
       harness.report_transition(lost)
       harness.report_transition(lost)
+      harness.report_transition(resumed)
       with self.assertRaises(RuntimeError):
         await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    abandoned = "the drain exit abandoned 1 observed connection transitions unpublished"
+    self.assertTrue(any(abandoned in line for line in captured.output), captured.output)
+    self.assertFalse(any("graceful shutdown abandoned" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_pending_count_covers_queued_and_unconsumed_observations(self) -> None:

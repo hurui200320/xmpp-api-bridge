@@ -279,7 +279,20 @@ class ApplicationCoordinator:
       await asyncio.gather(start_task, stop_wait, return_exceptions=True)
       raise
     stop_wait.cancel()
-    await asyncio.gather(stop_wait, return_exceptions=True)
+    try:
+      await asyncio.gather(stop_wait, return_exceptions=True)
+    except asyncio.CancelledError:
+      # A caller cancellation must not abandon the startup: the wait only returns here on the
+      # startup's completion (a completed stop-wait makes the join yield-free), so join it first
+      # to retrieve its outcome (an unread exception would surface as an unretrieved-exception
+      # report at garbage collection), report a fatal one loudly (the fail-loud rule: no other
+      # path reports it), and let the caller's cancellation propagate.
+      start_task.cancel()
+      await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+      startup_error = None if start_task.cancelled() else start_task.exception()
+      if startup_error is not None:
+        _LOGGER.error("the application startup failed before the caller's cancellation", exc_info=startup_error)
+      raise
     if not start_task.done():
       # A stop request preempted startup: cancel it (the cancellation lands in the stage's await,
       # whose own teardown contracts apply — the XMPP wrapper's cancelled connect, the NATS wire
@@ -491,7 +504,14 @@ class ApplicationCoordinator:
       await asyncio.gather(drain, stop_wait, return_exceptions=True)
       raise
     stop_wait.cancel()
-    await asyncio.gather(stop_wait, return_exceptions=True)
+    try:
+      await asyncio.gather(stop_wait, return_exceptions=True)
+    except asyncio.CancelledError:
+      # Same join contract as _start_supervised's post-wait join above (see there): retrieve the
+      # drain's outcome; its classification stays the shutdown sequence's final check.
+      drain.cancel()
+      await asyncio.gather(drain, stop_wait, return_exceptions=True)
+      raise
     if self._stop_event.is_set():
       # A stop request (with or without a concurrent drain end): the graceful shutdown owns it. A
       # concurrent drain death with an unexpected exception is re-classified by the shutdown
@@ -545,6 +565,9 @@ class ApplicationCoordinator:
     failure, a cancellation, or a bug escape — reports the observed transitions it abandons
     unpublished and the loss periods it leaves unresolved through the single ``finally`` below.
     """
+    # The exit report's cause (``_report_abandoned_observations``): the branches whose exit is
+    # known set it before returning; a cancellation or a bug escape leaves the neutral default.
+    exit_cause = "the drain exit"
     try:
       while True:
         get_task = asyncio.create_task(self._transitions.get(), name="transition-inbox-get")
@@ -563,6 +586,7 @@ class ApplicationCoordinator:
         if self._stop_event.is_set():
           get_task.cancel()
           await asyncio.gather(get_task, return_exceptions=True)
+          exit_cause = "graceful shutdown"
           return
         observed = get_task.result()
         # The drain took the observation over (transitions.py, ``release``): its folded count
@@ -586,7 +610,7 @@ class ApplicationCoordinator:
           # cancellation) landed inside the in-flight attempt: the event stays unconfirmed by
           # design (PublicationFailure docstring), and the fail-loud rule names it in the logs
           # (docs/20-NATS-Producer.md, shutdown).
-          _LOGGER.warning("shutdown cancelled connection event %s without a confirmation", event.event_id)
+          _LOGGER.warning("cancelled connection event %s without a confirmation", event.event_id)
           raise
         except PublicationFailure as failure:
           if not failure.terminal:
@@ -600,6 +624,7 @@ class ApplicationCoordinator:
             _LOGGER.warning(
               "graceful shutdown abandoned connection event %s without a confirmation: %s", event.event_id, failure
             )
+            exit_cause = "graceful shutdown"
             return
           _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
           # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
@@ -609,6 +634,7 @@ class ApplicationCoordinator:
           # latched terminal mode into a fatal bug escape.
           await self._close_quietly("XMPP disconnect", self._xmpp.disconnect)
           self._status.set_xmpp_state(XmppState.DISCONNECTED)
+          exit_cause = "terminal ingestion delivery failure"
           return
     finally:
       # The drain's single exit report: every exit above — the stop wake-up, the shutdown's typed
@@ -616,7 +642,7 @@ class ApplicationCoordinator:
       # observed transitions it abandons unpublished (``_report_abandoned_observations``) and the
       # loss periods it leaves unresolved (``_report_pending_coalesced``), so no exit can skip
       # either summary (docs/20-NATS-Producer.md, shutdown).
-      self._report_abandoned_observations()
+      self._report_abandoned_observations(exit_cause)
       self._report_pending_coalesced()
 
   def _report_pending_coalesced(self) -> None:
@@ -637,7 +663,7 @@ class ApplicationCoordinator:
         count,
       )
 
-  def _report_abandoned_observations(self) -> None:
+  def _report_abandoned_observations(self, cause: str) -> None:
     """Log the observed transitions a drain exit abandons unpublished (docs/20 ..., shutdown).
 
     Every drain exit — the stop wake-up, the publisher-closed failure, the terminal publication
@@ -645,13 +671,16 @@ class ApplicationCoordinator:
     the one a racing handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``).
     The replacement process's own boundary event supersedes them, but the abandonment is a loss
     the bridge's logs must name (AGENTS.md, the fail-loud rule), so the operator can correlate the
-    process's last observed facts with what the event stream actually carries.
+    process's last observed facts with what the event stream actually carries. The ``cause``
+    prefixes the report with the exit that produced it: the branches with a known exit pass their
+    name, and a cancellation or a bug escape keeps the neutral default (``_drain_transitions``).
     """
     abandoned = self._transitions.pending_count()
     if abandoned:
       _LOGGER.warning(
-        "graceful shutdown abandoned %d observed connection transitions unpublished; the replacement "
+        "%s abandoned %d observed connection transitions unpublished; the replacement "
         "process's own boundary event supersedes them",
+        cause,
         abandoned,
       )
 
