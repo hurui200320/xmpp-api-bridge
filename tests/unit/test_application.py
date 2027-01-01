@@ -113,7 +113,11 @@ def _epoch() -> str:
 
 def _session(epoch: str) -> SessionInfo:
   return SessionInfo(
-    bound_jid=f"bridge@xmpp.test/{epoch[:8]}", resource=epoch[:8], tls_version="TLSv1.3", stream_epoch=epoch
+    bound_jid=f"bridge@xmpp.test/{epoch[:8]}",
+    resource=epoch[:8],
+    tls_version="TLSv1.3",
+    stream_epoch=epoch,
+    received_at=datetime.now(UTC),
   )
 
 
@@ -305,6 +309,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(len(payloads), 1)
       self.assertEqual(payloads[0]["connection"], {"state": "CONNECTED", "reason": None})
       self.assertEqual(payloads[0]["streamEpoch"], harness.xmpp.connect.return_value.stream_epoch)
+      # The boundary's receivedAt is the establishment moment the wrapper stamped on the session,
+      # not the coordinator's publish-time resumption (values.py, SessionInfo).
+      boundary_at = datetime.fromisoformat(cast("str", payloads[0]["receivedAt"]).replace("Z", "+00:00"))
+      self.assertEqual(boundary_at, harness.xmpp.connect.return_value.received_at)
       first_call = harness.connection.publish_once.await_args_list[0]
       self.assertEqual(first_call.kwargs["subject"], _EXPECTED_SUBJECT)
       self.assertEqual(first_call.kwargs["message_id"], payloads[0]["eventId"])
@@ -327,11 +335,14 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     def connect_side_effect(timeout_seconds: float = 30.0) -> SessionInfo:
       # Models an observation racing the startup's own report. In production the window sits
       # between the wrapper's return and the coordinator's resumption; the effect on the stage-4
-      # write is the same.
+      # write is the same. The session is stamped at its establishment first (the wrapper stamps
+      # it inside the session_start dispatch), so the loss below is observed after it.
+      session = _session(_epoch())
       harness.report_transition(
-        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+        StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True),
+        received_at=datetime.now(UTC),
       )
-      return _session(_epoch())
+      return session
 
     harness.xmpp.connect.side_effect = connect_side_effect
     run_task = asyncio.create_task(harness.coordinator.run())
@@ -340,6 +351,14 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
         lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
       )
       self.assertEqual(harness.status.snapshot().xmpp_state, XmppState.RECONNECTING)
+      # The boundary carries the establishment moment, so the loss observed in the ready-queue
+      # window after the wrapper's return can never carry an earlier observation time than the
+      # boundary that precedes it in the published sequence (values.py, SessionInfo).
+      payloads = harness.published_payloads()
+      self.assertEqual([payload["connection"]["state"] for payload in payloads], ["CONNECTED", "DISCONNECTED"])
+      established_at = datetime.fromisoformat(cast("str", payloads[0]["receivedAt"]).replace("Z", "+00:00"))
+      lost_at = datetime.fromisoformat(cast("str", payloads[1]["receivedAt"]).replace("Z", "+00:00"))
+      self.assertLessEqual(established_at, lost_at, "the boundary's observation time must not follow the loss")
     finally:
       harness.coordinator.request_stop()
       await run_task
@@ -425,6 +444,32 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     with self.assertRaises(ApplicationFatalError):
       await harness.coordinator.run()
     # The full shutdown ran before the error propagated, and nothing latched a terminal reason.
+    harness.connection.close.assert_awaited()
+    self.assertEqual(harness.degraded(), DegradedReason.SHUTTING_DOWN)
+    self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_spontaneous_startup_cancellation_is_a_fatal_bug_escape(self) -> None:
+    """A startup that ends cancelled on its own is classified, not surfaced as the caller's cancel.
+
+    A task whose coroutine raises ``CancelledError`` without a cancel request ends cancelled, and
+    ``Task.exception()`` raises CancelledError over it — an unclassified cancelled startup would
+    therefore surface as the caller's cancellation instead of the typed fatal error. The
+    classification mirrors ``_supervise``'s cancelled-drain branch: the full shutdown runs, then
+    ``ApplicationFatalError`` propagates for the non-zero exit.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    async def spontaneously_cancelling_connect() -> SessionInfo:
+      raise asyncio.CancelledError
+
+    harness.xmpp.connect.side_effect = spontaneously_cancelling_connect
+    with self.assertRaises(ApplicationFatalError):
+      await harness.coordinator.run()
+    # The full shutdown ran before the error propagated, and nothing latched a terminal reason.
+    harness.xmpp.disconnect.assert_awaited()
     harness.connection.close.assert_awaited()
     self.assertEqual(harness.degraded(), DegradedReason.SHUTTING_DOWN)
     self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
@@ -604,6 +649,48 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(await _probe(harness.port, _HEALTH), (503, _DOWN_BODY))
     self.assertEqual(await _probe(harness.port, _READY), (503, _NOT_READY_BODY))
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
+    harness.coordinator.request_stop()
+    await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_the_terminal_publication_failure_reports_the_observations_it_abandons(self) -> None:
+    """A definitive publication failure reports the queued observations it abandons (docs/20).
+
+    The drain ends on the terminal latch; the observations still queued behind the failed event are
+    never published in this process, and the fail-loud rule requires the abandonment in the logs
+    (the drain's single exit report, ``_drain_transitions``).
+    """
+    harness = _build_harness(self._storage_dir)
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+    )
+    harness.connection.publish_once.return_value = _rejected_attempt()
+    # A teardown failure must not escalate the latched terminal mode into a fatal exit (the
+    # disconnect is isolated like the shutdown's own stage).
+    harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      # Enqueued without yielding: the establishment queues first and the stream end queues behind
+      # it (a new loss period after the establishment), so the drain's definitive failure of the
+      # establishment's event abandons the queued stream end unpublished.
+      harness.report_transition(resumed)
+      harness.report_transition(lost)
+      await self._wait_until(
+        lambda: harness.degraded() is DegradedReason.INGESTION_DELIVERY_FAILURE,
+        "the definitive publication failure never latched",
+      )
+
+      def drain_ended() -> bool:
+        drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+        return drain is not None and drain.done()
+
+      await self._wait_until(drain_ended, "the drain never ended on the terminal failure")
+    self.assertTrue(
+      any("abandoned 1 observed connection transitions unpublished" in line for line in captured.output),
+      captured.output,
+    )
     harness.coordinator.request_stop()
     await run_task
     await self._assert_stopped_cleanly(harness)
@@ -936,7 +1023,10 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       drain.cancel()
       with self.assertRaises(asyncio.CancelledError):
         await drain
+    # The cancellation landed inside the stuck attempt: the unconfirmed event is named in the logs
+    # next to the unresolved loss period (docs/20-NATS-Producer.md, shutdown).
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
+    self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
     # The cancelled drain left its started stages running; the caller (a process teardown) releases
     # them, and nothing the coordinator created may remain.
     await harness.xmpp.disconnect()

@@ -196,8 +196,9 @@ leave an in-flight publication suspended for the remaining process lifetime.
 The stop request also ends the transition drain before it drains the inbox, so observations that were observed but
 never published — still queued, or handed to the drain and abandoned unconsumed by the stop racing the handoff — are
 abandoned with the process, and the replacement process's own boundary event supersedes them. The abandonment is not
-silent: the drain reports the abandoned observation count and any event it left without a confirmation in the bridge's
-logs, together with the coalesced stream-end counts of the loss periods it leaves unresolved.
+silent: every drain exit — the stop wake-up, the publisher-closed shutdown failure, the terminal publication failure, a
+cancellation, or a bug escape — reports the abandoned observation count and any event it left without a confirmation in
+the bridge's logs, together with the coalesced stream-end counts of the loss periods it leaves unresolved.
 
 ### Publication Failure, Readiness, and Recovery
 

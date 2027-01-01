@@ -68,6 +68,21 @@ wrapper's revalidation cadence, and recorded the real storage open in the startu
 integration-covered, and the measured totals and the current threshold live in the Integration Coverage Threshold
 Ratchet section below rather than being repeated here.
 
+## Unannounced Fresh-Stream Epoch Can Surface as a Later Resumption
+
+A fresh re-establishment allocates its new logical-stream epoch immediately (keepalive.py,
+`on_stream_reestablished`), but its `RECONNECTED_FRESH` report is deferred until the discovery re-preparation
+completes, and a preparation that is overtaken by the stream's next loss is dropped deliberately — a receiver must
+never see a fresh-stream transition for a stream that was already replaced. In the narrow window where the fresh stream
+dies before its report and a later recovery resumes the same logical session (XEP-0198), the resumed report retains the
+never-announced epoch: the event stream then carries a `RESUMED` whose `streamEpoch` no earlier boundary event
+introduced. The events stay individually truthful (the resumption really ran on that epoch, and the dropped fresh
+stream's own loss is coalesced into the open loss period rather than published with a wrong epoch), so this is a
+reporting-contract edge of the wrapper's deferred fresh-stream report, not an epoch corruption. Deciding the fix means
+choosing between carrying the ended stream's epoch on `DISCONNECTED` transitions (so receivers never infer it) and
+announcing the epoch at allocation time, both of which change the `StreamTransition` contract and
+20-NATS-Producer.md's epoch rules; no phase owns that decision yet.
+
 ## Phase 2: MUC NATS Payload Surface
 
 The protocol work for MUC is scheduled in [10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 2. This entry defers only the
@@ -365,7 +380,17 @@ interrupted await, or re-raised by the branch's count-baseline check), so the or
 had injected the cancel from inside the coordinator's own synchronous step — a position external
 code cannot reach — and both the code and its existing cancellation tests stand unchanged. The two
 fixes are unit-covered, the touched drain line is integration-counted, re-measuring 71.28%, and the
-threshold stays at 70.9%.
+threshold stays at 70.9%. The follow-up verification round (issue #17 review) confirmed three
+findings and deferred one by decision: every drain exit now reports the observations it abandons
+unpublished from the single ``finally`` and a cancellation landing inside a publication names the
+unconfirmed event (docs/20's generalized abandonment sentence); the startup boundary event carries
+the establishment moment the wrapper stamps on the session (``SessionInfo.received_at``), so a
+loss observed in the post-connect ready-queue window can no longer carry an earlier observation
+time than the boundary that precedes it; a startup that ends cancelled on its own is classified as
+the typed fatal error instead of surfacing as the caller's cancellation; and the unannounced
+fresh-stream epoch edge is recorded in its own section above rather than fixed. The new branches
+have no real-server driver and stay unit-covered, the touched drain and session-facts lines are
+integration-counted, re-measuring 71.19%, and the threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

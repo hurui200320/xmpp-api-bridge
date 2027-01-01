@@ -70,7 +70,6 @@ Public API: ``ApplicationFatalError`` and ``ApplicationCoordinator``; the transi
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 
 from xmpp_api_bridge.config import PublicationRetryConfig, StorageConfig
 from xmpp_api_bridge.events import ConnectionEvent, ConnectionState
@@ -308,6 +307,14 @@ class ApplicationCoordinator:
         await self.stop()
         raise ApplicationFatalError("application startup failed unexpectedly") from exc
       return
+    if start_task.cancelled():
+      # A startup that ended cancelled without the preemption's own cancellation above is a bug
+      # escape (a stage raised CancelledError on its own): ``Task.exception()`` would raise
+      # CancelledError over it and surface as the caller's cancellation, so classify it here the
+      # way ``_supervise`` classifies a cancelled drain — the full shutdown runs first, then the
+      # typed fatal error makes the process exit non-zero (module docstring, bug escapes).
+      await self.stop()
+      raise ApplicationFatalError("the application startup was cancelled unexpectedly")
     error = start_task.exception()
     if error is None:
       # The startup returned normally, in the running state or in a terminal-failure state; the
@@ -393,7 +400,11 @@ class ApplicationCoordinator:
     event = ConnectionEvent.create(
       stream_epoch=session.stream_epoch,
       state=ConnectionState.CONNECTED,
-      received_at=datetime.now(UTC),
+      # The boundary's observation time is the establishment moment the wrapper stamped on the
+      # session (values.py, SessionInfo), not this resumption: a transition reported in the
+      # ready-queue window after connect returned is enqueued later, so the published sequence's
+      # receivedAt stays in report order (docs/20-NATS-Producer.md, Event Envelope and Identity).
+      received_at=session.received_at,
     )
     try:
       await self._publisher.publish(event)
@@ -531,8 +542,8 @@ class ApplicationCoordinator:
     is shutting down, and the replacement process's own boundary event supersedes it; the
     abandonment is logged, not silent (``_report_abandoned_observations``, docs/20 ...,
     Unified Ingestion and Publication Order). Every exit — the stop wake-up, the shutdown's typed
-    failure, a cancellation, or a bug escape — reports the loss periods it leaves unresolved
-    through the single ``finally`` below.
+    failure, a cancellation, or a bug escape — reports the observed transitions it abandons
+    unpublished and the loss periods it leaves unresolved through the single ``finally`` below.
     """
     try:
       while True:
@@ -552,7 +563,6 @@ class ApplicationCoordinator:
         if self._stop_event.is_set():
           get_task.cancel()
           await asyncio.gather(get_task, return_exceptions=True)
-          self._report_abandoned_observations()
           return
         observed = get_task.result()
         # The drain took the observation over (transitions.py, ``release``): its folded count
@@ -571,6 +581,13 @@ class ApplicationCoordinator:
         event = self._build_connection_event(observed)
         try:
           await self._publisher.publish(event)
+        except asyncio.CancelledError:
+          # The drain's cancellation (the shutdown join's bounded fallback, or the caller's
+          # cancellation) landed inside the in-flight attempt: the event stays unconfirmed by
+          # design (PublicationFailure docstring), and the fail-loud rule names it in the logs
+          # (docs/20-NATS-Producer.md, shutdown).
+          _LOGGER.warning("shutdown cancelled connection event %s without a confirmation", event.event_id)
+          raise
         except PublicationFailure as failure:
           if not failure.terminal:
             # The publisher was closed by shutdown: the event stays unconfirmed by design
@@ -578,26 +595,28 @@ class ApplicationCoordinator:
             # The abandonment is a loss the bridge's logs must name (AGENTS.md, the fail-loud
             # rule): the replacement process's boundary event supersedes the event, and the log
             # is what proves this process left it unconfirmed. The observations still queued
-            # behind it are abandoned with the same shutdown and are reported here like every
-            # other drain exit (docs/20-NATS-Producer.md, shutdown).
+            # behind it are reported by the drain's single exit report (the ``finally`` below,
+            # docs/20-NATS-Producer.md, shutdown).
             _LOGGER.warning(
               "graceful shutdown abandoned connection event %s without a confirmation: %s", event.event_id, failure
             )
-            self._report_abandoned_observations()
             return
           _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
           # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
           # further observation queues, and end the drain; supervision keeps the process alive to
           # answer probes DOWN until the stop request. The disconnect is isolated like the
-          # shutdown's own stage (``_close_quietly``): a teardown failure must not turn the latched
-          # terminal mode into a fatal bug escape.
+          # shutdown's own stage (``_close_quietly``): a teardown failure must not turn the
+          # latched terminal mode into a fatal bug escape.
           await self._close_quietly("XMPP disconnect", self._xmpp.disconnect)
           self._status.set_xmpp_state(XmppState.DISCONNECTED)
           return
     finally:
       # The drain's single exit report: every exit above — the stop wake-up, the shutdown's typed
-      # failure, a cancellation, or a bug escape — reports the loss periods it leaves unresolved
-      # here, so no exit can skip the folded stream ends' summary (``_report_pending_coalesced``).
+      # failure, the terminal publication failure, a cancellation, or a bug escape — reports the
+      # observed transitions it abandons unpublished (``_report_abandoned_observations``) and the
+      # loss periods it leaves unresolved (``_report_pending_coalesced``), so no exit can skip
+      # either summary (docs/20-NATS-Producer.md, shutdown).
+      self._report_abandoned_observations()
       self._report_pending_coalesced()
 
   def _report_pending_coalesced(self) -> None:
@@ -621,12 +640,12 @@ class ApplicationCoordinator:
   def _report_abandoned_observations(self) -> None:
     """Log the observed transitions a drain exit abandons unpublished (docs/20 ..., shutdown).
 
-    Both shutdown exits — the stop wake-up, and the publisher-closed failure that ends a drain
-    that was still publishing — leave observations pending: the queued ones, and the one a racing
-    handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``). The replacement
-    process's own boundary event supersedes them, but the abandonment is a loss the bridge's logs
-    must name (AGENTS.md, the fail-loud rule), so the operator can correlate the process's last
-    observed facts with what the event stream actually carries.
+    Every drain exit — the stop wake-up, the publisher-closed failure, the terminal publication
+    failure, a cancellation, or a bug escape — leaves observations pending: the queued ones, and
+    the one a racing handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``).
+    The replacement process's own boundary event supersedes them, but the abandonment is a loss
+    the bridge's logs must name (AGENTS.md, the fail-loud rule), so the operator can correlate the
+    process's last observed facts with what the event stream actually carries.
     """
     abandoned = self._transitions.pending_count()
     if abandoned:
