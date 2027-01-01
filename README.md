@@ -18,3 +18,51 @@ The use of Anthropic products is discouraged in this repository. Involvement of 
 - The design docs and NATS payload schema (`docs/nats-schema.yaml`) are licensed under the
   [Apache License 2.0](LICENSES/Apache-2.0.txt), so that downstream client and SDK authors can build against the wire
   contract without inheriting AGPL obligations.
+
+## Running the bridge
+
+The bridge is a single Python process (3.14, provisioned by [uv](https://docs.astral.sh/uv/)) that connects to one XMPP
+account and serves one logical downstream over NATS. The wire contract it exposes lives in `docs/`
+([20-NATS-Producer.md](docs/20-NATS-Producer.md) for events, [30-NATS-RPC.md](docs/30-NATS-RPC.md) for RPC, and
+[nats-schema.yaml](docs/nats-schema.yaml) for the payload structures).
+
+### Configuration and startup
+
+1. Copy `config.example.toml` and fill in the values: the XMPP account (`[xmpp]`), the JetStream-enabled NATS
+   deployment and its credentials (`[nats]`, including the `expected_stream` the bridge validates), the local OMEMO
+   state directory (`[storage]`), and the probe listener address and port (`[probe]`). The template's comments define
+   every section; an unfilled copy fails startup loudly on its deliberately invalid placeholders.
+2. Point `XAB_CONFIG` at the file and start the process:
+
+   ```sh
+   uv sync
+   XAB_CONFIG=/path/to/config.toml uv run xmpp-api-bridge
+   ```
+
+   `XAB_CONFIG` is required and there is no fallback path; the process reads exactly that one file. String values may
+   reference environment variables as `${NAME}` (see the template header), so secrets can stay out of the file.
+
+The process answers `GET /health` and `GET /ready` on the configured probe port for orchestrators
+([40-Health-Probe.md](docs/40-Health-Probe.md) defines the exact contract). `SIGINT`/`SIGTERM` request a graceful
+stop: the process exits 0 after a clean stop, and 1 for an unusable configuration, a fatal failure, or a stop that
+ends a run which latched a terminal failure (`STARTUP_FAILURE` or `INGESTION_DELIVERY_FAILURE`) — the non-zero exit
+is what the orchestrator's restart policy sees in those cases.
+
+### Development milestone status (Phase 0)
+
+This repository is a development milestone, not a complete downstream API:
+
+- The bridge publishes **connection events only** so far. Message and presence events, the synchronous RPC surface,
+  and the readiness they require arrive with the later phases of [10-XMPP-Roadmap.md](docs/10-XMPP-Roadmap.md).
+- `/ready` therefore answers `503 NOT_READY` by design: the required RPC subscriptions do not exist in Phase 0
+  ([40-Health-Probe.md](docs/40-Health-Probe.md), Readiness Conditions). This is the documented deliberate result,
+  not a malfunction.
+- Deliberately deferred work and recorded upstream defects are tracked in [docs/99-TODO.md](docs/99-TODO.md).
+
+### Development and tests
+
+`AGENTS.md` is the authoritative development guide: it defines the full pre-change command sequence (environment
+sync, license compliance, the NATS schema gate, strict type checking, lint and format, both independent coverage
+gates, and the unit plus integration test runs) and the review rules. The integration tests drive a local Prosody and
+NATS stack through docker compose; its lifecycle and requirements are documented in
+[tests/xmpp_server/README.md](tests/xmpp_server/README.md).

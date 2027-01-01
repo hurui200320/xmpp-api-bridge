@@ -9,6 +9,11 @@ Event Envelope and Identity), ``/health=UP`` while ``/ready=NOT_READY`` because 
 business RPC is absent (docs/40-Health-Probe.md, Readiness Conditions), and a graceful SIGINT
 stop that releases every client, socket, task, and lock.
 
+Issue #18 (Phase 0.4.2) closes the remaining end-to-end acceptance: a Direct TLS startup variant
+of the composed process, a definitive ingestion failure whose latch answers the real probes
+``DOWN`` until the non-zero stop, and an invalid startup (an XMPP session that cannot be
+established) with the same terminal-probe contract (docs/40-Health-Probe.md, State Transitions).
+
 The composed bridge's NATS credentials are the admin account's: the statically scoped bridge
 account cannot publish to a per-test bridgeId's subjects, and the test isolation rules require
 per-test streams (AGENTS.md, "Test isolation"); the scoped-credential behavior itself is covered
@@ -34,16 +39,17 @@ from nats.js import JetStreamContext
 
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.application import ApplicationCoordinator
-from xmpp_api_bridge.config import BridgeConfig, load_config
+from xmpp_api_bridge.config import BridgeConfig, TlsMode, load_config
 from xmpp_api_bridge.main import compose, run_bridge
 from xmpp_api_bridge.omemo_storage import OmemoStorage
 
 from .compose_stack import docker_compose_available
-from .nats_fixtures import connect_account, event_stream, jetstream, pull_events, random_scope
+from .nats_fixtures import connect_account, create_event_stream, event_stream, jetstream, pull_events, random_scope
 from .nats_server import SERVER_URL, get_test_nats_server, nats_account
 from .tcp_relay import TcpRelay
 from .xmpp_server import (
   CA_CERT_PATH,
+  DIRECT_TLS_PORT,
   DOMAIN,
   HOST,
   STARTTLS_PORT,
@@ -58,9 +64,14 @@ _EVENT_WAIT_SECONDS = 90.0
 # The graceful stop's worst case (XMPP disconnect, bounded drain join, NATS drain) plus the
 # preempted-startup teardown; a stop that outlives the bound falls back to cancelling the task.
 _TEARDOWN_STOP_SECONDS = 30.0
+# The worst case of the small publication budget the terminal-failure test configures (its
+# attempts and timeouts) plus the drain's scheduling; the probe poll below fails loudly instead
+# of waiting for _STARTUP_SECONDS when the latch never arrives.
+_LATCH_SECONDS = 30.0
 _HEALTH = b"/health"
 _READY = b"/ready"
 _UP_BODY = b'{"status":"UP"}'
+_DOWN_BODY = b'{"status":"DOWN"}'
 _NOT_READY_BODY = b'{"status":"NOT_READY"}'
 
 
@@ -157,49 +168,71 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
         with contextlib.suppress(Exception):
           await client.drain()
 
-  def _bridge_config(self, relay_port: int) -> BridgeConfig:
-    """Write the composed bridge's TOML (per-test identifiers, relayed XMPP endpoint) and parse it."""
+  def _bridge_config(
+    self,
+    relay_port: int,
+    *,
+    tls_mode: TlsMode = TlsMode.STARTTLS,
+    password: str | None = None,
+    publication: tuple[int, float] | None = None,
+  ) -> BridgeConfig:
+    """Write the composed bridge's TOML (per-test identifiers, relayed XMPP endpoint) and parse it.
+
+    ``tls_mode`` selects the transport variant under test (the relay pipes raw bytes, so Direct
+    TLS negotiates through it unchanged), ``password`` overrides the account's real password for
+    the invalid-startup scenario, and ``publication`` overrides the ``(max_attempts,
+    timeout_seconds)`` retry budget the composed publisher runs with.
+    """
     account = nats_account("admin")
-    self._config_path.write_text(
-      "\n".join(
-        [
-          f'bridge_id = "{self._scope.bridge_id}"',
-          'initial_presence_mode = "BRIDGE"',
-          "[xmpp]",
-          f'jid = "{self._user}@{DOMAIN}"',
-          f'password = "{self._password}"',
-          'tls_mode = "STARTTLS"',
-          f'tls_ca_file = "{CA_CERT_PATH}"',
-          f'host = "{HOST}"',
-          f"port = {relay_port}",
-          "[nats]",
-          f'servers = ["{SERVER_URL}"]',
-          f'user = "{account.user}"',
-          f'password = "{account.password}"',
-          f'expected_stream = "{self._scope.stream}"',
-          "[storage]",
-          f'state_dir = "{self._storage_dir}"',
-          "[probe]",
-          'listen_address = "127.0.0.1"',
-          f"listen_port = {_free_port()}",
-        ]
-      )
-      + "\n",
-      encoding="utf-8",
-    )
+    lines = [
+      f'bridge_id = "{self._scope.bridge_id}"',
+      'initial_presence_mode = "BRIDGE"',
+      "[xmpp]",
+      f'jid = "{self._user}@{DOMAIN}"',
+      f'password = "{password if password is not None else self._password}"',
+      f'tls_mode = "{tls_mode.value}"',
+      f'tls_ca_file = "{CA_CERT_PATH}"',
+      f'host = "{HOST}"',
+      f"port = {relay_port}",
+      "[nats]",
+      f'servers = ["{SERVER_URL}"]',
+      f'user = "{account.user}"',
+      f'password = "{account.password}"',
+      f'expected_stream = "{self._scope.stream}"',
+    ]
+    if publication is not None:
+      # The terminal-failure test exhausts the budget quickly; a section the other scenarios
+      # omit keeps their timing on the documented defaults.
+      attempts, timeout_seconds = publication
+      lines += ["[publication]", f"max_attempts = {attempts}", f"timeout_seconds = {timeout_seconds}"]
+    lines += [
+      "[storage]",
+      f'state_dir = "{self._storage_dir}"',
+      "[probe]",
+      'listen_address = "127.0.0.1"',
+      f"listen_port = {_free_port()}",
+    ]
+    self._config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return load_config(environ={"XAB_CONFIG": str(self._config_path)})
 
-  async def _start_bridge(self) -> tuple[asyncio.Task[int], BridgeConfig, TcpRelay, ApplicationCoordinator]:
+  async def _start_bridge(
+    self,
+    *,
+    tls_mode: TlsMode = TlsMode.STARTTLS,
+    password: str | None = None,
+    publication: tuple[int, float] | None = None,
+  ) -> tuple[asyncio.Task[int], BridgeConfig, TcpRelay, ApplicationCoordinator]:
     """Start the composed process in-process behind a fresh relay; return the task, config, relay.
 
     The coordinator is captured through ``run_bridge``'s ``compose`` seam so the test can settle
     the wrapper's server-caps verification (the upstream slixmpp stranding recorded in
-    docs/99-TODO.md) while the session is still alive, exactly like the wrapper suites do.
+    docs/99-TODO.md) while the session is still alive, exactly like the wrapper suites do. The
+    keyword arguments forward to ``_bridge_config``.
     """
-    relay = TcpRelay(HOST, STARTTLS_PORT)
+    relay = TcpRelay(HOST, DIRECT_TLS_PORT if tls_mode is TlsMode.DIRECT_TLS else STARTTLS_PORT)
     self._relays.append(relay)
     relay_port = await relay.start()
-    config = self._bridge_config(relay_port)
+    config = self._bridge_config(relay_port, tls_mode=tls_mode, password=password, publication=publication)
     captured: list[ApplicationCoordinator] = []
 
     def capturing_compose(parsed: BridgeConfig) -> ApplicationCoordinator:
@@ -214,7 +247,7 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     task = asyncio.create_task(run_bridge(config, compose=capturing_compose))
     self._bridge_task = task
-    await self._wait_probe(config, _READY, 503)
+    await self._wait_probe(config, _READY, 503, within_seconds=_STARTUP_SECONDS)
     return task, config, relay, captured[0]
 
   async def _settle_server_caps(self, coordinator: ApplicationCoordinator) -> None:
@@ -244,8 +277,8 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await client.close()
     self._nats_clients.clear()
 
-  async def _wait_probe(self, config: BridgeConfig, route: bytes, status: int) -> None:
-    deadline = asyncio.get_running_loop().time() + _STARTUP_SECONDS
+  async def _wait_probe(self, config: BridgeConfig, route: bytes, status: int, *, within_seconds: float) -> None:
+    deadline = asyncio.get_running_loop().time() + within_seconds
     last: tuple[int, bytes] | None = None
     while asyncio.get_running_loop().time() < deadline:
       try:
@@ -255,7 +288,7 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
       except OSError:
         last = None
       await asyncio.sleep(0.1)
-    self.fail(f"{route!r} never answered {status} within {_STARTUP_SECONDS}s (last: {last})")
+    self.fail(f"{route!r} never answered {status} within {within_seconds}s (last: {last})")
 
   async def _fetch_events(
     self, subscription: JetStreamContext.PullSubscription, total: int, *, within_seconds: float
@@ -354,6 +387,101 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
         if not task.done():
           os.kill(os.getpid(), signal.SIGINT)
       self.assertEqual(await task, 0, "the graceful SIGINT stop must exit with code 0")
+      await self._assert_stopped_cleanly(config)
+    await self._release_test_collaborators(relay)
+    await assert_quiescent(self)
+
+  async def test_direct_tls_startup_reports_events_and_stops_gracefully(self) -> None:
+    """The composed process also establishes over Direct TLS (XEP-0368) end to end.
+
+    The wrapper suites cover Direct TLS at the client level; this scenario proves the composed
+    startup, first-boundary publication, and probe answers on the second documented transport
+    variant (issue #18), with the loss scenarios covered by the STARTTLS runs above.
+    """
+    async with event_stream(self._js, self._scope):
+      task, config, relay, coordinator = await self._start_bridge(tls_mode=TlsMode.DIRECT_TLS)
+      subscription = await self._subscribe()
+      try:
+        connected = await self._fetch_events(subscription, 1, within_seconds=_EVENT_WAIT_SECONDS)
+        self.assertEqual([event["connection"]["state"] for event in connected], ["CONNECTED"])
+        self.assertIsNone(connected[0]["rawXml"])
+        await self._settle_server_caps(coordinator)
+        self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (200, _UP_BODY))
+        self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
+      finally:
+        # The signal is sent only while the composed run is still active (the comment above).
+        if not task.done():
+          os.kill(os.getpid(), signal.SIGINT)
+      self.assertEqual(await task, 0, "the graceful SIGINT stop must exit with code 0")
+      await self._assert_stopped_cleanly(config)
+    await self._release_test_collaborators(relay)
+    await assert_quiescent(self)
+
+  async def test_a_definitive_ingestion_failure_latches_and_serves_probes_down(self) -> None:
+    """A definitive publication failure latches and the running process answers probes DOWN.
+
+    The expected stream is deleted underneath the running bridge, and the transport loss forces a
+    DISCONNECTED transition whose publication finds no responder: the configured budget exhausts,
+    the terminal latch refuses every later event, the coordinator disconnects XMPP, and the probes
+    answer ``DOWN``/``NOT_READY`` until the stop request exits non-zero (docs/40-Health-Probe.md,
+    State Transitions; the wrapper-level budget-exhaustion pattern of test_nats_publish.py).
+    """
+    # Manual stream lifecycle: the test deletes the stream mid-run, so the event_stream fixture's
+    # cleanup delete would raise on the already-deleted stream (nats-py's delete_stream raises
+    # for a missing stream).
+    await create_event_stream(self._js, self._scope)
+    try:
+      task, config, relay, coordinator = await self._start_bridge(publication=(2, 0.5))
+      subscription = await self._subscribe()
+      try:
+        connected = await self._fetch_events(subscription, 1, within_seconds=_EVENT_WAIT_SECONDS)
+        self.assertEqual([event["connection"]["state"] for event in connected], ["CONNECTED"])
+        await self._settle_server_caps(coordinator)
+        self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (200, _UP_BODY))
+        # The loss triggers the transition whose publication cannot be confirmed; the recovery
+        # itself is irrelevant to the assertions (the drain ends on the terminal failure).
+        await self._js.delete_stream(self._scope.stream)
+        relay.abort_sessions()
+        # The latch is observed where the contract lives: the real probe answers.
+        await self._wait_probe(config, _HEALTH, 503, within_seconds=_LATCH_SECONDS)
+        self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (503, _DOWN_BODY))
+        self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
+      finally:
+        # The signal is sent only while the composed run is still active (the comment above).
+        if not task.done():
+          os.kill(os.getpid(), signal.SIGINT)
+      self.assertEqual(await task, 1, "a stop after the latched terminal failure must exit non-zero")
+      await self._assert_stopped_cleanly(config)
+    finally:
+      # The stream was already deleted mid-test (the manual-lifecycle note above); the guarded
+      # delete keeps the cleanup idempotent either way.
+      with contextlib.suppress(Exception):
+        await self._js.delete_stream(self._scope.stream)
+    await self._release_test_collaborators(relay)
+    await assert_quiescent(self)
+
+  async def test_an_unestablishable_xmpp_session_latches_startup_failure_and_serves_probes_down(self) -> None:
+    """An XMPP session that cannot be established latches STARTUP_FAILURE and serves probes DOWN.
+
+    Every startup stage before XMPP succeeds against the real stack (listener, storage, NATS
+    connect, stream validation); the typed establishment failure with a wrong password latches the
+    terminal startup reason, and the process keeps answering ``DOWN``/``NOT_READY`` until the stop
+    request exits non-zero (application.py's behavioral contract; docs/40-Health-Probe.md, State
+    Transitions). The unit suite covers the exit-code mapping with wrapper mocks; this is its
+    real-server counterpart (issue #18).
+    """
+    async with event_stream(self._js, self._scope):
+      task, config, relay, _ = await self._start_bridge(password="definitely-not-the-password")
+      try:
+        # No caps settlement is possible: no session was ever established.
+        await self._wait_probe(config, _HEALTH, 503, within_seconds=_LATCH_SECONDS)
+        self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (503, _DOWN_BODY))
+        self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
+      finally:
+        # The signal is sent only while the composed run is still active (the comment above).
+        if not task.done():
+          os.kill(os.getpid(), signal.SIGINT)
+      self.assertEqual(await task, 1, "a stop after the latched startup failure must exit non-zero")
       await self._assert_stopped_cleanly(config)
     await self._release_test_collaborators(relay)
     await assert_quiescent(self)
