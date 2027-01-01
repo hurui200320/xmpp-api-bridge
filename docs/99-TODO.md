@@ -225,7 +225,7 @@ Each move lands as the `--fail-under` value of the `Enforce integration coverage
 `.github/workflows/tests.yml`. The current threshold is 70.9, and the latest measurement is 71.06% (January 2027,
 issue #36). The per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
-docstring (`application.py`, `keepalive.py`, `stream_management*.py`), not here.
+docstring (or, for the driver rows, the owning integration test module), not here.
 
 | Date | Driver or fix | Measured | Threshold |
 | ---- | ------------- | -------- | --------- |

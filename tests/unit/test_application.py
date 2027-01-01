@@ -1598,25 +1598,34 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     await assert_quiescent(self)
 
   async def test_a_bug_escape_exit_still_reports_the_pending_loss_period(self) -> None:
-    """Every drain exit reports the loss periods it leaves unresolved — a bug escape included.
+    """Every drain exit reports the loss periods and the queued observations it abandons — a bug escape included.
 
     The single exit report (the drain's ``finally``) must not depend on the exit's class: an
     unexpected exception from the mapping or the publication path propagates to the fatal
-    classification, and the folded stream ends of the period it leaves open stay in the logs.
+    classification, and the report still names the folded stream ends of the period it leaves
+    open and the observation queued behind the failed event — under the neutral ``the drain
+    exit`` cause, since no shutdown produced this exit (``_report_abandoned_observations``).
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
     coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
-      # loss period; the publication bug escape then ends the drain from inside the attempt.
+      # loss period, and the establishment queues behind it; the publication bug escape then ends
+      # the drain from inside the attempt with both the folded count and the queued observation
+      # still unreported.
       harness.report_transition(lost)
       harness.report_transition(lost)
+      harness.report_transition(resumed)
       with self.assertRaises(RuntimeError):
         await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
+    abandoned = "the drain exit abandoned 1 observed connection transitions unpublished"
+    self.assertTrue(any(abandoned in line for line in captured.output), captured.output)
+    self.assertFalse(any("graceful shutdown abandoned" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
 
   async def test_pending_count_covers_queued_and_unconsumed_observations(self) -> None:
