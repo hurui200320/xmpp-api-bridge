@@ -7,6 +7,7 @@ Public API: ``SessionInfo``, ``StreamTransition``, ``InboundStanzaToken``.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from xmpp_api_bridge.events import ConnectionState
 
@@ -21,12 +22,20 @@ class SessionInfo:
   transport TLS is disabled by configuration. ``stream_epoch`` identifies the logical XMPP stream
   the session runs on (docs/20-NATS-Producer.md, Event Envelope and Identity): successful XEP-0198
   resumption retains it, and every fresh, non-resumed stream allocates a new one (issue #16).
+  ``received_at`` is the moment the wrapper observed the session established (``session_info``
+  stamps it at the ``session_start``/``session_resumed`` dispatch that built these facts). The
+  composition's startup boundary event carries it as the event's ``receivedAt``
+  (docs/20-NATS-Producer.md, Event Envelope and Identity): the coordinator resumes after the
+  wrapper's return, and a transition reported in that ready-queue window is enqueued later, so
+  stamping the boundary at establishment keeps the published sequence's observation times in
+  report order (application.py, stage 5).
   """
 
   bound_jid: str
   resource: str
   tls_version: str | None
   stream_epoch: str
+  received_at: datetime
 
 
 @dataclass(frozen=True)

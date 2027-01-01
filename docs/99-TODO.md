@@ -54,9 +54,34 @@ loss as readiness-unchanged, and liveness never depends on XMPP. Deliberately no
 exhausted recovery, either as process self-termination (the orchestrator's restart policy takes over) or as a
 terminal readiness latch with a new degraded reason. Both forms contradict the current readiness table and the
 liveness rules as written, so deciding requires updating 40-Health-Probe.md and 30-NATS-RPC.md first, plus
-configuration for the exhaustion criteria. The natural home is Phase 0.4 composition (issue #17, fatal-task-failure
-handling); the wrapper's typed transition callback already provides every signal such a policy needs (for example
-the time since the last successful re-establishment).
+configuration for the exhaustion criteria; no phase owns the decision yet. The wrapper's typed transition callback
+already provides every signal such a policy needs (for example the time since the last successful re-establishment).
+The Phase 0.4.1 composition bounds one consequence of the retry loop in the meantime: the repeated stream ends of one
+loss period are coalesced into a single published `DISCONNECTED` (20-NATS-Producer.md, Unified Ingestion and Publication
+Order), so the loop can neither flood the event stream nor grow the ordered path's buffer without bound while
+publication is suspended. What remains unbounded is the flapping shape, a stream that is repeatedly established and
+lost again: every establishment transition is a fact that must be published as observed (20-NATS-Producer.md), and the
+transition inbox can neither block its non-blocking callback nor drop the observation, so only the escalation decision
+above, with its docs updates, can bound that growth. The review round that followed (issue #17 review) derived the
+shutdown drain join bound from the configured publication timeout, aligned the startup validation retry cadence with the
+wrapper's revalidation cadence, and recorded the real storage open in the startup-order assertion; the touched lines are
+integration-covered, and the measured totals and the current threshold live in the Integration Coverage Threshold
+Ratchet section below rather than being repeated here.
+
+## Unannounced Fresh-Stream Epoch Can Surface as a Later Resumption
+
+A fresh re-establishment allocates its new logical-stream epoch immediately (keepalive.py,
+`on_stream_reestablished`), but its `RECONNECTED_FRESH` report is deferred until the discovery re-preparation
+completes, and a preparation that is overtaken by the stream's next loss is dropped deliberately — a receiver must
+never see a fresh-stream transition for a stream that was already replaced. In the narrow window where the fresh stream
+dies before its report and a later recovery resumes the same logical session (XEP-0198), the resumed report retains the
+never-announced epoch: the event stream then carries a `RESUMED` whose `streamEpoch` no earlier boundary event
+introduced. The events stay individually truthful (the resumption really ran on that epoch, and the dropped fresh
+stream's own loss is coalesced into the open loss period rather than published with a wrong epoch), so this is a
+reporting-contract edge of the wrapper's deferred fresh-stream report, not an epoch corruption. Deciding the fix means
+choosing between carrying the ended stream's epoch on `DISCONNECTED` transitions (so receivers never infer it) and
+announcing the epoch at allocation time, both of which change the `StreamTransition` contract and
+20-NATS-Producer.md's epoch rules; no phase owns that decision yet.
 
 ## Phase 2: MUC NATS Payload Surface
 
@@ -258,7 +283,114 @@ rule closing unsolicited `<enabled/>`/`<failed/>` answers, the teardown write la
 `disconnect` call itself, the snapshot-invalidation behavioral scenario, and the reviewed
 test-comment fixes) re-measured 62.87% — the disconnect override is exercised by every teardown in
 the suite, so the measurement rose with the newly covered lines — and the threshold stays at 62.3%
-(the same environment-dependent disconnect-reason reasoning).
+(the same environment-dependent disconnect-reason reasoning). Phase 0.4.1 (issue #17) added the
+composed-application driver — the real coordinator over the real probe listener, OMEMO storage,
+ordered publication path, and XMPP wrapper against Prosody and JetStream, with resumption and
+failed-resumption epoch scenarios and a SIGINT stop — re-measuring 72.18% (the `application`
+coordinator at 58.00%, the probe listener at 68.62%, and `omemo_storage` at 44.76% through the
+composed storage open/close), and the threshold moved to 72.0% (the measured total minus the
+run-to-run gap the disconnect-reason classification keeps producing; the same reasoning held
+earlier thresholds below their measured totals). The composed-application review fixes (issue #17
+review) typed the NATS connect failure into the seam's `NatsConnectError`, classified the startup
+stream validation by reason (a definitive deviation latches `STARTUP_FAILURE`; a non-definitive
+inspection result retries on a fixed cadence), isolated the shutdown stages behind
+`_close_quietly`, classified a drain that dies during the shutdown after the full sequence, and
+hardened the preempted-startup cleanup — the retry cadence, the preemption-cleanup guard, the
+stage-isolation failure branches, and the drain-failure classification have no real-server driver
+and stay unit-covered — so the measured total settled at 71.73% and the threshold moved to 71.5%
+(the measured total minus the observed run-to-run gap of the environment-dependent
+disconnect-reason classification). This is the first threshold move below its predecessor: the
+review added counted startup and shutdown branches whose only drivers are the scripted white-box
+unit tests (the same unit-locked pattern as the 58.3% and 62.3% holds), and with the measured
+total below the previous threshold the old gate would fail on every run, so the threshold follows
+the measured total minus the gap. The composed-application review verification (issue #17 review)
+then added the transition inbox's loss-period coalescing, the caller-cancellation re-raise inside
+the preempted startup's join window, and the signal-handler restoration — the coalescing drop
+branch and the join-window re-raise again have no real-server driver and stay unit-covered —
+re-measuring 71.58%, and the threshold stays at 71.5% (still the measured total minus the same
+run-to-run gap). The third review round's fixes (issue #17 review) made the loss-period marker
+enqueue-owned, moved the XMPP activity report to observation time (the composition root's
+callback), and consolidated the drain-failure classification into the shutdown sequence's final
+check; the counted lines shifted negligibly, re-measuring 71.59%, and the threshold stays at 71.5%
+(the same reasoning). The PR review's verification round (issue #17 review) confirmed and fixed
+five review findings: the composition now reports the first XMPP connection attempt's in-flight
+`RECONNECTING` state and its typed outcome (docs/30-NATS-RPC.md, `BridgeStatus.xmppState`), the
+loss-period coalescing count rides on the establishment observation that ends its period and an
+unresolved period's still-pending count is reported at the drain's exits, the terminal ingestion
+paths isolate the XMPP teardown behind `_close_quietly`, and a cancelled storage open joins its
+worker and releases the lock the worker acquired (omemo_storage's cancelled-open contract) — the
+activity-state window, the drain-exit flushes, and the cancelled-open join have no real-server
+driver and stay unit-covered — re-measuring 71.15%, and the threshold moved to 70.9% (the
+measured total minus the observed run-to-run gap of the environment-dependent disconnect-reason
+classification; the same unit-locked pattern as the previous moves). The issue #17 re-review
+round (this PR's second verification pass) made the probe listener's start cancellation-safe
+(the instance takes ownership of the bound server before the serving start is awaited, so a stop
+preemption landing there can no longer leak the bound listening socket; probe/listener.py's
+`start` docstring), made a cancelled shutdown sequence retryable (a cancelled `stop` puts the
+idempotence flag back down so a later `stop` finishes the release), completed the drain's
+cancellation exit (a cancellation landing inside a publication reports the loss period it leaves
+unresolved), and recorded the composed coordinator on the integration test before the startup
+wait so a failed wait can still stop it gracefully; the touched lines are integration-counted,
+re-measuring 71.09%, and the threshold stays at 70.9% (the
+measured total minus the observed run-to-run gap of the environment-dependent
+disconnect-reason classification; the same unit-locked pattern as the previous moves). The PR review round of January 2027
+(issue #17 review) verified and fixed four findings: the transition drain reports the loss
+period even when the caller's cancellation lands in the iteration's cleanup joins (stop-wait
+sibling join, abandoned get); the drain's exit report now includes the folded counts riding
+observations abandoned unpublished at the stop exit (transitions.py tracks them separately);
+`run_bridge` runs the uniform shutdown when the caller cancels it, then propagates the
+cancellation (the coordinator's own run keeps its started-stage cleanup contract); and
+`_signal_handlers` skips a signal already managed by the running loop, so an embedding owner
+keeps its handler and must call `request_stop` itself — the four fixes are unit-covered
+(cancellation in the drain's cleanup join, dropped-establishment exit report, cancelled
+`run_bridge`, loop-managed signal), the touched drain and transition lines are
+integration-counted, re-measuring 71.14%, and the threshold stays at 70.9%. The verification
+round that followed (issue #17 review) confirmed and fixed three findings: the transition inbox
+releases a handed-out observation's folded count only when the drain consumes it
+(``TransitionInbox.release``), so a stop request racing the handoff can no longer take a
+discarded establishment's summary out of the logs (the white-box regression drives the race
+directly); the duplicated re-review paragraph above was removed; and the composition comment's
+stale ``xmpp_activity_state`` pointer was corrected to transitions.py. The touched drain and
+inbox lines are integration-counted, re-measuring 71.09%, and the threshold stays at 70.9%. The
+review round that verified this branch's open findings (issue #17 review) fixed four of them: the
+transition drain logs the observed connection transitions a shutdown abandons unpublished — the
+queued ones and a racing handoff's unconsumed one (``TransitionInbox.pending_count``) — and the
+event it leaves unconfirmed when the publisher's close ends the drain, so the abandonment named by
+the new docs/20 shutdown paragraph is never silent; the drain reports the loss periods it leaves
+unresolved from a single ``finally``, so a bug-escape exit can no longer skip the folded
+stream-end summary; ``run_bridge`` maps a run that latched a process-lifetime terminal reason
+(``STARTUP_FAILURE`` or ``INGESTION_DELIVERY_FAILURE``) onto the non-zero exit even when a
+graceful stop request ended it (``ApplicationCoordinator.terminal_failure_latched``, main.py's
+exit codes); and the cancelled storage open's join tolerates a cancelled worker task instead of
+raising ``Task.exception()``'s CancelledError over the caller's own cancellation (omemo_storage's
+cancelled-open contract). The abandonment logs, the exit-code mapping, and the cancelled-worker
+guard are unit-covered (no real-server driver), the touched drain and inbox lines are
+integration-counted, re-measuring 71.37%, and the threshold stays at 70.9%. The verification round
+that followed (issue #17 review) confirmed two of the reported findings and retracted one: the
+publisher-closed drain exit now reports the observations it abandons queued behind the unconfirmed
+event, exactly like the stop wake-up exit (docs/20-NATS-Producer.md, shutdown; the new dedicated
+white-box regression queues an establishment and a stream end behind an in-flight attempt); and a
+cancelled ``run_bridge`` keeps its cancellation when the shutdown's final check raises the typed
+fatal error over a drain bug escape — the failure is logged and the cancellation propagates
+(main.py's cancellation contract; the regression drives the composed coordinator over the wrapper
+seams). The retracted finding claimed a caller cancellation could be absorbed into a normal return
+when it landed in the preempted startup's join windows; verification against CPython 3.14's C task
+implementation showed a requested cancellation always surfaces at the next step (delivered at the
+interrupted await, or re-raised by the branch's count-baseline check), so the original reproduction
+had injected the cancel from inside the coordinator's own synchronous step — a position external
+code cannot reach — and both the code and its existing cancellation tests stand unchanged. The two
+fixes are unit-covered, the touched drain line is integration-counted, re-measuring 71.28%, and the
+threshold stays at 70.9%. The follow-up verification round (issue #17 review) confirmed three
+findings and deferred one by decision: every drain exit now reports the observations it abandons
+unpublished from the single ``finally`` and a cancellation landing inside a publication names the
+unconfirmed event (docs/20's generalized abandonment sentence); the startup boundary event carries
+the establishment moment the wrapper stamps on the session (``SessionInfo.received_at``), so a
+loss observed in the post-connect ready-queue window can no longer carry an earlier observation
+time than the boundary that precedes it; a startup that ends cancelled on its own is classified as
+the typed fatal error instead of surfacing as the caller's cancellation; and the unannounced
+fresh-stream epoch edge is recorded in its own section above rather than fixed. The new branches
+have no real-server driver and stay unit-covered, the touched drain and session-facts lines are
+integration-counted, re-measuring 71.19%, and the threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

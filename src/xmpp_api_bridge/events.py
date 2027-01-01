@@ -90,16 +90,27 @@ class ConnectionEvent(_FrozenModel):
     return value
 
   @classmethod
-  def create(cls, *, stream_epoch: str, state: ConnectionState, reason: str | None = None) -> ConnectionEvent:
-    """Build one event with a freshly assigned eventId and the current bridge-local time.
+  def create(
+    cls,
+    *,
+    stream_epoch: str,
+    state: ConnectionState,
+    reason: str | None = None,
+    received_at: datetime | None = None,
+  ) -> ConnectionEvent:
+    """Build one event with a freshly assigned eventId and the bridge-local observation time.
 
-    ``streamEpoch`` and the projection fields are the caller's; ``eventId`` and
-    ``receivedAt`` are bridge-assigned here exactly once (module docstring).
+    ``streamEpoch`` and the projection fields are the caller's; ``eventId`` is bridge-assigned
+    here exactly once (module docstring). ``receivedAt`` is the observation time: the current
+    bridge-local time by default, or the caller-recorded moment when the observation itself was
+    timestamped earlier — the application coordinator records it when the XMPP wrapper reports
+    the transition, so an event published after a suspension on the ordered path still carries
+    the moment the transition was observed.
     """
     return cls(
       event_id=str(uuid.uuid4()),
       stream_epoch=stream_epoch,
-      received_at=datetime.now(UTC),
+      received_at=received_at if received_at is not None else datetime.now(UTC),
       connection=ConnectionProjection(state=state, reason=reason),
     )
 

@@ -261,7 +261,7 @@ class RetryTest(EventPublisherTest):
       return _confirmed(len(calls))
 
     self.stub.publish.side_effect = transient_with_transition
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       task = asyncio.create_task(self.publisher.publish(_event(ConnectionState.CONNECTED)))
       await asyncio.sleep(0.05)
       # The retry stayed suspended on the gate: the unvalidated replacement connection was never

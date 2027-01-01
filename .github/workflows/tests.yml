@@ -110,11 +110,10 @@ jobs:
       # on the integration run alone. The counted scope is the XMPP-related
       # logic; config.py and main.py are non-XMPP infrastructure owned by the
       # unit gate and are omitted here.
-      # The 62.3 threshold is the ratcheted total; the ratchet rule, the
+      # The 70.9 threshold is the ratcheted total; the ratchet rule, the
       # measured history, and the run-to-run-gap reasoning live in
       # docs/99-TODO.md ("Integration Coverage Threshold Ratchet") and are not
-      # repeated here. OMEMO storage and the probe listener still read 0%
-      # until their suites land.
+      # repeated here.
       # -t tests keeps the relative imports of the integration package
       # resolvable.
       - name: Run integration tests with coverage
@@ -129,7 +128,7 @@ jobs:
       - name: Enforce integration coverage threshold
         run: |
           set +e
-          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=62.3 2>&1)
+          output=$(uv run coverage report --data-file=.coverage.integration --omit='*/config.py,*/main.py' --fail-under=70.9 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"

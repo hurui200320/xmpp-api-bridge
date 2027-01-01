@@ -7,8 +7,8 @@ docs remain the design source of truth.
 The owner models every readiness condition independently, and each condition is reported only by the layer that
 owns it:
 
-- storage recovery and exclusive lock ownership (``mark_storage_ready``, called once by the storage lifecycle
-  after recovery and lock);
+- storage recovery and exclusive lock ownership (``mark_storage_ready``, called once by the application
+  coordinator after the staged startup recovered and locked the storage);
 - NATS transport availability (``set_nats_transport_available``, called by the NATS wrapper's connection
   observations);
 - expected-stream validation for the current connection (``set_stream_validated``, called by the stream
@@ -17,7 +17,10 @@ owns it:
   exists; deliberately absent during Phase 0, which is why the real composition cannot become READY);
 - the first PubAck for an XMPP stream boundary (``mark_first_boundary_confirmed``, called by the publication
   layer);
-- XMPP transport activity (``set_xmpp_state``, called by the XMPP wrapper); tracked for diagnostics and the
+- XMPP transport activity (``set_xmpp_state``, called by the composition root's transition callback at
+  observation time and by the application coordinator's own lifecycle transitions (the first connection
+  attempt's start and its typed outcome included); the wrapper reports no
+  transition for a wrapper-initiated teardown); tracked for diagnostics and the
   future ``status.get`` RPC, but never readiness-affecting;
 - the process-lifetime terminal latches: ``INGESTION_DELIVERY_FAILURE`` (definitive publication failure) and
   ``STARTUP_FAILURE`` (terminal storage or startup failure after listener startup);

@@ -13,6 +13,7 @@ Package-internal API: ``reason_text``, ``session_info``, ``stream_is_encrypted``
 """
 
 import ssl
+from datetime import UTC, datetime
 
 from slixmpp import ClientXMPP
 
@@ -43,13 +44,17 @@ def session_info(client: ClientXMPP, stream_epoch: str) -> SessionInfo:
 
   ``stream_epoch`` is the logical stream's identity the caller holds (the supervisor owns the
   allocation; issue #16): every establishment path passes the epoch it allocated or retained, so a
-  session can never report an epoch the stream was not assigned.
+  session can never report an epoch the stream was not assigned. ``received_at`` is stamped here,
+  at the dispatch that observed the establishment — every call site runs inside slixmpp's
+  ``session_start``/``session_resumed`` dispatch — so the composition's startup boundary event
+  carries the establishment moment as its ``receivedAt`` (``SessionInfo`` docstring).
   """
   return SessionInfo(
     bound_jid=str(client.boundjid),
     resource=client.boundjid.resource,
     tls_version=_tls_version(client),
     stream_epoch=stream_epoch,
+    received_at=datetime.now(UTC),
   )
 
 

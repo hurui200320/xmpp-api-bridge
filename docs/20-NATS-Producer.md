@@ -180,10 +180,25 @@ while any publish is unconfirmed, including ordinary successful publications. Th
 itself alter readiness. Connection boundary events use exactly the same path; a new stream boundary always precedes
 observations assigned to its `streamEpoch`.
 
+A re-establishment attempt that fails before its session was established is a stream end of its own
+([10-XMPP-Roadmap.md](10-XMPP-Roadmap.md), Phase 0), so a permanently failing recovery reports `DISCONNECTED` once per
+attempt. Consecutive `DISCONNECTED` observations with no intervening establishment describe one loss period: the
+composition publishes the period's first observation and coalesces the repeated stream ends behind it, so the retry loop
+can neither flood the event stream with duplicate loss events nor buffer them without bound while publication is
+suspended. The published event carries the period's first reason and observation time; the coalesced attempts stay
+visible in the bridge's logs. All other transitions are published as observed.
+
 During graceful shutdown the composition root closes the ordered publication path (the event publisher) before it
 closes the NATS connection wrapper. Callers suspended on the publication gate are released only by the publisher's
 close; the connection wrapper's close clears the gate without waking waiters, so closing the connection first would
 leave an in-flight publication suspended for the remaining process lifetime.
+
+The stop request also ends the transition drain before it drains the inbox, so observations that were observed but
+never published — still queued, or handed to the drain and abandoned unconsumed by the stop racing the handoff — are
+abandoned with the process, and the replacement process's own boundary event supersedes them. The abandonment is not
+silent: every drain exit — the stop wake-up, the publisher-closed shutdown failure, the terminal publication failure, a
+cancellation, or a bug escape — reports the abandoned observation count and any event it left without a confirmation in
+the bridge's logs, together with the coalesced stream-end counts of the loss periods it leaves unresolved.
 
 ### Publication Failure, Readiness, and Recovery
 
@@ -220,8 +235,11 @@ The stream validation that follows a reconnection or a client rebuild is retried
 cadence for as long as that connection lives: a failed or crashed validation leaves readiness withdrawn and keeps
 retrying, so an operator-fixed cause, for example a since-provisioned stream or a restored permission, recovers readiness
 without another transport transition. Every failed attempt is reported and logged, and a retry that outlives its own
-connection is discarded like any other stale validation. The startup validation stays caller-driven and fails fast,
-without this retry loop.
+connection is discarded like any other stale validation. The startup validation stays caller-driven: the wrapper performs
+it once and returns the outcome, and the composition decides what it means. A definitive stream deviation
+([40-Health-Probe.md](40-Health-Probe.md), `STARTUP_FAILURE`) terminates the startup, while a non-definitive outcome
+(inspection unauthorized or failed, or no live connection; see the validation failure reasons) is not a verdict about the
+stream, so the composition retries it on a fixed cadence until a conclusive outcome arrives, preempted by a stop request.
 
 Until a definitive `PubAck` arrives, the bridge MUST NOT acknowledge the source stanza as handled, skip the event, or
 claim that a particular delivery attempt was stored. Raw memory buffers are never presented as durable storage.

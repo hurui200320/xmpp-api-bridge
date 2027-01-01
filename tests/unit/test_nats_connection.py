@@ -135,8 +135,10 @@ class ConnectTest(NatsConnectionTest):
   async def test_a_connect_failure_propagates_without_reporting_and_allows_a_retry(self) -> None:
     # Under the pinned policy nats-py retries inside connect(), so a propagating failure is a non-retried
     # handshake error or caller cancellation; either way nothing was connected and a retry stays possible.
-    self.stub.connect.side_effect = NatsError("handshake aborted")
-    with self.assertRaises(NatsError):
+    # The seam classifies the verdict into its typed error (wire.NatsConnectError), so that is what the
+    # wrapper's caller sees.
+    self.stub.connect.side_effect = wire.NatsConnectError("handshake aborted")
+    with self.assertRaises(wire.NatsConnectError):
       await self.conn.connect()
     # The transport was never reported available, so the readiness reason stays in the NATS group.
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
@@ -156,11 +158,11 @@ class ConnectTest(NatsConnectionTest):
       closed_cb: Callable[[], Awaitable[None]],
     ) -> Client:
       await error_cb(NatsError("no route to server"))
-      raise NatsError("handshake aborted")
+      raise wire.NatsConnectError("handshake aborted")
 
     self.stub.connect.side_effect = failing_connect
     with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="WARNING") as captured:
-      with self.assertRaises(NatsError):
+      with self.assertRaises(wire.NatsConnectError):
         await self.conn.connect()
     self.assertTrue(any("no route to server" in line for line in captured.output), captured.output)
     self.assertIs(self._snapshot_reason(), DegradedReason.NATS_UNAVAILABLE)
@@ -183,10 +185,10 @@ class ConnectTest(NatsConnectionTest):
       await reconnected_cb()
       await closed_cb()
       delivered.set()
-      raise NatsError("handshake rejected")
+      raise wire.NatsConnectError("handshake rejected")
 
     self.stub.connect.side_effect = failing_connect
-    with self.assertRaises(NatsError):
+    with self.assertRaises(wire.NatsConnectError):
       await self.conn.connect()
     self.assertTrue(delivered.is_set())
     # None of the pre-connection noise reached the runtime status.
@@ -397,7 +399,7 @@ class ConnectionObservationTest(NatsConnectionTest):
     # Readiness, and Recovery).
     await self.conn.connect()
     self.stub.inspect_stream.side_effect = [None, None, _VALID_FACTS]
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
         await self._callbacks()["reconnected_cb"]()
         await self._wait_for_revalidation_to_finish()
@@ -417,7 +419,7 @@ class ConnectionObservationTest(NatsConnectionTest):
       return _VALID_FACTS
 
     self.stub.inspect_stream.side_effect = crashing_then_valid
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       with self.assertLogs("xmpp_api_bridge.nats_io.connection", level="ERROR") as captured:
         await self._callbacks()["reconnected_cb"]()
         await self._wait_for_revalidation_to_finish()
@@ -485,7 +487,7 @@ class ConnectionObservationTest(NatsConnectionTest):
       return _VALID_FACTS
 
     self.stub.inspect_stream.side_effect = failing_once_then_valid
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       callbacks = self._callbacks()
       await callbacks["reconnected_cb"]()
       await first_started.wait()
@@ -609,7 +611,7 @@ class RebuildTest(NatsConnectionTest):
     ) -> Client:
       attempts["count"] += 1
       if attempts["count"] == 1:
-        raise NatsError("handshake aborted")
+        raise wire.NatsConnectError("handshake aborted")
       return settled_client
 
     self.stub.connect.side_effect = failing_then_ok
@@ -845,7 +847,7 @@ class CloseTest(NatsConnectionTest):
     # other wrapper task, so no retry loop outlives the connection (module docstring).
     await self.conn.connect()
     self.stub.inspect_stream.return_value = None  # every attempt fails: the task keeps retrying
-    with mock.patch.object(connection_module, "_REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
+    with mock.patch.object(connection_module, "REVALIDATION_RETRY_DELAY_SECONDS", 0.01):
       await self._callbacks()["reconnected_cb"]()
       await self._wait_until(lambda: self.stub.inspect_stream.await_count >= 1, "the first revalidation attempt")
       await self.conn.close()

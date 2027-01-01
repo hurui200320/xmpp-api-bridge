@@ -10,6 +10,7 @@ requires event-loop quiescence, which is the task-leak criterion of issue #12.
 
 import asyncio
 import unittest
+from datetime import UTC, datetime
 from unittest.mock import create_autospec
 
 from pydantic import SecretStr
@@ -128,6 +129,10 @@ class ConnectLifecycleTest(XmppClientTestCase):
     self.assertEqual(session.resource, "srv-assigned")
     self.assertEqual(session.bound_jid, f"probe@{server.domain}/srv-assigned")
     self.assertIsNotNone(session.tls_version)
+    # The establishment observation time is stamped at the session_start dispatch (values.py,
+    # SessionInfo): timezone-aware and not in the future, the boundary event's receivedAt home.
+    self.assertIsNotNone(session.received_at.tzinfo)
+    self.assertLessEqual(session.received_at, datetime.now(UTC))
     rtt = await client.ping()
     self.assertGreaterEqual(rtt, 0.0)
     await client.disconnect()
@@ -264,6 +269,7 @@ class SettlementWhiteBoxTest(unittest.IsolatedAsyncioTestCase):
     resource="r",
     tls_version=None,
     stream_epoch="00000000-0000-0000-0000-000000000001",
+    received_at=datetime.now(UTC),
   )
 
   async def test_stream_ended_refuses_the_settled_session(self) -> None:
@@ -666,6 +672,7 @@ class ConnectFailureTest(XmppClientTestCase):
         resource="assigned",
         tls_version=None,
         stream_epoch="00000000-0000-0000-0000-000000000002",
+        received_at=datetime.now(UTC),
       )
     )
     # The concurrent disconnect completes: lifecycle state, client, and outcome are all reset.
