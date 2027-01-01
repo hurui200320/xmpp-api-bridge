@@ -350,7 +350,22 @@ exit codes); and the cancelled storage open's join tolerates a cancelled worker 
 raising ``Task.exception()``'s CancelledError over the caller's own cancellation (omemo_storage's
 cancelled-open contract). The abandonment logs, the exit-code mapping, and the cancelled-worker
 guard are unit-covered (no real-server driver), the touched drain and inbox lines are
-integration-counted, re-measuring 71.37%, and the threshold stays at 70.9%.
+integration-counted, re-measuring 71.37%, and the threshold stays at 70.9%. The verification round
+that followed (issue #17 review) confirmed two of the reported findings and retracted one: the
+publisher-closed drain exit now reports the observations it abandons queued behind the unconfirmed
+event, exactly like the stop wake-up exit (docs/20-NATS-Producer.md, shutdown; the new dedicated
+white-box regression queues an establishment and a stream end behind an in-flight attempt); and a
+cancelled ``run_bridge`` keeps its cancellation when the shutdown's final check raises the typed
+fatal error over a drain bug escape — the failure is logged and the cancellation propagates
+(main.py's cancellation contract; the regression drives the composed coordinator over the wrapper
+seams). The retracted finding claimed a caller cancellation could be absorbed into a normal return
+when it landed in the preempted startup's join windows; verification against CPython 3.14's C task
+implementation showed a requested cancellation always surfaces at the next step (delivered at the
+interrupted await, or re-raised by the branch's count-baseline check), so the original reproduction
+had injected the cancel from inside the coordinator's own synchronous step — a position external
+code cannot reach — and both the code and its existing cancellation tests stand unchanged. The two
+fixes are unit-covered, the touched drain line is integration-counted, re-measuring 71.28%, and the
+threshold stays at 70.9%.
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

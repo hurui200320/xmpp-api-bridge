@@ -13,6 +13,7 @@ Identity), and the acceptance criteria of issue #17.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -781,6 +782,55 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # the fail-loud rule requires the loss to be visible (docs/20 ..., shutdown).
     self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
     self.assertTrue(any("without a published loss-period summary" in line for line in captured.output), captured.output)
+    await assert_quiescent(self)
+
+  async def test_the_publisher_closed_exit_reports_the_observations_queued_behind_the_event(self) -> None:
+    """Observations queued behind an unconfirmed event are reported by the same shutdown exit.
+
+    The publisher's close releases a drain that is mid-attempt: the in-flight event finishes, the
+    next queued observation is taken over and then refused by the closed publisher, and any
+    observation still queued behind it is abandoned with the process. The exit names both losses —
+    the unconfirmed event and the abandoned count (docs/20-NATS-Producer.md, shutdown). White-box
+    direct drive, like the publisher-closed exit test above; an establishment heads the queued
+    pair so the trailing stream end queues as a real transition instead of coalescing.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def in_flight_attempt(**_kwargs: object) -> wire.PublishAttempt:
+      entered.set()
+      await gate.wait()  # the shutdown's publisher close lands while this attempt is in flight
+      return _confirmed_attempt()
+
+    harness.connection.publish_once.side_effect = in_flight_attempt
+    lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
+    harness.report_transition(lost)  # the event the drain is publishing when the close lands
+    drain = asyncio.create_task(
+      coordinator._drain_transitions(),  # pyright: ignore[reportPrivateUsage] - white-box test
+      name="drain-under-test",
+    )
+    try:
+      await self._wait_until(lambda: entered.is_set(), "the drain never entered the in-flight attempt")
+      harness.publisher.close()  # the graceful shutdown closes the ordered publication path
+      harness.report_transition(resumed)  # queues behind the in-flight event
+      harness.report_transition(lost)  # opens the next loss period behind it
+      gate.set()
+      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+        await asyncio.wait_for(drain, 2.0)
+    finally:
+      if not drain.done():
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+    self.assertEqual(harness.connection.publish_once.await_count, 1, "the closed publisher admitted another attempt")
+    self.assertTrue(any("without a confirmation" in line for line in captured.output), captured.output)
+    self.assertTrue(
+      any("abandoned 1 observed connection transitions unpublished" in line for line in captured.output),
+      captured.output,
+    )
     await assert_quiescent(self)
 
   async def test_a_failing_xmpp_disconnect_does_not_wedge_the_shutdown(self) -> None:
@@ -1821,6 +1871,67 @@ class RunBridgeExitCodeTest(unittest.IsolatedAsyncioTestCase):
     with self.assertRaises(asyncio.CancelledError):
       await task
     # The uniform shutdown ran: the listener is gone and the storage lock is free again.
+    self.assertTrue(await _refused(self._port))
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_cancelled_run_bridge_keeps_its_cancellation_over_a_drain_bug_escape(self) -> None:
+    """A cancelled run_bridge keeps its cancellation even when the shutdown hits a fatal bug.
+
+    The drain can die with an unexpected exception while a cancelled run is being released: the
+    shutdown's final check then raises the typed fatal error (application.py, bug escapes). That
+    failure is logged for the operator but must not replace the caller's cancellation — the full
+    sequence completed either way (main.py's cancellation contract); a bare re-raise in a
+    ``finally`` would surface the fatal error instead and drop the cancellation.
+    """
+    entered = asyncio.Event()
+    parked = asyncio.Event()
+    calls = {"count": 0}
+
+    async def publish_side_effect(**_kwargs: object) -> wire.PublishAttempt:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        return _confirmed_attempt()
+      entered.set()
+      raise RuntimeError("bug escape in the publication path")
+
+    self._nats_cls.return_value.publish_once.side_effect = publish_side_effect
+
+    async def parking_disconnect() -> None:
+      # Only the first shutdown parks: the cancelled run's interrupted stop() is interrupted here,
+      # while the handler's re-run must return immediately so the final check can classify the
+      # dead drain.
+      if parked.is_set():
+        return
+      parked.set()
+      await asyncio.Event().wait()  # never set: the test's cancellation interrupts this shutdown
+
+    self._xmpp_cls.return_value.disconnect.side_effect = parking_disconnect
+    task = asyncio.create_task(self._run())
+    try:
+      deadline = asyncio.get_running_loop().time() + 5.0
+      while self._nats_cls.return_value.publish_once.await_count < 1:
+        self.assertLess(asyncio.get_running_loop().time(), deadline, "the first boundary was never published")
+        await asyncio.sleep(0.01)
+      callback = self._xmpp_cls.call_args.kwargs["on_stream_transition"]
+      callback(StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True))
+      await asyncio.wait_for(entered.wait(), 5.0)  # the drain died with the bug escape
+      await asyncio.wait_for(parked.wait(), 5.0)  # the run's own shutdown is parked at the disconnect
+      with self.assertLogs("xmpp_api_bridge.main", level="ERROR") as captured:
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+      self.assertTrue(
+        any("fatal application failure while releasing a cancelled run" in line for line in captured.output),
+        captured.output,
+      )
+    finally:
+      if not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+          await task
+    # The uniform shutdown ran inside the cancelled handler before the cancellation propagated.
     self.assertTrue(await _refused(self._port))
     storage = await OmemoStorage.open(StorageConfig(state_dir=str(self._storage_dir)))
     await storage.close()

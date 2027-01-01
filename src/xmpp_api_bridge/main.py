@@ -138,11 +138,16 @@ async def run_bridge(
       # resources: the uniform shutdown releases the listener, the clients, and the storage lock
       # before the cancellation propagates (the coordinator's run leaves the started stages to its
       # caller; the process boundary closes them). A cancellation landing inside the shutdown
-      # propagates from the re-raise below; every stage of the sequence is idempotent.
+      # propagates from the re-raise below; every stage of the sequence is idempotent. A drain bug
+      # escape surfacing from the shutdown's final check is logged for the operator but must not
+      # replace the caller's cancellation: the full sequence completed either way.
       try:
         await coordinator.stop()
-      finally:
-        raise
+      except ApplicationFatalError:
+        _LOGGER.exception(
+          "fatal application failure while releasing a cancelled run; the cancellation still propagates"
+        )
+      raise
   # A stop-request exit still reports a failure when the run latched a process-lifetime terminal
   # reason: the latch means recovery requires a new process, so the orchestrator's restart policy
   # must see it even though the stop itself was graceful (module docstring, exit codes).

@@ -577,10 +577,13 @@ class ApplicationCoordinator:
             # (PublicationFailure docstring), and the drain ends so the shutdown join completes.
             # The abandonment is a loss the bridge's logs must name (AGENTS.md, the fail-loud
             # rule): the replacement process's boundary event supersedes the event, and the log
-            # is what proves this process left it unconfirmed.
+            # is what proves this process left it unconfirmed. The observations still queued
+            # behind it are abandoned with the same shutdown and are reported here like every
+            # other drain exit (docs/20-NATS-Producer.md, shutdown).
             _LOGGER.warning(
               "graceful shutdown abandoned connection event %s without a confirmation: %s", event.event_id, failure
             )
+            self._report_abandoned_observations()
             return
           _LOGGER.error("connection event %s failed definitively; entering the terminal failure path", event.event_id)
           # The latch is for the process lifetime (docs/20 ...): disconnect the XMPP client so no
@@ -616,13 +619,14 @@ class ApplicationCoordinator:
       )
 
   def _report_abandoned_observations(self) -> None:
-    """Log the observed transitions the stop exit abandons unpublished (docs/20 ..., shutdown).
+    """Log the observed transitions a drain exit abandons unpublished (docs/20 ..., shutdown).
 
-    The stop request ends the drain with observations still pending — the queued ones, and the one
-    a racing handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``). The
-    replacement process's own boundary event supersedes them, but the abandonment is a loss the
-    bridge's logs must name (AGENTS.md, the fail-loud rule), so the operator can correlate the
-    process's last observed facts with what the event stream actually carries.
+    Both shutdown exits — the stop wake-up, and the publisher-closed failure that ends a drain
+    that was still publishing — leave observations pending: the queued ones, and the one a racing
+    handoff left unconsumed (transitions.py, ``TransitionInbox.pending_count``). The replacement
+    process's own boundary event supersedes them, but the abandonment is a loss the bridge's logs
+    must name (AGENTS.md, the fail-loud rule), so the operator can correlate the process's last
+    observed facts with what the event stream actually carries.
     """
     abandoned = self._transitions.pending_count()
     if abandoned:
