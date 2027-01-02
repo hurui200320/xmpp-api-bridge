@@ -281,26 +281,20 @@ class ApplicationCoordinator:
     try:
       await asyncio.wait({start_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
-      # The caller's cancellation must not abandon the startup or the wait helper: cancel both
-      # (the startup's own stage teardown contracts apply) and propagate.
-      start_task.cancel()
-      stop_wait.cancel()
-      await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+      # The caller's cancellation must not abandon the startup or the wait helper: the shared join
+      # below cancels both and delivers any outcome the startup completed with before the
+      # cancellation landed (issue #38), and the caller's cancellation still propagates.
+      await self._join_cancelled_startup(start_task, stop_wait)
       raise
     stop_wait.cancel()
     try:
       await asyncio.gather(stop_wait, return_exceptions=True)
     except asyncio.CancelledError:
-      # A caller cancellation must not abandon the startup: the wait only returns here on the
-      # startup's completion (a completed stop-wait makes the join yield-free), so join it first
-      # to retrieve its outcome (an unread exception would surface as an unretrieved-exception
-      # report at garbage collection), report a fatal one loudly (the fail-loud rule: no other
-      # path reports it), and let the caller's cancellation propagate.
-      start_task.cancel()
-      await asyncio.gather(start_task, stop_wait, return_exceptions=True)
-      startup_error = None if start_task.cancelled() else start_task.exception()
-      if startup_error is not None:
-        _LOGGER.error("the application startup failed before the caller's cancellation", exc_info=startup_error)
+      # Same join contract as the pre-wait window above (see ``_join_cancelled_startup``): the
+      # join retrieves and reports the startup's completed outcome instead of letting it surface
+      # as an unretrieved-exception report at garbage collection, and the caller's cancellation
+      # propagates.
+      await self._join_cancelled_startup(start_task, stop_wait)
       raise
     if not start_task.done():
       # A stop request preempted startup: cancel it (the cancellation lands in the stage's await,
@@ -346,6 +340,46 @@ class ApplicationCoordinator:
     if isinstance(error, ProbeListenerError):
       raise error
     raise ApplicationFatalError("application startup failed unexpectedly") from error
+
+  async def _join_cancelled_startup(self, start_task: asyncio.Task[None], stop_wait: asyncio.Task[bool]) -> None:
+    """Join the startup inside a caller's cancellation window and deliver its completed outcome.
+
+    Both cancellation windows of ``_start_supervised`` share this helper (issue #38): the pre-wait
+    window (the interrupted ``asyncio.wait``) and the post-wait join of the stop-wait sibling.
+    ``start_task.done()`` is read before the cancellation request, and no await runs in between,
+    so the event loop cannot complete the startup in between and the completed-before distinction
+    is race-free: a still-running startup is preempted by this cancellation (the stages' own
+    teardown contracts apply, and the started stages stay the caller's cleanup), while an
+    already-completed startup's outcome is not ours to discard — it is reported loudly here
+    because no other path reports it (the fail-loud rule), and the caller's cancellation owns the
+    flow from there:
+
+    - a startup that completed with its fatal exception keeps the documented report (the loud log
+      with its traceback, since the pre-helper pre-wait handler silently gathered it away);
+    - a startup that ended cancelled on its own keeps the bug-escape classification the
+      completed-task branch owns (``_start_supervised``): the classification is reported here
+      instead of being silently swallowed, because the caller's cancellation forbids both the
+      uniform shutdown and the typed fatal raise that branch would run.
+
+    A second cancellation landing inside the join propagates out of the helper and skips the
+    report, the same shape the pre-helper handlers had; the caller's cancellation always
+    propagates either way.
+    """
+    completed_before = start_task.done()
+    start_task.cancel()
+    stop_wait.cancel()
+    await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+    if not completed_before:
+      return
+    if start_task.cancelled():
+      _LOGGER.error(
+        "the application startup was cancelled unexpectedly before the caller's cancellation; "
+        "a bug escaped the startup stages"
+      )
+      return
+    startup_error = start_task.exception()
+    if startup_error is not None:
+      _LOGGER.error("the application startup failed before the caller's cancellation", exc_info=startup_error)
 
   async def _start(self) -> None:
     """The staged startup in the documented order (docs/40-Health-Probe.md, Listener and Lifecycle)."""

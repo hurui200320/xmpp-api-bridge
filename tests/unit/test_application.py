@@ -873,6 +873,127 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await harness.coordinator.stop()
     await self._assert_stopped_cleanly(harness)
 
+  async def test_a_caller_cancellation_in_the_wait_window_retrieves_the_startup_outcome(self) -> None:
+    """A caller cancellation in the pre-wait window must not drop the startup's fatal outcome.
+
+    The startup completes with its fatal exception in the window between that completion and the
+    wait's wakeup callback; a caller cancellation requested there — from a done-callback of the
+    startup task, registered after the wait's own, so it runs later in the completion broadcast
+    and lands the cancellation before the supervisor resumes — interrupts the wait. The shared
+    join retrieves and reports the outcome (issue #38: the pre-helper handler silently gathered
+    it away), and the caller's cancellation still propagates. White-box direct drive of
+    ``_start_supervised`` over a real bind failure: the port is occupied before the listener's
+    stage starts (the documented fatal ``ProbeListenerError``).
+    """
+    harness = _build_harness(self._storage_dir)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", harness.port))
+    blocker.listen(1)
+    try:
+      supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+      start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+      # Registered after the wait's wakeup callback: on the startup's completion it runs later in
+      # the callback broadcast, so the caller's cancellation is requested while the supervisor is
+      # still suspended in the interrupted wait (the pre-wait window).
+      start_task.add_done_callback(lambda _task: supervised.cancel())
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
+      self.assertTrue(supervised.cancelled())
+      # The pre-wait window reported the fatal outcome instead of dropping it (issue #38): the
+      # bind failure is named with its traceback (``_join_cancelled_startup``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
+    finally:
+      blocker.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_wait_window_reports_a_self_cancelled_startup(self) -> None:
+    """A startup that self-cancelled before the pre-wait cancellation keeps its bug-escape report.
+
+    The startup ends cancelled on its own (a stage raised CancelledError without a cancel
+    request), and a caller cancellation requested from its completion broadcast lands in the
+    interrupted wait. The shared join must not swallow the shape as its own preemption: the
+    bug-escape classification the completed-task branch owns (``_start_supervised``) is reported
+    loudly (issue #38), and the caller's cancellation still propagates. White-box direct drive of
+    ``_start_supervised`` over the XMPP wrapper seam.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    async def spontaneously_cancelling_connect() -> SessionInfo:
+      raise asyncio.CancelledError from None
+
+    harness.xmpp.connect.side_effect = spontaneously_cancelling_connect
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+    start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+    start_task.add_done_callback(lambda _task: supervised.cancel())  # the pre-wait window, as above
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()
+    self.assertTrue(supervised.cancelled())
+    self.assertTrue(
+      any("the application startup was cancelled unexpectedly" in line for line in fatal.output), fatal.output
+    )
+    # The started stages stay the caller's cleanup (the documented cancellation contract): the
+    # listener had bound and the storage had opened and locked before the stage that ended the
+    # startup task.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_stop_wait_join_reports_a_self_cancelled_startup(self) -> None:
+    """A startup that self-cancelled before the post-wait cancellation keeps its bug-escape report.
+
+    The startup ends cancelled on its own, completing the wait; the sibling's stretched
+    cancellation parks the supervisor in the post-wait join, where the test's cancellation lands.
+    The shared join's ``cancelled()`` check is written for the cancellation the handler itself
+    applies (issue #38): an already-self-cancelled startup must keep the bug-escape classification
+    the completed-task branch owns, reported loudly instead of being silently swallowed, and the
+    caller's cancellation still propagates. White-box direct drive of ``_start_supervised`` over
+    the XMPP wrapper seam.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    async def spontaneously_cancelling_connect() -> SessionInfo:
+      raise asyncio.CancelledError from None
+
+    harness.xmpp.connect.side_effect = spontaneously_cancelling_connect
+    stretch_started = asyncio.Event()
+    harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The self-cancelled startup completes the wait; the sibling's stretched cancellation parks
+    # the supervisor in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervised.cancel()
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()
+    self.assertTrue(supervised.cancelled())
+    self.assertTrue(
+      any("the application startup was cancelled unexpectedly" in line for line in fatal.output), fatal.output
+    )
+    # The started stages stay the caller's cleanup (the documented cancellation contract): no
+    # drain exists — the startup ended before its stage — and the listener and storage release
+    # like the preempted-join test's.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
   async def test_a_caller_cancellation_in_the_supervise_join_retrieves_the_drain_outcome(self) -> None:
     """A caller cancellation in the supervision's post-wait join must not drop the drain's outcome.
 
