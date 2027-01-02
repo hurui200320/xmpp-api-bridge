@@ -223,8 +223,10 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
 `.github/workflows/tests.yml`. The current threshold is 71.3, and the latest measurement is 71.41% (January 2027,
-the issue #41 review; the run-to-run flip measures 71.41% or 71.48% per local run — the lower runs leave the
-disconnect-reason classification uncovered, `xmpp/stream_facts.py` 30 and 67). The
+the issue #41 review; the run-to-run flip measures 71.41% or 71.48% per local run — the flip is the
+disconnect-reason fallback `xmpp/stream_facts.py` 30, one statement and one branch; line 67, `_tls_version`'s
+plaintext return, is uncovered in every integration run because every driver establishes over STARTTLS or
+Direct TLS). The
 per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.

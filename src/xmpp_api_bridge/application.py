@@ -605,9 +605,11 @@ class ApplicationCoordinator:
     A drain that ended normally while the ingestion latch is set is the terminal publication
     failure: the process keeps serving probes DOWN until the stop request (module docstring).
     Every other drain end without a stop request is a bug escape: the uniform shutdown runs, and
-    the shutdown sequence's final check raises the typed fatal error from the drain's exception
-    (issue #17, fatal-task-failure handling). A drain that dies unexpectedly together with a stop
-    request is classified by the same final check after the full shutdown.
+    the shutdown sequence's final check classifies the drain after the full shutdown — an
+    unexpected exception, or a self-cancellation whose provenance rule lives in
+    ``_drain_self_cancelled`` (issue #17, fatal-task-failure handling; issue #41). A drain that
+    ends unexpectedly together with a stop request — an exception, or a self-cancellation — is
+    classified by the same final check.
     """
     drain = self._drain_task
     if drain is None:
@@ -680,8 +682,9 @@ class ApplicationCoordinator:
     the publisher's close is what releases callers suspended on the publication gate, so the
     drain joined next finishes its in-flight attempt or converts to the typed shutdown failure.
     Every stage runs even when an earlier one failed (``_close_quietly``), and a drain that died
-    with an unexpected exception (before the shutdown began or while it was being joined) raises
-    the typed fatal error after the full sequence (module docstring, bug escapes).
+    with an unexpected exception (before the shutdown began or while it was being joined), or
+    ended cancelled on its own (the provenance rule's single home is ``_drain_self_cancelled``),
+    raises the typed fatal error after the full sequence (module docstring, bug escapes).
     """
     self._status.mark_shutting_down()
     # The stop event doubles as the drain's wake-up: a drain suspended on an empty inbox returns
