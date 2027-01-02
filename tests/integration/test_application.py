@@ -268,7 +268,9 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     White-box reach into the coordinator's XMPP wrapper (AGENTS.md, "Underscore means internal"),
     the same reach ``_settle_server_caps`` performs. The latch lands before the disconnect
-    completes (application.py, the drain's terminal branch), so the probe-observed latch alone
+    completes (the drain's terminal branch in transition_drain.py; the reaction it shares with the
+    startup's first-boundary path is application.py's ``_disconnect_for_terminal_ingestion_failure``),
+    so the probe-observed latch alone
     proves nothing about the disconnect; what this assertion pins is the documented consequence
     that the bridge must not keep reconnecting XMPP behind a terminal latch (application.py,
     module docstring), which the probes cannot distinguish.

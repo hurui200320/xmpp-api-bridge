@@ -994,6 +994,47 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await storage.close()
     await assert_quiescent(self)
 
+  async def test_a_second_cancellation_in_the_shared_join_still_reports_the_startup_outcome(self) -> None:
+    """A second cancellation landing inside the shared join must not skip the outcome report.
+
+    The join reports a completed startup's outcome before the caller's cancellation propagates
+    (``_join_cancelled_startup``); a second caller cancellation requested while the join is still
+    parked on the stop-wait sibling's cancellation teardown must not skip that report. The join's
+    gather ends only after both children finished — a cancelled gather completes when its last
+    child does and raises the cancellation then — so the completed-before outcome is already
+    retrievable when the cancellation surfaces from the join. White-box direct drive of
+    ``_start_supervised`` over a real bind failure: the first cancellation arrives in the pre-wait
+    window (the done-callback pattern above), and the sibling's stretched cancellation parks the
+    shared join for the second one.
+    """
+    harness = _build_harness(self._storage_dir)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", harness.port))
+    blocker.listen(1)
+    try:
+      stretch_started = asyncio.Event()
+      harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+      supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+      start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+      start_task.add_done_callback(lambda _task: supervised.cancel())  # the first cancellation, pre-wait
+      # The shared join cancels the sibling, whose stretched teardown parks the join; the second
+      # cancellation lands there.
+      await asyncio.wait_for(stretch_started.wait(), 5.0)
+      supervised.cancel()
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
+      self.assertTrue(supervised.cancelled())
+      # The second cancellation did not skip the report: the bind failure is named with its
+      # traceback (``_join_cancelled_startup``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
+    finally:
+      blocker.close()
+    await assert_quiescent(self)
+
   async def test_a_caller_cancellation_in_the_supervise_join_retrieves_the_drain_outcome(self) -> None:
     """A caller cancellation in the supervision's post-wait join must not drop the drain's outcome.
 

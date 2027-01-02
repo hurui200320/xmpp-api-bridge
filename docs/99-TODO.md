@@ -206,8 +206,9 @@ typed and loud either way; only its label is imprecise.
 ## Supervision Cancellation Windows Drop a Self-Cancelled Drain's Classification
 
 The startup windows' fix (issue #38, `_join_cancelled_startup`) scoped the same drop family to
-`_start_supervised` only. `_supervise`'s post-wait join handler and `run`'s cancellation
-cleanup cancel and join the drain with `return_exceptions=True`, and the shutdown sequence's
+`_start_supervised` only. `_supervise`'s pre-wait handler (the interrupted `asyncio.wait`), its
+post-wait join handler, and `run`'s cancellation cleanup cancel and join the drain with
+`return_exceptions=True`, and the shutdown sequence's
 final check (`_stop_sequence`) skips a drain that ended cancelled: the check cannot distinguish
 the cancellation the join fallback, the cleanup, or the supervisor's own handler applied from a
 drain that raised CancelledError on its own. A drain that died with an unexpected exception in the
@@ -237,10 +238,10 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 - The threshold never moves down on its own.
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
-`.github/workflows/tests.yml`. The current threshold is 71.9, and the latest measurement is 72.01% (January 2027,
-issue #38; the run-to-run flip measures 72.01% or 72.08% per local run — both runs kept the disconnect-reason
-classification uncovered, and the difference traced to the XMPP teardown's environment-dependent close fallback,
-`xmpp/client.py` 657–659). The
+`.github/workflows/tests.yml`. The current threshold is 71.9, and the latest measurement is 71.97% (January 2027,
+issue #38 with its review fix; the run-to-run flip measures 71.97% or 72.07% per local run — both runs kept the
+disconnect-reason classification uncovered, and the difference traced to the XMPP teardown's environment-dependent
+close fallback, `xmpp/client.py` 657–659). The
 per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.
@@ -262,7 +263,7 @@ docstring (or, for the driver rows, the owning integration test module), not her
 | 2027-01 | Issue #17 review: the stay-put verification and fix rounds on the composed layers | 71.19% | 70.9% |
 | 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins, plus its review fix — unit-locked branches, no driver; the disconnect-reason flip measures 70.87% or 70.94% | 70.87% | 70.8% |
 | 2027-01 | Phase 0.4.2 (issue #18): the composed Direct TLS, terminal-ingestion-failure, and invalid-startup drivers; the disconnect-reason flip measures 72.12% or 72.19% locally, 72.05% on CI | 72.05% | 71.9% |
-| 2027-01 | Issue #38: the startup-cancellation-window outcome reports plus the application split — unit-locked branches, no driver; the flip measures 72.01% or 72.08% locally | 72.01% | 71.9% |
+| 2027-01 | Issue #38: the startup-cancellation-window outcome reports, the second-cancellation join report, plus the application split — unit-locked branches, no driver; the flip measures 71.97% or 72.07% locally | 71.97% | 71.9% |
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

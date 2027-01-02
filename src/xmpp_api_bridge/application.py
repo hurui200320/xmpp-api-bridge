@@ -361,14 +361,36 @@ class ApplicationCoordinator:
       instead of being silently swallowed, because the caller's cancellation forbids both the
       uniform shutdown and the typed fatal raise that branch would run.
 
-    A second cancellation landing inside the join propagates out of the helper and skips the
-    report, the same shape the pre-helper handlers had; the caller's cancellation always
-    propagates either way.
+    A second cancellation landing inside the join still runs the report before propagating (see
+    ``_report_completed_startup_outcome``): the gather ends only after both children finished — a
+    cancelled gather completes when its last child does and raises the cancellation then — so the
+    already-completed outcome is retrievable when the cancellation surfaces from the join, and the
+    caller's cancellation still propagates either way.
     """
     completed_before = start_task.done()
     start_task.cancel()
     stop_wait.cancel()
-    await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+    try:
+      await asyncio.gather(start_task, stop_wait, return_exceptions=True)
+    except asyncio.CancelledError:
+      # A second cancellation landing inside the join must not skip the report below: the gather
+      # raises only after both children finished (a cancelled _GatheringFuture completes with its
+      # last child, ``_cancel_requested``), so the completed-before outcome is already retrievable
+      # here. The caller's cancellation propagates after the report.
+      self._report_completed_startup_outcome(start_task, completed_before)
+      raise
+    self._report_completed_startup_outcome(start_task, completed_before)
+
+  def _report_completed_startup_outcome(self, start_task: asyncio.Task[None], completed_before: bool) -> None:
+    """Report the outcome a join retrieved from a startup completed before its cancellation.
+
+    The shared report of ``_join_cancelled_startup``, on both its normal join exit and the
+    second-cancellation exit inside the join: only a startup that had already completed when the
+    cancellation landed owns a report here — a still-running startup was preempted by the
+    cancellation and stays silent (the preemption contract), a completed fatal exception keeps the
+    loud log with its traceback, and a completed self-cancellation keeps the bug-escape
+    classification (the join's docstring).
+    """
     if not completed_before:
       return
     if start_task.cancelled():
