@@ -62,7 +62,8 @@ This repository is a development milestone, not a complete downstream API:
 ### Development and tests
 
 `AGENTS.md` is the authoritative development guide: it defines the full pre-change command sequence (environment
-sync, license compliance, the NATS schema gate, strict type checking, lint and format, both independent coverage
-gates, and the unit plus integration test runs) and the review rules. The integration tests drive a local Prosody and
+sync, license compliance, the NATS schema gate, strict type checking, lint and format, the unit coverage gate, and
+the unit plus integration test runs; the integration coverage gate itself is enforced in CI) and the review rules.
+The integration tests drive a local Prosody and
 NATS stack through docker compose; its lifecycle and requirements are documented in
 [tests/xmpp_server/README.md](tests/xmpp_server/README.md).

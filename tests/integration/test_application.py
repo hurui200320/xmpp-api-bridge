@@ -36,6 +36,7 @@ from typing import Any, cast
 from nats.aio.client import Client
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js import JetStreamContext
+from nats.js.errors import NotFoundError
 
 from support.quiescence import assert_quiescent
 from xmpp_api_bridge.application import ApplicationCoordinator
@@ -64,10 +65,14 @@ _EVENT_WAIT_SECONDS = 90.0
 # The graceful stop's worst case (XMPP disconnect, bounded drain join, NATS drain) plus the
 # preempted-startup teardown; a stop that outlives the bound falls back to cancelling the task.
 _TEARDOWN_STOP_SECONDS = 30.0
-# The worst case of the small publication budget the terminal-failure test configures (its
-# attempts and timeouts) plus the drain's scheduling; the probe poll below fails loudly instead
-# of waiting for _STARTUP_SECONDS when the latch never arrives.
-_LATCH_SECONDS = 30.0
+# The worst case of the paths whose terminal latch the tests await: the small publication budget
+# the ingestion-failure test configures (its attempts and timeouts), and the XMPP wrapper's
+# bounded connect window plus its teardown for the invalid-startup test (the bounds live in
+# xmpp/client.py as _CONNECT_TIMEOUT_SECONDS and _DISCONNECT_TIMEOUT_SECONDS). A bound at or
+# below the wrapper's own window would race the late latch and misreport it as a missing probe
+# answer. The probe poll below fails loudly instead of waiting for _STARTUP_SECONDS when the
+# latch never arrives.
+_LATCH_SECONDS = 45.0
 _HEALTH = b"/health"
 _READY = b"/ready"
 _UP_BODY = b'{"status":"UP"}'
@@ -258,6 +263,22 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     """
     await settle_server_caps_verification(coordinator._xmpp)  # pyright: ignore[reportPrivateUsage]
 
+  async def _await_xmpp_disconnected(self, coordinator: ApplicationCoordinator) -> None:
+    """Wait until the terminal ingestion failure's XMPP disconnect has taken effect.
+
+    White-box reach into the coordinator's XMPP wrapper (AGENTS.md, "Underscore means internal"),
+    the same reach ``_settle_server_caps`` performs. The latch lands before the disconnect
+    completes (application.py, the drain's terminal branch), so the probe-observed latch alone
+    proves nothing about the disconnect; what this assertion pins is the documented consequence
+    that the bridge must not keep reconnecting XMPP behind a terminal latch (application.py,
+    module docstring), which the probes cannot distinguish.
+    """
+    deadline = asyncio.get_running_loop().time() + _LATCH_SECONDS
+    while coordinator._xmpp.is_connected:  # pyright: ignore[reportPrivateUsage]
+      if asyncio.get_running_loop().time() >= deadline:
+        self.fail("the terminal ingestion latch did not disconnect the XMPP client")
+      await asyncio.sleep(0.05)
+
   async def _release_test_collaborators(self, relay: TcpRelay) -> None:
     """Release the test's own long-lived collaborators before the quiescence assertion.
 
@@ -422,16 +443,21 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     The expected stream is deleted underneath the running bridge, and the transport loss forces a
     DISCONNECTED transition whose publication finds no responder: the configured budget exhausts,
-    the terminal latch refuses every later event, the coordinator disconnects XMPP, and the probes
-    answer ``DOWN``/``NOT_READY`` until the stop request exits non-zero (docs/40-Health-Probe.md,
-    State Transitions; the wrapper-level budget-exhaustion pattern of test_nats_publish.py).
+    the terminal latch refuses every later event (the wrapper-level budget-exhaustion pattern of
+    test_nats_publish.py), the coordinator disconnects XMPP (asserted below, since the probes
+    cannot distinguish it), and the probes answer ``DOWN``/``NOT_READY`` until the stop request
+    exits non-zero (docs/40-Health-Probe.md, State Transitions).
     """
     # Manual stream lifecycle: the test deletes the stream mid-run, so the event_stream fixture's
     # cleanup delete would raise on the already-deleted stream (nats-py's delete_stream raises
     # for a missing stream).
     await create_event_stream(self._js, self._scope)
     try:
-      task, config, relay, coordinator = await self._start_bridge(publication=(2, 0.5))
+      # The budget is process-wide, so it also governs the startup boundary publish: the timeout
+      # stays generous for that publish on a loaded runner, while the deleted stream makes every
+      # post-loss attempt return immediately (no responder), so the two attempts still exhaust in
+      # well under the latch bound below.
+      task, config, relay, coordinator = await self._start_bridge(publication=(2, 2.0))
       subscription = await self._subscribe()
       try:
         connected = await self._fetch_events(subscription, 1, within_seconds=_EVENT_WAIT_SECONDS)
@@ -444,6 +470,9 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
         relay.abort_sessions()
         # The latch is observed where the contract lives: the real probe answers.
         await self._wait_probe(config, _HEALTH, 503, within_seconds=_LATCH_SECONDS)
+        # The latch's XMPP disconnect is invisible to the probes; pin it at its owner so a
+        # regression that leaves the client reconnecting behind a terminal latch cannot pass.
+        await self._await_xmpp_disconnected(coordinator)
         self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (503, _DOWN_BODY))
         self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
       finally:
@@ -453,9 +482,10 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(await task, 1, "a stop after the latched terminal failure must exit non-zero")
       await self._assert_stopped_cleanly(config)
     finally:
-      # The stream was already deleted mid-test (the manual-lifecycle note above); the guarded
-      # delete keeps the cleanup idempotent either way.
-      with contextlib.suppress(Exception):
+      # The stream was already deleted mid-test (the manual-lifecycle note above), so the delete's
+      # only expected outcome is the missing-stream error; that alone is suppressed and any other
+      # cleanup failure stays loud (AGENTS.md, the fail-loud rule).
+      with contextlib.suppress(NotFoundError):
         await self._js.delete_stream(self._scope.stream)
     await self._release_test_collaborators(relay)
     await assert_quiescent(self)
