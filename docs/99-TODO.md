@@ -203,20 +203,21 @@ charset at configuration time (which cannot replace SASLprep, only narrow it) or
 onto `XmppAuthenticationError` — because a wrong typed error steers operators toward the wrong subsystem. The failure is
 typed and loud either way; only its label is imprecise.
 
-## Startup Cancellation Windows Drop a Startup Outcome Without a Report
+## Supervision Cancellation Windows Drop a Self-Cancelled Drain's Classification
 
-`_start_supervised`'s first cancellation handler (the interrupted `asyncio.wait`) cancels and joins its children with
-`return_exceptions=True`, so a startup that completed with its fatal exception in the window between that completion
-and the wait's wakeup callback has its outcome retrieved and dropped: the caller's cancellation propagates and nothing
-reports the failure. The post-wait join handler reports a retrieved exception instead (issue #36 review;
-`_supervise`'s handlers need no report of their own because the shutdown sequence's final check re-raises the drain's
-exception through `run_bridge`), but its `start_task.cancelled()` check, written for the cancellation the handler
-itself applies, also swallows a startup task that ended cancelled on its own: the bug-escape classification the main
-completed-task branch owns (`_start_supervised`) is silently dropped in that window too. The pre-wait window is
-reachable from production (a caller cancellation racing a fatal bind failure) and hard to drive deterministically —
-the test would have to interleave with `asyncio.wait`'s internal wakeup callback. Fixing either gap wants a shared join
-helper for both `_start_supervised` windows, which pushes `application.py` past the 800-line budget, so the fix should
-split the file by cohesive responsibility first (AGENTS.md, file size budget).
+The startup windows' fix (issue #38, `_join_cancelled_startup`) scoped the same drop family to
+`_start_supervised` only. `_supervise`'s pre-wait handler (the interrupted `asyncio.wait`), its
+post-wait join handler, and `run`'s cancellation cleanup cancel and join the drain with
+`return_exceptions=True`, and the shutdown sequence's
+final check (`_stop_sequence`) skips a drain that ended cancelled: the check cannot distinguish
+the cancellation the join fallback, the cleanup, or the supervisor's own handler applied from a
+drain that raised CancelledError on its own. A drain that died with an unexpected exception in the
+same windows stays reported — the final check re-raises it through `run_bridge`'s cancelled-run
+release — but a self-cancelled drain is a bug escape whose classification (`_supervise`'s
+completed-task branch owns it) silently disappears when a caller cancellation races it. Distinguishing
+the sources wants the drain task's cancellation-count baseline (`Task.cancelling`, the pattern
+`_start_supervised`'s preempted join already uses) or an explicit provenance marker on the
+shutdown's own cancellation, plus a deterministic drive for the window; no issue owns that slice yet.
 
 ## Integration Coverage Threshold Ratchet
 
@@ -237,9 +238,10 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 - The threshold never moves down on its own.
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
-`.github/workflows/tests.yml`. The current threshold is 71.9, and the latest measurement is 72.05% (January 2027,
-issue #18; the environment-dependent disconnect-reason classification's flip measures 72.12% or 72.19% per local
-run, and the CI run measures 72.05%). The
+`.github/workflows/tests.yml`. The current threshold is 71.7, and the latest measurement is 71.78% (January 2027,
+issue #38 with its review fix; the run-to-run flip measures 71.78% or 71.85% per local run — both runs kept the
+disconnect-reason classification uncovered, and the difference traced to the XMPP teardown's environment-dependent
+close fallback, `xmpp/client.py` 657–659). The
 per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.
@@ -261,6 +263,7 @@ docstring (or, for the driver rows, the owning integration test module), not her
 | 2027-01 | Issue #17 review: the stay-put verification and fix rounds on the composed layers | 71.19% | 70.9% |
 | 2027-01 | Issue #36: the per-exit drain report causes and the join-window cancellation joins, plus its review fix — unit-locked branches, no driver; the disconnect-reason flip measures 70.87% or 70.94% | 70.87% | 70.8% |
 | 2027-01 | Phase 0.4.2 (issue #18): the composed Direct TLS, terminal-ingestion-failure, and invalid-startup drivers; the disconnect-reason flip measures 72.12% or 72.19% locally, 72.05% on CI | 72.05% | 71.9% |
+| 2027-01 | Issue #38: the startup-cancellation-window outcome reports, the second-cancellation join report, the teardown bug-escape report, plus the application split — unit-locked branches, no driver; the flip measures 71.78% or 71.85% locally | 71.78% | 71.7% |
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 

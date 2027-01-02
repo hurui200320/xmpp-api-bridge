@@ -656,7 +656,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # the drain's exit (docs/20-NATS-Producer.md, coalescing rule).
     harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into
       # its loss period, and no establishment ever follows before the drain ends.
       harness.report_transition(lost)
@@ -685,7 +685,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     The drain ends on the terminal latch; the observations still queued behind the failed event are
     never published in this process, and the fail-loud rule requires the abandonment in the logs
-    (the drain's single exit report, ``_drain_transitions``).
+    (the drain's single exit report, ``TransitionDrain.run``).
     """
     harness = _build_harness(self._storage_dir)
     run_task = asyncio.create_task(harness.coordinator.run())
@@ -698,7 +698,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the establishment queues first and the stream end queues behind
       # it (a new loss period after the establishment), so the drain's definitive failure of the
       # establishment's event abandons the queued stream end unpublished.
@@ -873,6 +873,213 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await harness.coordinator.stop()
     await self._assert_stopped_cleanly(harness)
 
+  async def test_a_caller_cancellation_in_the_wait_window_retrieves_the_startup_outcome(self) -> None:
+    """A caller cancellation in the pre-wait window must not drop the startup's fatal outcome.
+
+    The startup completes with its fatal exception in the window between that completion and the
+    wait's wakeup callback; a caller cancellation requested there — from a done-callback of the
+    startup task, registered after the wait's own, so it runs later in the completion broadcast
+    and lands the cancellation before the supervisor resumes — interrupts the wait. The shared
+    join retrieves and reports the outcome (issue #38: the pre-helper handler silently gathered
+    it away), and the caller's cancellation still propagates. White-box direct drive of
+    ``_start_supervised`` over a real bind failure: the port is occupied before the listener's
+    stage starts (the documented fatal ``ProbeListenerError``).
+    """
+    harness = _build_harness(self._storage_dir)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", harness.port))
+    blocker.listen(1)
+    try:
+      supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+      start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+      # Registered after the wait's wakeup callback: on the startup's completion it runs later in
+      # the callback broadcast, so the caller's cancellation is requested while the supervisor is
+      # still suspended in the interrupted wait (the pre-wait window).
+      start_task.add_done_callback(lambda _task: supervised.cancel())
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
+      self.assertTrue(supervised.cancelled())
+      # The pre-wait window reported the fatal outcome instead of dropping it (issue #38): the
+      # bind failure is named with its traceback (``_join_cancelled_startup``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
+    finally:
+      blocker.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_wait_window_reports_a_self_cancelled_startup(self) -> None:
+    """A startup that self-cancelled before the pre-wait cancellation keeps its bug-escape report.
+
+    The startup ends cancelled on its own (a stage raised CancelledError without a cancel
+    request), and a caller cancellation requested from its completion broadcast lands in the
+    interrupted wait. The shared join must not swallow the shape as its own preemption: the
+    bug-escape classification the completed-task branch owns (``_start_supervised``) is reported
+    loudly (issue #38), and the caller's cancellation still propagates. White-box direct drive of
+    ``_start_supervised`` over the XMPP wrapper seam.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    async def spontaneously_cancelling_connect() -> SessionInfo:
+      raise asyncio.CancelledError from None
+
+    harness.xmpp.connect.side_effect = spontaneously_cancelling_connect
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+    start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+    start_task.add_done_callback(lambda _task: supervised.cancel())  # the pre-wait window, as above
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()
+    self.assertTrue(supervised.cancelled())
+    self.assertTrue(
+      any("the application startup was cancelled unexpectedly" in line for line in fatal.output), fatal.output
+    )
+    # The started stages stay the caller's cleanup (the documented cancellation contract): the
+    # listener had bound and the storage had opened and locked before the stage that ended the
+    # startup task.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_stop_wait_join_reports_a_self_cancelled_startup(self) -> None:
+    """A startup that self-cancelled before the post-wait cancellation keeps its bug-escape report.
+
+    The startup ends cancelled on its own, completing the wait; the sibling's stretched
+    cancellation parks the supervisor in the post-wait join, where the test's cancellation lands.
+    The shared join's ``cancelled()`` check is written for the cancellation the handler itself
+    applies (issue #38): an already-self-cancelled startup must keep the bug-escape classification
+    the completed-task branch owns, reported loudly instead of being silently swallowed, and the
+    caller's cancellation still propagates. White-box direct drive of ``_start_supervised`` over
+    the XMPP wrapper seam.
+    """
+    harness = _build_harness(self._storage_dir)
+
+    async def spontaneously_cancelling_connect() -> SessionInfo:
+      raise asyncio.CancelledError from None
+
+    harness.xmpp.connect.side_effect = spontaneously_cancelling_connect
+    stretch_started = asyncio.Event()
+    harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The self-cancelled startup completes the wait; the sibling's stretched cancellation parks
+    # the supervisor in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervised.cancel()
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()
+    self.assertTrue(supervised.cancelled())
+    self.assertTrue(
+      any("the application startup was cancelled unexpectedly" in line for line in fatal.output), fatal.output
+    )
+    # The started stages stay the caller's cleanup (the documented cancellation contract): no
+    # drain exists — the startup ended before its stage — and the listener and storage release
+    # like the preempted-join test's.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_window_reports_a_teardown_bug_escape(self) -> None:
+    """A startup bug escape raised while responding to the join's cancellation is reported loudly.
+
+    A still-running startup is preempted by the shared join's cancellation request; when a stage's
+    cancellation cleanup itself raises (the bug-escape shape the stop-request preemption classifies
+    as fatal, ``_start_supervised``), the ``return_exceptions=True`` join retrieves that exception
+    and must not drop it silently: the join reports it loudly (the fail-loud rule), and the
+    caller's cancellation still propagates. White-box direct drive of ``_start_supervised`` over
+    the NATS connection seam (the window tests' pattern): the caller's cancellation lands in the
+    pre-wait window while the NATS connect stage is parked.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def connect_with_failing_cleanup() -> None:
+      entered.set()
+      try:
+        await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+      except asyncio.CancelledError:
+        raise RuntimeError("bug escape in the NATS connect cleanup") from None
+
+    harness.connection.connect.side_effect = connect_with_failing_cleanup
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    # The supervisor parks in the wait, so the cancellation interrupts it: the pre-wait window
+    # preempts the still-running startup, whose cleanup then raises.
+    supervised.cancel()
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()  # an unretrieved exception's destruction would log inside this block
+    self.assertTrue(supervised.cancelled())
+    # The join reported the retrieved teardown bug escape instead of dropping it silently.
+    self.assertTrue(any("during its cancellation teardown" in line for line in fatal.output), fatal.output)
+    # The started stages stay the caller's cleanup (the documented cancellation contract): the
+    # listener had bound and the storage had opened and locked before the cancelled stage.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
+  async def test_a_second_cancellation_in_the_shared_join_still_reports_the_startup_outcome(self) -> None:
+    """A second cancellation landing inside the shared join must not skip the outcome report.
+
+    The join reports a completed startup's outcome before the caller's cancellation propagates
+    (``_join_cancelled_startup``); a second caller cancellation requested while the join is still
+    parked on the stop-wait sibling's cancellation teardown must not skip that report. The join's
+    gather ends only after both children finished — a cancelled gather completes when its last
+    child does and raises the cancellation then — so the completed-before outcome is already
+    retrievable when the cancellation surfaces from the join. White-box direct drive of
+    ``_start_supervised`` over a real bind failure: the first cancellation arrives in the pre-wait
+    window (the done-callback pattern above), and the sibling's stretched cancellation parks the
+    shared join for the second one.
+    """
+    harness = _build_harness(self._storage_dir)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", harness.port))
+    blocker.listen(1)
+    try:
+      stretch_started = asyncio.Event()
+      harness.coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+      supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+      await asyncio.sleep(0)  # the supervisor parks in the wait; the startup task exists but has not run
+      start_task = next(task for task in asyncio.all_tasks() if task.get_name() == "app-startup")
+      start_task.add_done_callback(lambda _task: supervised.cancel())  # the first cancellation, pre-wait
+      # The shared join cancels the sibling, whose stretched teardown parks the join; the second
+      # cancellation lands there.
+      await asyncio.wait_for(stretch_started.wait(), 5.0)
+      supervised.cancel()
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+        with self.assertNoLogs("asyncio", level="ERROR"):
+          with self.assertRaises(asyncio.CancelledError):
+            await supervised
+          gc.collect()  # an unretrieved exception's destruction would log inside this block
+      self.assertTrue(supervised.cancelled())
+      # The second cancellation did not skip the report: the bind failure is named with its
+      # traceback (``_join_cancelled_startup``).
+      self.assertTrue(any("cannot bind the probe listener" in line for line in fatal.output), fatal.output)
+    finally:
+      blocker.close()
+    await assert_quiescent(self)
+
   async def test_a_caller_cancellation_in_the_supervise_join_retrieves_the_drain_outcome(self) -> None:
     """A caller cancellation in the supervision's post-wait join must not drop the drain's outcome.
 
@@ -992,15 +1199,15 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
-    harness.coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    harness.coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into
       # its loss period, and no establishment ever follows before the closed publisher ends the
       # drain.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(harness.coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
     # The abandoned event is named in the logs with its exit's cause: the shutdown leaves it
     # unconfirmed by design, and the fail-loud rule requires the loss to be visible
@@ -1023,7 +1230,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     entered = asyncio.Event()
     gate = asyncio.Event()
 
@@ -1037,7 +1244,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     harness.report_transition(lost)  # the event the drain is publishing when the close lands
     drain = asyncio.create_task(
-      coordinator._drain_transitions(),  # pyright: ignore[reportPrivateUsage] - white-box test
+      coordinator._drain.run(),  # pyright: ignore[reportPrivateUsage] - white-box test
       name="drain-under-test",
     )
     try:
@@ -1046,7 +1253,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(resumed)  # queues behind the in-flight event
       harness.report_transition(lost)  # opens the next loss period behind it
       gate.set()
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         await asyncio.wait_for(drain, 2.0)
     finally:
       if not drain.done():
@@ -1151,7 +1358,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness, entered = await self._harness_with_stuck_second_attempt()
     await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into its
       # loss period, and the drain is cancelled while publishing the first event.
       harness.report_transition(lost)
@@ -1188,7 +1395,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     joins it before the handoff; a cancellation landing in that join must report the unresolved
     loss period exactly like the wait's own handler and the publication's. White-box: the sibling's
     cancellation handler stretches its own teardown deterministically, parking the drain in the
-    join while the test cancels it; the direct ``_drain_transitions`` drive starts no startup
+    join while the test cancels it; the direct ``TransitionDrain.run`` drive starts no startup
     stages (the publisher-closed exit test's pattern).
     """
     harness = _build_harness(self._storage_dir)
@@ -1196,12 +1403,12 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     sibling_cancelling = asyncio.Event()
     coordinator._stop_event = _slow_to_cancel_stop_event(sibling_cancelling)  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
       # loss period, and the drain parks in the sibling's join before consuming either.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      drain = asyncio.create_task(coordinator._drain_transitions(), name="drain-under-test")  # pyright: ignore[reportPrivateUsage]
+      drain = asyncio.create_task(coordinator._drain.run(), name="drain-under-test")  # pyright: ignore[reportPrivateUsage]
       await asyncio.wait_for(sibling_cancelling.wait(), 5.0)
       drain.cancel()
       with self.assertRaises(asyncio.CancelledError):
@@ -1478,7 +1685,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       epoch = harness.xmpp.connect.return_value.stream_epoch
       lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
       resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch))
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         # Enqueued without yielding, so every stream end lands while the period's first
         # observation is still pending: the coalescing is deterministic, not a race.
         harness.report_transition(lost)
@@ -1512,7 +1719,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
         lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
       )
       lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         # Enqueued without yielding: the first observation is queued, the second is folded into
         # its loss period, and no establishment ever follows before the stop.
         harness.report_transition(lost)
@@ -1535,17 +1742,17 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: one queued stream end, one folded into its period, and the
       # establishment that closes the period carries the folded count on it.
       harness.report_transition(lost)
       harness.report_transition(lost)
       harness.report_transition(resumed)
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
@@ -1563,7 +1770,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
     epoch = _epoch()
-    coordinator._current_epoch = epoch  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = epoch  # pyright: ignore[reportPrivateUsage] - white-box test
 
     class _StopArmedAfterTheFirstPublish:
       """A stop event the drain's own publication arms.
@@ -1603,12 +1810,12 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
 
     harness.connection.publish_once.side_effect = publish_side_effect
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: one queued stream end, one folded into its period, and the
       # establishment that closes the period carries the folded count on it.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(calls["count"], 1, "the stop exit published the discarded establishment")
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
@@ -1625,14 +1832,14 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     coordinator = harness.coordinator
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: two queued observations (the middle stream end folds into the
       # first one's loss period) and a stop that lands before the drain consumes anything.
       harness.report_transition(lost)
       harness.report_transition(lost)
       harness.report_transition(resumed)
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
     abandoned_count = "graceful shutdown abandoned 2 observed connection transitions unpublished"
     self.assertTrue(any(abandoned_count in line for line in captured.output), captured.output)
@@ -1649,11 +1856,11 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
       # loss period, and the establishment queues behind it; the publication bug escape then ends
       # the drain from inside the attempt with both the folded count and the queued observation
@@ -1662,7 +1869,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(lost)
       harness.report_transition(resumed)
       with self.assertRaises(RuntimeError):
-        await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     abandoned = "the drain exit abandoned 1 observed connection transitions unpublished"
     self.assertTrue(any(abandoned in line for line in captured.output), captured.output)
@@ -1705,7 +1912,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_the_epoch_guards_fail_loudly_on_impossible_reports(self) -> None:
     harness = _build_harness(self._storage_dir)
-    build = harness.coordinator._build_connection_event  # pyright: ignore[reportPrivateUsage]
+    build = harness.coordinator._drain._build_connection_event  # pyright: ignore[reportPrivateUsage]
     observed = ObservedTransition(
       received_at=datetime.now(UTC),
       transition=StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True),
