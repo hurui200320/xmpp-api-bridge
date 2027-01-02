@@ -44,8 +44,9 @@ Behavioral contract:
   restart policy takes over (issue #17, fatal-task-failure handling). A supervised drain that
   ended cancelled without any cancel request is the same bug escape: the shutdown sequence's
   final check classifies it from the task's cancellation-count provenance
-  (``_drain_self_cancelled``), so no cancellation window can swallow the classification
-  (issue #41).
+  (``_drain_self_cancelled``), so no cancellation window can swallow a classification the count
+  supports (issue #41; the predicate's docstring records the racing-request boundary a count
+  cannot see through).
 - Readiness is never satisfied in Phase 0: the required RPC subscriptions are absent, so the
   snapshot reads ``AWAITING_FIRST_STREAM`` before the first confirmed boundary and
   ``NATS_UNAVAILABLE`` afterwards; nothing fabricates a replacement readiness contract
@@ -701,12 +702,9 @@ class ApplicationCoordinator:
     # shutdown began (classified here on the caller's behalf, ``_supervise``) or while the
     # shutdown was joining it: the full sequence above completed, and the typed fatal error makes
     # the process exit non-zero so the orchestrator's restart policy takes over (module docstring).
-    # A drain that ended cancelled keeps its classification by provenance too
-    # (``_drain_self_cancelled``, issue #41): a zero cancellation-request count means the drain
-    # raised CancelledError on its own — the bug escape whose classification no cancellation
-    # window may swallow — while a count-covered cancellation is the shutdown's own join fallback
-    # or a caller-cancellation join's, neither of which is a bug. A clean end (the stop wake-up or
-    # the publisher's typed shutdown failure) carries neither to inspect.
+    # A cancelled drain keeps its classification through the provenance rule whose single home is
+    # ``_drain_self_cancelled`` (issue #41); a clean end (the stop wake-up or the publisher's
+    # typed shutdown failure) carries neither to inspect.
     drain = self._drain_task
     if drain is None or not drain.done():
       return
