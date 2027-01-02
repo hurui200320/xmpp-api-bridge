@@ -656,7 +656,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # the drain's exit (docs/20-NATS-Producer.md, coalescing rule).
     harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into
       # its loss period, and no establishment ever follows before the drain ends.
       harness.report_transition(lost)
@@ -685,7 +685,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     The drain ends on the terminal latch; the observations still queued behind the failed event are
     never published in this process, and the fail-loud rule requires the abandonment in the logs
-    (the drain's single exit report, ``_drain_transitions``).
+    (the drain's single exit report, ``TransitionDrain.run``).
     """
     harness = _build_harness(self._storage_dir)
     run_task = asyncio.create_task(harness.coordinator.run())
@@ -698,7 +698,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness.xmpp.disconnect.side_effect = RuntimeError("disconnect machinery bug")
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the establishment queues first and the stream end queues behind
       # it (a new loss period after the establishment), so the drain's definitive failure of the
       # establishment's event abandons the queued stream end unpublished.
@@ -992,15 +992,15 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     harness.publisher.close()
-    harness.coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    harness.coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into
       # its loss period, and no establishment ever follows before the closed publisher ends the
       # drain.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      await asyncio.wait_for(harness.coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(harness.coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the closed publisher admitted an attempt")
     # The abandoned event is named in the logs with its exit's cause: the shutdown leaves it
     # unconfirmed by design, and the fail-loud rule requires the loss to be visible
@@ -1023,7 +1023,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     entered = asyncio.Event()
     gate = asyncio.Event()
 
@@ -1037,7 +1037,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
     harness.report_transition(lost)  # the event the drain is publishing when the close lands
     drain = asyncio.create_task(
-      coordinator._drain_transitions(),  # pyright: ignore[reportPrivateUsage] - white-box test
+      coordinator._drain.run(),  # pyright: ignore[reportPrivateUsage] - white-box test
       name="drain-under-test",
     )
     try:
@@ -1046,7 +1046,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(resumed)  # queues behind the in-flight event
       harness.report_transition(lost)  # opens the next loss period behind it
       gate.set()
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         await asyncio.wait_for(drain, 2.0)
     finally:
       if not drain.done():
@@ -1151,7 +1151,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     harness, entered = await self._harness_with_stuck_second_attempt()
     await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second is folded into its
       # loss period, and the drain is cancelled while publishing the first event.
       harness.report_transition(lost)
@@ -1188,7 +1188,7 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     joins it before the handoff; a cancellation landing in that join must report the unresolved
     loss period exactly like the wait's own handler and the publication's. White-box: the sibling's
     cancellation handler stretches its own teardown deterministically, parking the drain in the
-    join while the test cancels it; the direct ``_drain_transitions`` drive starts no startup
+    join while the test cancels it; the direct ``TransitionDrain.run`` drive starts no startup
     stages (the publisher-closed exit test's pattern).
     """
     harness = _build_harness(self._storage_dir)
@@ -1196,12 +1196,12 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     sibling_cancelling = asyncio.Event()
     coordinator._stop_event = _slow_to_cancel_stop_event(sibling_cancelling)  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
       # loss period, and the drain parks in the sibling's join before consuming either.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      drain = asyncio.create_task(coordinator._drain_transitions(), name="drain-under-test")  # pyright: ignore[reportPrivateUsage]
+      drain = asyncio.create_task(coordinator._drain.run(), name="drain-under-test")  # pyright: ignore[reportPrivateUsage]
       await asyncio.wait_for(sibling_cancelling.wait(), 5.0)
       drain.cancel()
       with self.assertRaises(asyncio.CancelledError):
@@ -1478,7 +1478,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       epoch = harness.xmpp.connect.return_value.stream_epoch
       lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
       resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(epoch))
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         # Enqueued without yielding, so every stream end lands while the period's first
         # observation is still pending: the coalescing is deterministic, not a race.
         harness.report_transition(lost)
@@ -1512,7 +1512,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
         lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
       )
       lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="keepalive expired", recovery_scheduled=True)
-      with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+      with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
         # Enqueued without yielding: the first observation is queued, the second is folded into
         # its loss period, and no establishment ever follows before the stop.
         harness.report_transition(lost)
@@ -1535,17 +1535,17 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: one queued stream end, one folded into its period, and the
       # establishment that closes the period carries the folded count on it.
       harness.report_transition(lost)
       harness.report_transition(lost)
       harness.report_transition(resumed)
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
@@ -1563,7 +1563,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
     epoch = _epoch()
-    coordinator._current_epoch = epoch  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = epoch  # pyright: ignore[reportPrivateUsage] - white-box test
 
     class _StopArmedAfterTheFirstPublish:
       """A stop event the drain's own publication arms.
@@ -1603,12 +1603,12 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
 
     harness.connection.publish_once.side_effect = publish_side_effect
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: one queued stream end, one folded into its period, and the
       # establishment that closes the period carries the folded count on it.
       harness.report_transition(lost)
       harness.report_transition(lost)
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(calls["count"], 1, "the stop exit published the discarded establishment")
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     await assert_quiescent(self)
@@ -1625,14 +1625,14 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     coordinator = harness.coordinator
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: two queued observations (the middle stream end folds into the
       # first one's loss period) and a stop that lands before the drain consumes anything.
       harness.report_transition(lost)
       harness.report_transition(lost)
       harness.report_transition(resumed)
       coordinator._stop_event.set()  # pyright: ignore[reportPrivateUsage] - white-box test
-      await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+      await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertEqual(harness.connection.publish_once.await_count, 0, "the stop exit published a dropped observation")
     abandoned_count = "graceful shutdown abandoned 2 observed connection transitions unpublished"
     self.assertTrue(any(abandoned_count in line for line in captured.output), captured.output)
@@ -1649,11 +1649,11 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
     """
     harness = _build_harness(self._storage_dir)
     coordinator = harness.coordinator
-    coordinator._current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
+    coordinator._drain.current_epoch = _epoch()  # pyright: ignore[reportPrivateUsage] - white-box test
     harness.connection.publish_once.side_effect = RuntimeError("bug escape in the publication path")
     lost = StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
     resumed = StreamTransition(state=ConnectionState.RESUMED, session=_session(_epoch()))
-    with self.assertLogs("xmpp_api_bridge.application", level="WARNING") as captured:
+    with self.assertLogs("xmpp_api_bridge.transition_drain", level="WARNING") as captured:
       # Enqueued without yielding: the first observation is queued, the second folded into its
       # loss period, and the establishment queues behind it; the publication bug escape then ends
       # the drain from inside the attempt with both the folded count and the queued observation
@@ -1662,7 +1662,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
       harness.report_transition(lost)
       harness.report_transition(resumed)
       with self.assertRaises(RuntimeError):
-        await asyncio.wait_for(coordinator._drain_transitions(), 2.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(coordinator._drain.run(), 2.0)  # pyright: ignore[reportPrivateUsage]
     self.assertTrue(any("coalesced 1" in line for line in captured.output), captured.output)
     abandoned = "the drain exit abandoned 1 observed connection transitions unpublished"
     self.assertTrue(any(abandoned in line for line in captured.output), captured.output)
@@ -1705,7 +1705,7 @@ class TransitionMappingTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_the_epoch_guards_fail_loudly_on_impossible_reports(self) -> None:
     harness = _build_harness(self._storage_dir)
-    build = harness.coordinator._build_connection_event  # pyright: ignore[reportPrivateUsage]
+    build = harness.coordinator._drain._build_connection_event  # pyright: ignore[reportPrivateUsage]
     observed = ObservedTransition(
       received_at=datetime.now(UTC),
       transition=StreamTransition(state=ConnectionState.DISCONNECTED, reason="lost", recovery_scheduled=True),
