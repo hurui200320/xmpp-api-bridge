@@ -40,13 +40,16 @@ account and serves one logical downstream over NATS. The wire contract it expose
    ```
 
    `XAB_CONFIG` is required and there is no fallback path; the process reads exactly that one file. String values may
-   reference environment variables as `${NAME}` (see the template header), so secrets can stay out of the file.
+   reference environment variables as `${NAME}` (see the template header), so secrets can stay out of the file;
+   [src/xmpp_api_bridge/config.py](src/xmpp_api_bridge/config.py)'s module docstring defines the environment-access
+   policy.
 
 The process answers `GET /health` and `GET /ready` on the configured probe port for orchestrators
 ([40-Health-Probe.md](docs/40-Health-Probe.md) defines the exact contract). `SIGINT`/`SIGTERM` request a graceful
 stop: the process exits 0 after a clean stop, and 1 for an unusable configuration, a fatal failure, or a stop that
 ends a run which latched a terminal failure (`STARTUP_FAILURE` or `INGESTION_DELIVERY_FAILURE`) — the non-zero exit
-is what the orchestrator's restart policy sees in those cases.
+is what the orchestrator's restart policy sees in those cases. The exit-code mapping is defined by
+[src/xmpp_api_bridge/main.py](src/xmpp_api_bridge/main.py)'s module docstring.
 
 ### Development milestone status (Phase 0)
 

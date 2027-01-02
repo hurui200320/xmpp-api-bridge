@@ -498,19 +498,27 @@ class ApplicationIntegrationTest(unittest.IsolatedAsyncioTestCase):
     terminal startup reason, and the process keeps answering ``DOWN``/``NOT_READY`` until the stop
     request exits non-zero (application.py's behavioral contract; docs/40-Health-Probe.md, State
     Transitions). The unit suite covers the exit-code mapping with wrapper mocks; this is its
-    real-server counterpart (issue #18).
+    real-server counterpart (issue #18). The probes and the exit code cannot tell which startup
+    stage latched, so the captured error log pins the latch to the XMPP establishment stage
+    (application.py, ``_enter_terminal_startup_failure``) instead of an earlier one.
     """
     async with event_stream(self._js, self._scope):
-      task, config, relay, _ = await self._start_bridge(password="definitely-not-the-password")
-      try:
-        # No caps settlement is possible: no session was ever established.
-        await self._wait_probe(config, _HEALTH, 503, within_seconds=_LATCH_SECONDS)
-        self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (503, _DOWN_BODY))
-        self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
-      finally:
-        # The signal is sent only while the composed run is still active (the comment above).
-        if not task.done():
-          os.kill(os.getpid(), signal.SIGINT)
+      with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as captured:
+        task, config, relay, _ = await self._start_bridge(password="definitely-not-the-password")
+        try:
+          # No caps settlement is possible: no session was ever established.
+          await self._wait_probe(config, _HEALTH, 503, within_seconds=_LATCH_SECONDS)
+          self.assertEqual(await _probe(config.probe.listen_port, _HEALTH), (503, _DOWN_BODY))
+          self.assertEqual(await _probe(config.probe.listen_port, _READY), (503, _NOT_READY_BODY))
+        finally:
+          # The signal is sent only while the composed run is still active (the comment above).
+          if not task.done():
+            os.kill(os.getpid(), signal.SIGINT)
+      self.assertIn(
+        "Terminal startup failure: the XMPP session could not be established",
+        "\n".join(captured.output),
+        "the terminal latch did not come from the XMPP establishment stage",
+      )
       self.assertEqual(await task, 1, "a stop after the latched startup failure must exit non-zero")
       await self._assert_stopped_cleanly(config)
     await self._release_test_collaborators(relay)
