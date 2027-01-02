@@ -5,7 +5,8 @@ the process (AGENTS.md, "Constructor wiring"): it parses the configuration from 
 (``config.py`` owns environment access), constructs the runtime-status owner, the probe listener,
 the NATS connection and publication wrappers, and the XMPP client wrapper, injects every
 collaborator into the application coordinator (``application.py``, which owns the startup order,
-the event-production path, and the failure handling), and drives it on the bridge's single
+the supervision, and the failure handling; the event-production drain lives in
+``transition_drain.py``), and drives it on the bridge's single
 asyncio event loop. ``run_bridge`` is the composed behavior the tests drive in-process, so the
 installed command and the suites exercise the same code path without subprocess-only coverage.
 

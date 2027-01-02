@@ -6,8 +6,9 @@ enqueues the observation through ``TransitionInbox``. The callback contract (``S
 values.py) forbids blocking and re-entering wrapper APIs, so recording the time and putting the
 value on the queue is the whole enqueue path. The inbox owns the observation time and the
 loss-period coalescing (docs/20-NATS-Producer.md, Unified Ingestion and Publication Order), and the
-coordinator's single drain task (application.py, ``_drain_transitions``) consumes it in arrival
-order, so the epoch bookkeeping and the ordered publication stay serialized by construction.
+coordinator's single drain task (transition_drain.py, ``TransitionDrain.run``) consumes it in
+arrival order, so the epoch bookkeeping and the ordered publication stay serialized by
+construction.
 
 All methods must be called on the bridge's single asyncio event loop (AGENTS.md, "Single event
 loop"); the wrapper callbacks already run there.
@@ -86,7 +87,7 @@ class TransitionInbox:
   published — it never reaches an establishment, or the drain exits with the establishment still
   unconsumed — has no published carrier, so the drain reports the open period's pending count plus
   the counts riding observations it has not consumed (queued, or handed out by ``get`` and not yet
-  released) at its own exits (application.py, ``_drain_transitions``; ``take_coalesced_count``). A
+  released) at its own exits (transition_drain.py, ``TransitionDrain.run``; ``take_coalesced_count``). A
   stream that keeps flapping between
   an established and a lost state still queues every real establishment transition; the
   retry-loop escalation policy for that shape remains deferred (docs/99-TODO.md, XMPP Recovery

@@ -76,8 +76,9 @@ documented requirement demands them.
 
 These constraints come from the design discussion (see Reference) and must hold in the implementation.
 The composed process now exists: the composition root is `src/xmpp_api_bridge/main.py` (construction, signals,
-exit codes) and the application coordinator is `src/xmpp_api_bridge/application.py` (staged startup, event
-production, supervision, shutdown); their module docstrings are the single source of truth for the composed
+exit codes) and the application coordinator is `src/xmpp_api_bridge/application.py` (staged startup, supervision,
+shutdown) with the event-production drain at `src/xmpp_api_bridge/transition_drain.py` (ordered transition
+consumption and publication); their module docstrings are the single source of truth for the composed
 lifecycle, and this section only points at the relevant modules.
 
 - Single event loop: `slixmpp`, `nats-py`, and the minimal HTTP probe listener must run on the same `asyncio` event loop
