@@ -730,13 +730,26 @@ class ApplicationCoordinator:
       _LOGGER.exception("%s failed during shutdown; continuing the shutdown sequence", description)
 
   async def _join_drain(self) -> None:
-    """Join the drain task after the publisher closed; bounded by the derived join bound (``__init__``)."""
+    """Join the drain task after the publisher closed; bounded by the derived join bound (``__init__``).
+
+    The join waits with ``asyncio.wait``, which neither cancels a waited task nor propagates its
+    cancellation: the drain's own end — clean, self-cancelled, or exceptional — completes the wait
+    without raising, so the join cannot mistake the drain's own cancellation for the caller's
+    (issue #41; the provenance rule's single home is ``_drain_self_cancelled``), and only the
+    caller's own cancellation raises here.
+    """
     drain = self._drain_task
     if drain is None or drain.done():
       return
     try:
-      await asyncio.wait_for(asyncio.shield(drain), self._shutdown_drain_join_seconds)
-    except TimeoutError:
+      await asyncio.wait({drain}, timeout=self._shutdown_drain_join_seconds)
+    except asyncio.CancelledError:
+      # The caller's own cancellation must not abandon the drain: cancel and join it first, then
+      # propagate (the no-abandoned-tasks rule of AGENTS.md, coverage rules).
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+      raise
+    if not drain.done():
       # The in-flight attempt exceeded the bound: abandon it (its result was already uncertain
       # during the attempt) and cancel the drain so shutdown completes.
       _LOGGER.warning(
@@ -745,14 +758,14 @@ class ApplicationCoordinator:
       )
       drain.cancel()
       await asyncio.gather(drain, return_exceptions=True)
-    except asyncio.CancelledError:
-      # The caller's own cancellation must not abandon the drain: cancel and join it first, then
-      # propagate (the no-abandoned-tasks rule of AGENTS.md, coverage rules).
-      drain.cancel()
-      await asyncio.gather(drain, return_exceptions=True)
-      raise
-    except Exception:
+      return
+    if drain.cancelled():
+      # A self-cancelled drain owns no exception to retrieve; the sequence's final check classifies
+      # it from the cancellation-count provenance (``_drain_self_cancelled``).
+      return
+    error = drain.exception()
+    if error is not None:
       # The drain died unexpectedly while the shutdown was joining it: a bug escape. Log it loudly
       # and keep closing; the sequence's final check raises the typed fatal error after the full
       # shutdown (module docstring, bug escapes).
-      _LOGGER.exception("the connection-event drain failed during shutdown")
+      _LOGGER.error("the connection-event drain failed during shutdown", exc_info=error)

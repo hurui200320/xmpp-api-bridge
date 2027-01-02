@@ -1502,6 +1502,54 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await storage.close()
     await assert_quiescent(self)
 
+  async def test_a_self_cancelled_drain_during_the_shutdown_join_still_completes_and_exits_fatal(self) -> None:
+    """The shutdown join cannot mistake the drain's own cancellation for the caller's (issue #41).
+
+    The bounded join used to wait with ``asyncio.wait_for`` over ``asyncio.shield``, which
+    propagates the drain's own cancellation into the join: the handler re-raised it as the caller's,
+    the sequence's final check never ran, and the remaining shutdown stages were skipped. The join
+    now waits with ``asyncio.wait``, which completes on the drain's end without raising, so the
+    sequence continues and the final check classifies the bug escape (``_drain_self_cancelled``).
+    White-box drive over a real drain whose in-flight publication attempt raises CancelledError
+    without a cancel request.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"count": 0}
+
+    async def publish_side_effect(**_kwargs: object) -> wire.PublishAttempt:
+      calls["count"] += 1
+      if calls["count"] == 1:
+        return _confirmed_attempt()
+      entered.set()
+      await release.wait()
+      raise asyncio.CancelledError from None  # the bug escape: no cancel request was applied
+
+    harness.connection.publish_once.side_effect = publish_side_effect
+    run_task = asyncio.create_task(harness.coordinator.run())
+    await self._wait_until(
+      lambda: harness.connection.publish_once.await_count >= 1, "the first boundary was never published"
+    )
+    harness.report_transition(
+      StreamTransition(state=ConnectionState.DISCONNECTED, reason="transport lost", recovery_scheduled=True)
+    )
+    await self._wait_until(lambda: entered.is_set(), "the drain never entered the cancelling attempt")
+    harness.coordinator.request_stop()
+    await asyncio.sleep(0.05)  # the stop sequence reaches its bounded drain join
+    release.set()
+    with self.assertRaises(ApplicationFatalError) as raised:
+      await run_task
+    self.assertIn("the connection-event drain was cancelled unexpectedly", str(raised.exception))
+    # The full shutdown completed before the fatal error propagated: the join did not abort the
+    # sequence by re-raising the drain's own cancellation as the caller's.
+    harness.xmpp.disconnect.assert_awaited()
+    harness.connection.close.assert_awaited()
+    self.assertTrue(await _refused(harness.port), "the probe listener survived a fatal application failure")
+    storage = await OmemoStorage.open(StorageConfig(state_dir=str(harness.storage_dir)))
+    await storage.close()
+    await assert_quiescent(self)
+
   async def _harness_with_stuck_second_attempt(self) -> tuple[_Harness, asyncio.Event]:
     """A running harness whose second publication attempt never returns (the join-fallback setup)."""
     harness = _build_harness(self._storage_dir)

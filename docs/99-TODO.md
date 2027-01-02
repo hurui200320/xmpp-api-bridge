@@ -222,9 +222,9 @@ The threshold ratchets so untested layers cannot hide behind a stale number, und
 - The threshold never moves down on its own.
 
 Each move lands as the `--fail-under` value of the `Enforce integration coverage threshold` step in
-`.github/workflows/tests.yml`. The current threshold is 71.5, and the latest measurement is 71.65% (January 2027,
-issue #41; the run-to-run flip measures 71.65% or 71.72% per local run — the lower runs leave the disconnect-reason
-classification uncovered, `xmpp/stream_facts.py` 30 and 67). The
+`.github/workflows/tests.yml`. The current threshold is 71.3, and the latest measurement is 71.41% (January 2027,
+the issue #41 review; the run-to-run flip measures 71.41% or 71.48% per local run — the lower runs leave the
+disconnect-reason classification uncovered, `xmpp/stream_facts.py` 30 and 67). The
 per-round history that used to narrate this section is
 condensed into the table below; the authoritative explanation of every listed fix lives in its owning module's
 docstring (or, for the driver rows, the owning integration test module), not here.
@@ -248,6 +248,7 @@ docstring (or, for the driver rows, the owning integration test module), not her
 | 2027-01 | Phase 0.4.2 (issue #18): the composed Direct TLS, terminal-ingestion-failure, and invalid-startup drivers; the disconnect-reason flip measures 72.12% or 72.19% locally, 72.05% on CI | 72.05% | 71.9% |
 | 2027-01 | Issue #38: the startup-cancellation-window outcome reports, the second-cancellation join report, the teardown bug-escape report, plus the application split — unit-locked branches, no driver; the flip measures 71.78% or 71.85% locally | 71.78% | 71.7% |
 | 2027-01 | Issue #41: the shutdown final check's cancellation-provenance classification of a self-cancelled drain — unit-locked branches, no driver; the disconnect-reason flip measures 71.65% or 71.72% locally | 71.65% | 71.5% |
+| 2027-01 | Issue #41 review: the shutdown join switched to `asyncio.wait` so a drain that self-cancels while being joined keeps its final-check classification instead of aborting the sequence — unit-locked branches, no driver; the disconnect-reason flip measures 71.41% or 71.48% locally | 71.41% | 71.3% |
 
 ## Upstream slixmpp Send-Queue Failures Log an ERROR Traceback Outside the Sender's Control
 
