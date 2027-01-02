@@ -9,7 +9,8 @@ spec'd instance mocks whose async methods preserve the awaited-call semantics.
 
 Contract references: docs/40-Health-Probe.md (startup order, terminal failure rows, graceful
 shutdown), docs/20-NATS-Producer.md (Unified Ingestion and Publication Order, Event Envelope and
-Identity), and the acceptance criteria of issue #17.
+Identity), the acceptance criteria of issue #17, and the drain-classification acceptance criteria
+of issue #41.
 """
 
 import asyncio
@@ -164,6 +165,39 @@ def _slow_to_cancel_stop_event(on_cancel: asyncio.Event) -> asyncio.Event:
       pass
 
   return cast("asyncio.Event", _SlowToCancelStopEvent())
+
+
+async def _self_cancelled_drain_stand_in() -> asyncio.Task[None]:
+  """A drain-task stand-in that ended cancelled on its own (issue #41's bug-escape shape).
+
+  The body raises ``CancelledError`` without any cancel request, so the finished task reads
+  ``cancelled()`` with a zero ``cancelling()`` count: the provenance the shutdown sequence's
+  final check classifies (``_drain_self_cancelled``).
+  """
+
+  async def self_cancelling() -> None:
+    raise asyncio.CancelledError from None
+
+  stand_in = asyncio.create_task(self_cancelling(), name="self-cancelled-drain-stand-in")
+  await asyncio.wait({stand_in})  # the stand-in dies cancelled on the first turn
+  return stand_in
+
+
+async def _owner_cancelled_drain_stand_in() -> asyncio.Task[None]:
+  """A drain-task stand-in that ended cancelled under an applied cancel request (count >= 1).
+
+  The expected owner-cancellation shape of issue #41's tests: the shutdown's join fallback and a
+  caller-cancellation join cancel the drain with a request, and the final check must keep
+  classifying the outcome as the teardown's own rather than a bug escape.
+  """
+
+  async def park_until_cancelled() -> None:
+    await asyncio.Event().wait()  # never set: cancellation is the only exit
+
+  stand_in = asyncio.create_task(park_until_cancelled(), name="owner-cancelled-drain-stand-in")
+  stand_in.cancel()
+  await asyncio.wait({stand_in})  # the request completes the cancellation on the next turn
+  return stand_in
 
 
 @dataclass(slots=True)
@@ -1120,6 +1154,94 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
         gc.collect()
     await assert_quiescent(self)
 
+  async def test_a_caller_cancellation_in_the_supervise_join_propagates_over_a_self_cancelled_drain(self) -> None:
+    """A self-cancelled drain keeps its provenance through the supervision's post-wait join.
+
+    The join cancels the drain before gathering it; on a drain that had already ended cancelled on
+    its own the request is a no-op that counts nothing, so the cancellation-count provenance
+    (``_drain_self_cancelled``, issue #41) survives the join and the caller's release still
+    classifies the bug escape at the final check (the self-cancelled final-check test below). The
+    join itself adds no report — the final check is the single classifier — and the caller's
+    cancellation propagates. White-box direct drive, like the exceptional-drain join test above.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    stand_in = await _self_cancelled_drain_stand_in()
+    coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    stretch_started = asyncio.Event()
+    coordinator._stop_event = _slow_to_cancel_stop_event(stretch_started)  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervise = asyncio.create_task(coordinator._supervise(), name="supervise-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    # The done stand-in completes the wait; the sibling's stretched cancellation parks the
+    # supervision in the post-wait join, where the test's cancellation lands.
+    await asyncio.wait_for(stretch_started.wait(), 5.0)
+    supervise.cancel()
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervise
+    # The join's cancellation request landed on a finished task and counted nothing: the
+    # provenance the final check reads is intact.
+    self.assertEqual(stand_in.cancelling(), 0)
+    coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
+    await assert_quiescent(self)
+
+  async def test_a_caller_cancellation_in_the_wait_window_propagates_over_a_self_cancelled_drain(self) -> None:
+    """Same provenance survival for the pre-wait window (the interrupted ``asyncio.wait``).
+
+    The drain ends cancelled on its own and its completion broadcast carries the caller's
+    cancellation into the interrupted wait (the startup-window drive of issue #38): the pre-wait
+    handler's cancellation request lands on an already-finished drain, counts nothing, and the
+    provenance the final check reads is untouched. White-box direct drive of ``_supervise``.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    release = asyncio.Event()
+
+    async def self_cancelling_when_released() -> None:
+      await release.wait()
+      raise asyncio.CancelledError from None
+
+    stand_in = asyncio.create_task(self_cancelling_when_released(), name="self-cancelled-drain-stand-in")
+    coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervise = asyncio.create_task(coordinator._supervise(), name="supervise-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await asyncio.sleep(0)  # the supervision parks in the wait over the running stand-in
+    stand_in.add_done_callback(lambda _task: supervise.cancel())
+    release.set()
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervise
+    self.assertEqual(stand_in.cancelling(), 0)
+    coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
+    await assert_quiescent(self)
+
+  async def test_the_pre_wait_joins_applied_cancellation_is_not_a_drain_bug_escape(self) -> None:
+    """A cancellation the supervision join applies stays the caller's, not a bug escape (issue #41).
+
+    The pre-wait handler's request lands on a still-running drain and counts: the provenance
+    classifies the outcome as the join's own cancellation, which must propagate as the caller's
+    without a bug-escape report. White-box direct drive over a running stand-in.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+
+    async def park_until_cancelled() -> None:
+      await asyncio.Event().wait()  # never set: cancellation is the only exit
+
+    stand_in = asyncio.create_task(park_until_cancelled(), name="running-drain-stand-in")
+    coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    supervise = asyncio.create_task(coordinator._supervise(), name="supervise-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await asyncio.sleep(0)  # the supervision parks in the wait over the running stand-in
+    supervise.cancel()
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervise
+    self.assertTrue(stand_in.cancelled())
+    self.assertEqual(stand_in.cancelling(), 1)
+    coordinator._drain_task = None  # pyright: ignore[reportPrivateUsage] - white-box test
+    await assert_quiescent(self)
+
   async def test_a_bug_escape_during_preempted_startup_cleanup_still_shuts_down(self) -> None:
     """A cleanup failure of the cancelled startup must not skip the uniform shutdown (M2).
 
@@ -1170,6 +1292,54 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     drain.cancel()
     with self.assertRaises(ApplicationFatalError):
       await run_task
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_a_self_cancelled_drain_is_fatal_at_the_shutdowns_final_check(self) -> None:
+    """A drain that ended cancelled on its own keeps its bug-escape classification (issue #41).
+
+    The final check skipped every cancelled drain because it could not tell the shutdown's own
+    join fallback from a drain that raised CancelledError on its own. The cancellation-count
+    provenance (``_drain_self_cancelled``) distinguishes them: a zero count is the bug escape, and
+    the typed fatal error raises after the full sequence, so neither a concurrent stop request nor
+    a caller-cancellation release can pass the run off as a clean stop. White-box direct drive:
+    the supervised task is the self-cancelled stand-in.
+    """
+    harness = _build_harness(self._storage_dir)
+    await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
+    real_drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert real_drain is not None
+    stand_in = await _self_cancelled_drain_stand_in()
+    harness.coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    try:
+      with self.assertRaises(ApplicationFatalError) as raised:
+        await harness.coordinator.stop()
+      self.assertIn("the connection-event drain was cancelled unexpectedly", str(raised.exception))
+    finally:
+      # The stand-in replaced the real drain, which the stop event below wakes and releases like
+      # any graceful shutdown; the explicit join keeps the no-abandoned-tasks rule either way.
+      real_drain.cancel()
+      await asyncio.gather(real_drain, return_exceptions=True)
+    await self._assert_stopped_cleanly(harness)
+
+  async def test_an_owner_cancelled_drain_is_not_a_bug_at_the_final_check(self) -> None:
+    """A count-covered cancellation stays the teardown's own at the final check (issue #41).
+
+    The bounded join fallback and a caller-cancellation join cancel the drain with an applied
+    request; the provenance count tells those from a self-cancelled drain, so the final check must
+    keep skipping them instead of reporting the shutdown's own teardown as a bug escape. White-box
+    direct drive over the owner-cancelled stand-in.
+    """
+    harness = _build_harness(self._storage_dir)
+    await harness.coordinator._start_supervised()  # pyright: ignore[reportPrivateUsage] - white-box test
+    real_drain = harness.coordinator._drain_task  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert real_drain is not None
+    stand_in = await _owner_cancelled_drain_stand_in()
+    harness.coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    try:
+      await harness.coordinator.stop()  # no fatal: a request-carrying cancellation is not a bug
+    finally:
+      real_drain.cancel()
+      await asyncio.gather(real_drain, return_exceptions=True)
     await self._assert_stopped_cleanly(harness)
 
   async def test_a_quiet_drain_end_without_latch_is_a_bug_escape(self) -> None:
@@ -1489,6 +1659,40 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     assert storage is not None
     await storage.close()
     await assert_quiescent(self)
+
+  async def test_a_cancelled_run_cleanup_preserves_a_self_cancelled_drains_provenance(self) -> None:
+    """``run``'s cancellation cleanup cannot erase a self-cancelled drain's provenance (issue #41).
+
+    The cleanup joins the drain with a cancellation request of its own; on the self-cancelled
+    stand-in the request is a no-op that counts nothing, so the release's final check still
+    classifies the bug escape. The cleanup adds no report of its own (the classification stays the
+    final check's), and the caller's cancellation propagates. White-box: the startup is parked in
+    the NATS connect stage, and the supervised task is the pre-seeded self-cancelled stand-in the
+    startup never replaces.
+    """
+    harness = _build_harness(self._storage_dir)
+    coordinator = harness.coordinator
+    entered = asyncio.Event()
+
+    async def blocking_connect() -> None:
+      entered.set()
+      await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+
+    harness.connection.connect.side_effect = blocking_connect
+    stand_in = await _self_cancelled_drain_stand_in()
+    coordinator._drain_task = stand_in  # pyright: ignore[reportPrivateUsage] - white-box test
+    run_task = asyncio.create_task(coordinator.run())
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    run_task.cancel()
+    with self.assertNoLogs("xmpp_api_bridge.application", level="ERROR"):
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await run_task
+    self.assertEqual(stand_in.cancelling(), 0)
+    # The release the composition root runs classifies the bug escape at the final check.
+    with self.assertRaises(ApplicationFatalError):
+      await coordinator.stop()
+    await self._assert_stopped_cleanly(harness)
 
   async def test_a_cancelled_stop_joins_the_drain_before_propagating(self) -> None:
     harness, entered = await self._harness_with_stuck_second_attempt()
