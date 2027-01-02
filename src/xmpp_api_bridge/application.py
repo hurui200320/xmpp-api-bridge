@@ -41,7 +41,12 @@ Behavioral contract:
   preempted by the stop request through the startup task's cancellation.
 - An unexpected failure of a supervised task is a bug escape: the full shutdown sequence runs,
   and the typed ``ApplicationFatalError`` makes the process exit non-zero so the orchestrator's
-  restart policy takes over (issue #17, fatal-task-failure handling).
+  restart policy takes over (issue #17, fatal-task-failure handling). A supervised drain that
+  ended cancelled without any cancel request is the same bug escape: the shutdown sequence's
+  final check classifies it from the task's cancellation-count provenance
+  (``_drain_self_cancelled``), so no cancellation window can swallow a classification the count
+  supports (issue #41; the predicate's docstring records the racing-request boundary a count
+  cannot see through).
 - Readiness is never satisfied in Phase 0: the required RPC subscriptions are absent, so the
   snapshot reads ``AWAITING_FIRST_STREAM`` before the first confirmed boundary and
   ``NATS_UNAVAILABLE`` afterwards; nothing fabricates a replacement readiness contract
@@ -107,6 +112,22 @@ _SHUTDOWN_DRAIN_JOIN_MARGIN_SECONDS = 5.0
 def _drain_join_bound(timeout_seconds: float) -> float:
   """Derive the shutdown join bound from one attempt's configured timeout (constants above)."""
   return max(_MIN_SHUTDOWN_DRAIN_JOIN_SECONDS, timeout_seconds + _SHUTDOWN_DRAIN_JOIN_MARGIN_SECONDS)
+
+
+def _drain_self_cancelled(drain: asyncio.Task[None]) -> bool:
+  """Whether the drain ended cancelled without any cancel request ever applied to it.
+
+  The provenance test of issue #41 and the single home of its rule: ``Task.cancelling()`` counts
+  the cancellation requests a task received, every bridge-side cancellation of the drain — the
+  supervision join handlers, ``run``'s cleanup, and the shutdown's bounded join fallback —
+  applies one, and a ``cancel()`` on an already-finished task requests nothing. A drain that
+  ended cancelled with a zero count therefore raised ``CancelledError`` on its own: the bug
+  escape the completed-task classification owns, which no cancellation window may reclassify as
+  the caller's own teardown. A self-cancellation that races an applied request is
+  indistinguishable from that request's outcome and classifies as it — the count is the only
+  provenance the event loop exposes.
+  """
+  return drain.cancelled() and drain.cancelling() == 0
 
 
 # The stream-validation reasons that prove the deployed stream deviates from the documented event
@@ -209,7 +230,10 @@ class ApplicationCoordinator:
       # propagates; the started stages stay the caller's cleanup (the composition root's
       # ``run_bridge`` is the caller that runs the uniform shutdown before propagating; the
       # cancellation contracts of the two stages). Cancelling a finished or already-cancelling
-      # drain is a no-op, and the gather on done tasks completes without yielding.
+      # drain is a no-op, and the gather on done tasks completes without yielding. The drain's
+      # own outcome keeps its classification through this join: the final check (driven by the
+      # caller's release) reads the cancellation-count provenance (``_drain_self_cancelled``),
+      # which a no-op request on a finished drain cannot erase (issue #41).
       drain = self._drain_task
       if drain is not None:
         drain.cancel()
@@ -581,9 +605,11 @@ class ApplicationCoordinator:
     A drain that ended normally while the ingestion latch is set is the terminal publication
     failure: the process keeps serving probes DOWN until the stop request (module docstring).
     Every other drain end without a stop request is a bug escape: the uniform shutdown runs, and
-    the shutdown sequence's final check raises the typed fatal error from the drain's exception
-    (issue #17, fatal-task-failure handling). A drain that dies unexpectedly together with a stop
-    request is classified by the same final check after the full shutdown.
+    the shutdown sequence's final check classifies the drain after the full shutdown — an
+    unexpected exception, or a self-cancellation whose provenance rule lives in
+    ``_drain_self_cancelled`` (issue #17, fatal-task-failure handling; issue #41). A drain that
+    ends unexpectedly together with a stop request — an exception, or a self-cancellation — is
+    classified by the same final check.
     """
     drain = self._drain_task
     if drain is None:
@@ -596,7 +622,9 @@ class ApplicationCoordinator:
       await asyncio.wait({drain, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
       # The caller's cancellation must not abandon the drain or the wait helper; the drain's own
-      # cancellation cleanup applies, and the typed fatal classification stays the caller's.
+      # cancellation cleanup applies, and the classification stays the shutdown sequence's final
+      # check (``_drain_self_cancelled`` tells this join's request from a drain that ended
+      # cancelled on its own, issue #41).
       drain.cancel()
       stop_wait.cancel()
       await asyncio.gather(drain, stop_wait, return_exceptions=True)
@@ -606,7 +634,9 @@ class ApplicationCoordinator:
       await asyncio.gather(stop_wait, return_exceptions=True)
     except asyncio.CancelledError:
       # Same join contract as _start_supervised's post-wait join above (see there): retrieve the
-      # drain's outcome; its classification stays the shutdown sequence's final check.
+      # drain's outcome; its classification stays the shutdown sequence's final check, whose
+      # cancellation-count provenance (``_drain_self_cancelled``) tells this join's no-op request
+      # on an already-finished drain from a drain that ended cancelled on its own (issue #41).
       drain.cancel()
       await asyncio.gather(drain, stop_wait, return_exceptions=True)
       raise
@@ -616,8 +646,12 @@ class ApplicationCoordinator:
       # sequence's final check instead of being swallowed here.
       return
     if drain.cancelled():
-      # Nothing cancels the drain except the shutdown itself, which runs after this method: a
-      # cancelled drain here is a bug escape like any other unexpected end.
+      # Nothing cancels the drain except the shutdown itself, which runs after this method, and
+      # the caller-cancellation joins, which propagate instead of returning here: a cancelled
+      # drain at this point ended cancelled on its own. The stop below classifies it through the
+      # final check's cancellation-count provenance (``_drain_self_cancelled``), which raises the
+      # typed fatal error after the full sequence; the raise below stays as the defensive net for
+      # a count-covered cancellation, a shape no path reaches this branch with.
       await self.stop()
       raise ApplicationFatalError("the connection-event drain was cancelled unexpectedly")
     error = drain.exception()
@@ -648,8 +682,9 @@ class ApplicationCoordinator:
     the publisher's close is what releases callers suspended on the publication gate, so the
     drain joined next finishes its in-flight attempt or converts to the typed shutdown failure.
     Every stage runs even when an earlier one failed (``_close_quietly``), and a drain that died
-    with an unexpected exception (before the shutdown began or while it was being joined) raises
-    the typed fatal error after the full sequence (module docstring, bug escapes).
+    with an unexpected exception (before the shutdown began or while it was being joined), or
+    ended cancelled on its own (the provenance rule's single home is ``_drain_self_cancelled``),
+    raises the typed fatal error after the full sequence (module docstring, bug escapes).
     """
     self._status.mark_shutting_down()
     # The stop event doubles as the drain's wake-up: a drain suspended on an empty inbox returns
@@ -670,13 +705,19 @@ class ApplicationCoordinator:
     # shutdown began (classified here on the caller's behalf, ``_supervise``) or while the
     # shutdown was joining it: the full sequence above completed, and the typed fatal error makes
     # the process exit non-zero so the orchestrator's restart policy takes over (module docstring).
-    # A cancelled drain is the shutdown's own join fallback, not a bug, and a clean end (the stop
-    # wake-up or the publisher's typed shutdown failure) carries no exception to inspect.
+    # A cancelled drain keeps its classification through the provenance rule whose single home is
+    # ``_drain_self_cancelled`` (issue #41); a clean end (the stop wake-up or the publisher's
+    # typed shutdown failure) carries neither to inspect.
     drain = self._drain_task
-    if drain is not None and drain.done() and not drain.cancelled():
-      error = drain.exception()
-      if error is not None:
-        raise ApplicationFatalError("the connection-event drain failed unexpectedly") from error
+    if drain is None or not drain.done():
+      return
+    if drain.cancelled():
+      if _drain_self_cancelled(drain):
+        raise ApplicationFatalError("the connection-event drain was cancelled unexpectedly")
+      return
+    error = drain.exception()
+    if error is not None:
+      raise ApplicationFatalError("the connection-event drain failed unexpectedly") from error
 
   async def _close_quietly(self, description: str, close: Callable[[], Awaitable[None]]) -> None:
     """Run one shutdown stage, isolating its failure so the remaining stages always run.
@@ -692,13 +733,26 @@ class ApplicationCoordinator:
       _LOGGER.exception("%s failed during shutdown; continuing the shutdown sequence", description)
 
   async def _join_drain(self) -> None:
-    """Join the drain task after the publisher closed; bounded by the derived join bound (``__init__``)."""
+    """Join the drain task after the publisher closed; bounded by the derived join bound (``__init__``).
+
+    The join waits with ``asyncio.wait``, which neither cancels a waited task nor propagates its
+    cancellation: the drain's own end — clean, self-cancelled, or exceptional — completes the wait
+    without raising, so the join cannot mistake the drain's own cancellation for the caller's
+    (issue #41; the provenance rule's single home is ``_drain_self_cancelled``), and only the
+    caller's own cancellation raises here.
+    """
     drain = self._drain_task
     if drain is None or drain.done():
       return
     try:
-      await asyncio.wait_for(asyncio.shield(drain), self._shutdown_drain_join_seconds)
-    except TimeoutError:
+      await asyncio.wait({drain}, timeout=self._shutdown_drain_join_seconds)
+    except asyncio.CancelledError:
+      # The caller's own cancellation must not abandon the drain: cancel and join it first, then
+      # propagate (the no-abandoned-tasks rule of AGENTS.md, coverage rules).
+      drain.cancel()
+      await asyncio.gather(drain, return_exceptions=True)
+      raise
+    if not drain.done():
       # The in-flight attempt exceeded the bound: abandon it (its result was already uncertain
       # during the attempt) and cancel the drain so shutdown completes.
       _LOGGER.warning(
@@ -707,14 +761,14 @@ class ApplicationCoordinator:
       )
       drain.cancel()
       await asyncio.gather(drain, return_exceptions=True)
-    except asyncio.CancelledError:
-      # The caller's own cancellation must not abandon the drain: cancel and join it first, then
-      # propagate (the no-abandoned-tasks rule of AGENTS.md, coverage rules).
-      drain.cancel()
-      await asyncio.gather(drain, return_exceptions=True)
-      raise
-    except Exception:
+      return
+    if drain.cancelled():
+      # A self-cancelled drain owns no exception to retrieve; the sequence's final check classifies
+      # it from the cancellation-count provenance (``_drain_self_cancelled``).
+      return
+    error = drain.exception()
+    if error is not None:
       # The drain died unexpectedly while the shutdown was joining it: a bug escape. Log it loudly
       # and keep closing; the sequence's final check raises the typed fatal error after the full
       # shutdown (module docstring, bug escapes).
-      _LOGGER.exception("the connection-event drain failed during shutdown")
+      _LOGGER.error("the connection-event drain failed during shutdown", exc_info=error)
