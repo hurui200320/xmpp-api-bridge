@@ -361,6 +361,12 @@ class ApplicationCoordinator:
       instead of being silently swallowed, because the caller's cancellation forbids both the
       uniform shutdown and the typed fatal raise that branch would run.
 
+    A still-running startup is preempted by this cancellation instead, and its cancellation
+    outcome stays silent (the preemption contract) — except for an exception a stage raised while
+    responding to the cancellation, which is the teardown bug escape the preempted branch
+    classifies as fatal (``_start_supervised``) and which the join's report keeps loud
+    (``_report_completed_startup_outcome``).
+
     A second cancellation landing inside the join still runs the report before propagating (see
     ``_report_completed_startup_outcome``): the gather ends only after both children finished — a
     cancelled gather completes when its last child does and raises the cancellation then — so the
@@ -382,16 +388,31 @@ class ApplicationCoordinator:
     self._report_completed_startup_outcome(start_task, completed_before)
 
   def _report_completed_startup_outcome(self, start_task: asyncio.Task[None], completed_before: bool) -> None:
-    """Report the outcome a join retrieved from a startup completed before its cancellation.
+    """Report the outcomes the join retrieved, on its normal exit and its second-cancellation exit.
 
-    The shared report of ``_join_cancelled_startup``, on both its normal join exit and the
-    second-cancellation exit inside the join: only a startup that had already completed when the
-    cancellation landed owns a report here — a still-running startup was preempted by the
-    cancellation and stays silent (the preemption contract), a completed fatal exception keeps the
-    loud log with its traceback, and a completed self-cancellation keeps the bug-escape
-    classification (the join's docstring).
+    The shared report of ``_join_cancelled_startup``: a not-yet-finished task owns no outcome, and
+    ``Task.exception()`` would raise over one, so the report guards on ``done()`` instead of
+    depending on the join's own completion timing. A still-running startup was preempted by the
+    cancellation (the preemption contract): its cancellation outcome stays silent, but an exception
+    it raised while responding to the cancellation is a bug escape in a stage's teardown — the
+    shape the stop-request preemption classifies as fatal (``_start_supervised``) — and no other
+    path reports it here, so the fail-loud rule keeps it in the logs. A startup that had already
+    completed when the cancellation landed owns the completed-outcome reports: a completed fatal
+    exception keeps the loud log with its traceback, and a completed self-cancellation keeps the
+    bug-escape classification (the join's docstring).
     """
+    if not start_task.done():  # pragma: no cover - a cancelled gather completes with its last child on
+      # this asyncio (``_GatheringFuture._cancel_requested``), so the join never reports a pending
+      # task; the guard keeps the report version-safe if that completion timing ever changes.
+      return
     if not completed_before:
+      # The preempted startup's own teardown bug escape (the report's docstring).
+      teardown_error = None if start_task.cancelled() else start_task.exception()
+      if teardown_error is not None:
+        _LOGGER.error(
+          "the application startup failed during its cancellation teardown; a bug escaped the startup stages",
+          exc_info=teardown_error,
+        )
       return
     if start_task.cancelled():
       _LOGGER.error(

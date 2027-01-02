@@ -994,6 +994,51 @@ class ApplicationCoordinatorLifecycleTest(unittest.IsolatedAsyncioTestCase):
     await storage.close()
     await assert_quiescent(self)
 
+  async def test_a_caller_cancellation_window_reports_a_teardown_bug_escape(self) -> None:
+    """A startup bug escape raised while responding to the join's cancellation is reported loudly.
+
+    A still-running startup is preempted by the shared join's cancellation request; when a stage's
+    cancellation cleanup itself raises (the bug-escape shape the stop-request preemption classifies
+    as fatal, ``_start_supervised``), the ``return_exceptions=True`` join retrieves that exception
+    and must not drop it silently: the join reports it loudly (the fail-loud rule), and the
+    caller's cancellation still propagates. White-box direct drive of ``_start_supervised`` over
+    the NATS connection seam (the window tests' pattern): the caller's cancellation lands in the
+    pre-wait window while the NATS connect stage is parked.
+    """
+    harness = _build_harness(self._storage_dir)
+    entered = asyncio.Event()
+
+    async def connect_with_failing_cleanup() -> None:
+      entered.set()
+      try:
+        await asyncio.Event().wait()  # never set: models the pinned-policy retry wait
+      except asyncio.CancelledError:
+        raise RuntimeError("bug escape in the NATS connect cleanup") from None
+
+    harness.connection.connect.side_effect = connect_with_failing_cleanup
+    supervised = asyncio.create_task(harness.coordinator._start_supervised(), name="startup-under-test")  # pyright: ignore[reportPrivateUsage] - white-box test
+    await self._wait_until(lambda: entered.is_set(), "the NATS connect stage was never reached")
+    # The supervisor parks in the wait, so the cancellation interrupts it: the pre-wait window
+    # preempts the still-running startup, whose cleanup then raises.
+    supervised.cancel()
+    with self.assertLogs("xmpp_api_bridge.application", level="ERROR") as fatal:
+      with self.assertNoLogs("asyncio", level="ERROR"):
+        with self.assertRaises(asyncio.CancelledError):
+          await supervised
+        gc.collect()  # an unretrieved exception's destruction would log inside this block
+    self.assertTrue(supervised.cancelled())
+    # The join reported the retrieved teardown bug escape instead of dropping it silently.
+    self.assertTrue(any("during its cancellation teardown" in line for line in fatal.output), fatal.output)
+    # The started stages stay the caller's cleanup (the documented cancellation contract): the
+    # listener had bound and the storage had opened and locked before the cancelled stage.
+    await harness.xmpp.disconnect()
+    await harness.connection.close()
+    await harness.listener.stop()
+    storage = harness.coordinator._storage  # pyright: ignore[reportPrivateUsage] - white-box test
+    assert storage is not None
+    await storage.close()
+    await assert_quiescent(self)
+
   async def test_a_second_cancellation_in_the_shared_join_still_reports_the_startup_outcome(self) -> None:
     """A second cancellation landing inside the shared join must not skip the outcome report.
 
